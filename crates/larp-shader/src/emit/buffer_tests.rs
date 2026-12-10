@@ -1300,4 +1300,541 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    fn f32_to_f16_rtne(bits: u32) -> u16 {
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let abs = bits & 0x7FFF_FFFF;
+        if abs > 0x7F80_0000 {
+            return sign | 0x7E00 | (((abs >> 13) as u16) & 0x03FF);
+        }
+        if abs == 0x7F80_0000 {
+            return sign | 0x7C00;
+        }
+        if abs >= 0x477F_F000 {
+            return sign | 0x7C00;
+        }
+        if abs >= 0x3880_0000 {
+            let rebased = abs - 0x3800_0000;
+            let lsb = (rebased >> 13) & 1;
+            let rounded = (rebased + 0x0FFF + lsb) >> 13;
+            return sign | (rounded as u16);
+        }
+        if abs < 0x3300_0000 {
+            return sign;
+        }
+        let exp = abs >> 23;
+        let shift = 126 - exp;
+        let mant = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let q = mant >> shift;
+        let half = (mant >> (shift - 1)) & 1;
+        let below = (1u32 << (shift - 1)) - 1;
+        let rest = u32::from((mant & below) != 0);
+        let lsb = q & 1;
+        let up = half & (rest | lsb);
+        sign | ((q + up) as u16)
+    }
+
+    fn f32_to_f16_rtz(bits: u32) -> u16 {
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let abs = bits & 0x7FFF_FFFF;
+        if abs > 0x7F80_0000 {
+            return sign | 0x7E00 | (((abs >> 13) as u16) & 0x03FF);
+        }
+        if abs == 0x7F80_0000 {
+            return sign | 0x7C00;
+        }
+        if abs >= 0x477F_E001 {
+            return sign | 0x7BFF;
+        }
+        if abs >= 0x3880_0000 {
+            return sign | (((abs - 0x3800_0000) >> 13) as u16);
+        }
+        if abs < 0x3380_0000 {
+            return sign;
+        }
+        let exp = abs >> 23;
+        let shift = 126 - exp;
+        let mant = (abs & 0x007F_FFFF) | 0x0080_0000;
+        sign | ((mant >> shift) as u16)
+    }
+
+    fn oracle_host_shader(
+        stage: HwStage,
+        dxil: Vec<u8>,
+        root_srvs: Vec<u8>,
+        root_uavs: Vec<u8>,
+    ) -> HostShader {
+        HostShader {
+            stage,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs,
+            root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn build_oracle_cs(n: u32, native: bool) -> HostShader {
+        use super::super::bitcode::{Attr, Bin, Cast, Term, pred};
+        use super::super::shader::Shader;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let srv = s.root_srv_handle(0);
+        let uav = s.root_uav_handle(1);
+        let entry = s.entry;
+        let zero = s.m.i32(0);
+        let tid = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let n_const = s.m.i32(n);
+        let in_bounds = s.m.cmp(entry, pred::IULT, tid, n_const);
+        let then_b = s.m.new_block();
+        let end_b = s.m.new_block();
+        s.m.terminate(entry, Term::CondBr(in_bounds, then_b, end_b));
+
+        let k2 = s.m.i32(2);
+        let byte_off = s.m.bin(then_b, Bin::Shl, tid, k2);
+        let ret_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let undef = s.m.undef(s.t.i32);
+        let k1_i8 = s.m.i8(1);
+        let k4_i32 = s.m.i32(4);
+        let loaded = s.op(
+            then_b,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret_i32,
+            139,
+            &[srv, byte_off, undef, k1_i8, k4_i32],
+        );
+        let bits = s.m.extract(then_b, loaded, 0);
+        let f = s.m.cast(then_b, Cast::Bitcast, bits, s.t.f32);
+        let out = if native {
+            let half_ty = s.m.half();
+            let i16_ty = s.m.int(16);
+            let h = s.m.cast(then_b, Cast::FpTrunc, f, half_ty);
+            let hbits = s.m.cast(then_b, Cast::Bitcast, h, i16_ty);
+            s.m.cast(then_b, Cast::ZExt, hbits, s.t.i32)
+        } else {
+            s.op(then_b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[f])
+        };
+        s.op(
+            then_b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, byte_off, undef, out, undef, undef, undef, k1_i8, k4_i32],
+        );
+        s.m.terminate(then_b, Term::Br(end_b));
+        s.m.terminate(end_b, Term::Ret);
+        oracle_host_shader(HwStage::Cs, s.finish(), vec![0], vec![1])
+    }
+
+    fn build_oracle_vs_ps(n: u32) -> (HostShader, HostShader) {
+        use super::super::bitcode::{Attr, Bin, Cast, Term, pred};
+        use super::super::container::SigElement;
+        use super::super::shader::Shader;
+
+        let mut vs = Shader::new(false);
+        vs.inputs.push(SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        vs.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        let vb = vs.entry;
+        let undef_i = vs.m.undef(vs.t.i32);
+        let k0_i32 = vs.m.i32(0);
+        let k0_i8 = vs.m.i8(0);
+        let vid = vs.op(vb, "loadInput.i32", Attr::ReadNone, vs.t.i32, 4, &[k0_i32, k0_i32, k0_i8, undef_i]);
+        let k1_i32 = vs.m.i32(1);
+        let k2_i32 = vs.m.i32(2);
+        let is_v1 = vs.m.cmp(vb, pred::EQ, vid, k1_i32);
+        let is_v2 = vs.m.cmp(vb, pred::EQ, vid, k2_i32);
+        let f_neg1 = vs.m.f32((-1.0f32).to_bits());
+        let f_pos3 = vs.m.f32(3.0f32.to_bits());
+        let f_zero = vs.m.f32(0.0f32.to_bits());
+        let f_one = vs.m.f32(1.0f32.to_bits());
+        let x = vs.m.select(vb, is_v1, f_pos3, f_neg1);
+        let y = vs.m.select(vb, is_v2, f_pos3, f_neg1);
+        for (col, val) in [(0u8, x), (1, y), (2, f_zero), (3, f_one)] {
+            let col_i8 = vs.m.i8(col);
+            vs.op(vb, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &[k0_i32, k0_i32, col_i8, val]);
+        }
+        vs.m.terminate(vb, Term::Ret);
+        let vs_hs = oracle_host_shader(HwStage::Vs, vs.finish(), Vec::new(), Vec::new());
+
+        let mut ps = Shader::new(true);
+        ps.inputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b11,
+            half: false,
+        });
+        ps.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        let srv = ps.root_srv_handle(0);
+        let uav = ps.root_uav_handle(1);
+        let entry = ps.entry;
+        let undef_i = ps.m.undef(ps.t.i32);
+        let k0_i32 = ps.m.i32(0);
+        let k0_i8 = ps.m.i8(0);
+        let k1_i8 = ps.m.i8(1);
+        let px_f = ps.op(entry, "loadInput.f32", Attr::ReadNone, ps.t.f32, 4, &[k0_i32, k0_i32, k0_i8, undef_i]);
+        let py_f = ps.op(entry, "loadInput.f32", Attr::ReadNone, ps.t.f32, 4, &[k0_i32, k0_i32, k1_i8, undef_i]);
+        let px = ps.m.cast(entry, Cast::FpToUi, px_f, ps.t.i32);
+        let py = ps.m.cast(entry, Cast::FpToUi, py_f, ps.t.i32);
+        let k6_i32 = ps.m.i32(6);
+        let y_shift = ps.m.bin(entry, Bin::Shl, py, k6_i32);
+        let idx = ps.m.bin(entry, Bin::Or, y_shift, px);
+        let n_const = ps.m.i32(n);
+        let in_bounds = ps.m.cmp(entry, pred::IULT, idx, n_const);
+        let then_b = ps.m.new_block();
+        let end_b = ps.m.new_block();
+        ps.m.terminate(entry, Term::CondBr(in_bounds, then_b, end_b));
+
+        let k2_i32 = ps.m.i32(2);
+        let byte_off = ps.m.bin(then_b, Bin::Shl, idx, k2_i32);
+        let ret_i32 = ps.m.named_struct("dx.types.ResRet.i32", vec![ps.t.i32; 5]);
+        let k4_i32 = ps.m.i32(4);
+        let loaded = ps.op(
+            then_b,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret_i32,
+            139,
+            &[srv, byte_off, undef_i, k1_i8, k4_i32],
+        );
+        let bits = ps.m.extract(then_b, loaded, 0);
+        let f = ps.m.cast(then_b, Cast::Bitcast, bits, ps.t.f32);
+        let half_ty = ps.m.half();
+        let i16_ty = ps.m.int(16);
+        let h = ps.m.cast(then_b, Cast::FpTrunc, f, half_ty);
+        let hbits = ps.m.cast(then_b, Cast::Bitcast, h, i16_ty);
+        let out = ps.m.cast(then_b, Cast::ZExt, hbits, ps.t.i32);
+        ps.op(
+            then_b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            ps.t.void,
+            140,
+            &[uav, byte_off, undef_i, out, undef_i, undef_i, undef_i, k1_i8, k4_i32],
+        );
+        ps.m.terminate(then_b, Term::Br(end_b));
+
+        let zero = ps.m.i32(0);
+        let phi = ps.m.phi(end_b, ps.t.i32);
+        ps.m.set_phi(phi, vec![(zero, entry), (out, then_b)]);
+        for (col, val) in [(0u8, phi), (1, zero), (2, zero), (3, zero)] {
+            let col_i8 = ps.m.i8(col);
+            ps.op(end_b, "storeOutput.i32", Attr::NoUnwind, ps.t.void, 5, &[k0_i32, k0_i32, col_i8, val]);
+        }
+        ps.m.terminate(end_b, Term::Ret);
+        let ps_hs = oracle_host_shader(HwStage::Ps, ps.finish(), vec![0], vec![1]);
+        (vs_hs, ps_hs)
+    }
+
+    #[test]
+    #[ignore = "B580 hardware oracle: native fptrunc (CS + PS) and legacyF32ToF16 across IEEE-754 RTNE vectors"]
+    fn native_f16_hw_oracle() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
+        let host = device(warp).expect("SM 6.6 D3D12 device");
+
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                eprintln!(
+                    "oracle adapter: {name} ({:#06x}:{:#06x})",
+                    desc.VendorId, desc.DeviceId
+                );
+            }
+            let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut o4).cast(),
+                    size_of_val(&o4) as u32,
+                )
+                .expect("CheckFeatureSupport(OPTIONS4)");
+            eprintln!("Native16BitShaderOpsSupported = {}", o4.Native16BitShaderOpsSupported.as_bool());
+            assert!(
+                o4.Native16BitShaderOpsSupported.as_bool(),
+                "host device must report Native16BitShaderOpsSupported"
+            );
+        }
+
+        // Build full IEEE-754 RTNE test vector set.
+        let mut vectors: Vec<u32> = vec![0x0000_0000, 0x8000_0000];
+        for m in 1u16..=0x03FF {
+            let f = f32::from(m) * f32::from_bits(0x3380_0000);
+            vectors.push(f.to_bits());
+            vectors.push((-f).to_bits());
+        }
+        vectors.extend([
+            0x3300_0000, 0x3300_0001, 0x33C0_0000,
+            0x387F_E000, 0x387F_F000,
+            0x3F80_1000, 0x3F80_3000,
+            0x477F_E000, 0x477F_EFFF, 0x477F_F000,
+            0xB300_0000, 0xB300_0001,
+            0xBF80_1000, 0xBF80_3000,
+            0xC77F_E000, 0xC77F_EFFF, 0xC77F_F000,
+            0x0000_0001, 0x8000_0001,
+            0x7F80_0000, 0xFF80_0000,
+            0x7FC0_0000, 0x7F80_0001, 0xFFC0_1234,
+        ]);
+        let n = vectors.len();
+        assert!(n <= 64 * 64, "PS viewport 64x64 holds up to 4096 vectors, got {n}");
+
+        let mut cs_native = build_oracle_cs(n as u32, true);
+        let mut cs_legacy = build_oracle_cs(n as u32, false);
+        let (mut vs, mut ps_native) = build_oracle_vs_ps(n as u32);
+
+        let sfi0_of = |dxil: &[u8]| -> u64 {
+            let c = crate::dxbc::Container::parse(dxil).unwrap();
+            let p = c.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
+            u64::from_le_bytes(p.data[..8].try_into().unwrap())
+        };
+        assert_ne!(sfi0_of(&cs_native.dxil) & 0x4_0000, 0);
+        assert_eq!(sfi0_of(&cs_native.dxil) & 0x10, 0);
+        assert_eq!(sfi0_of(&cs_legacy.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_of(&ps_native.dxil) & 0x4_0000, 0);
+        assert_eq!(sfi0_of(&ps_native.dxil) & 0x10, 0);
+
+        if let Ok(mut val) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            val.validate(&mut cs_native.dxil).expect("validate CS native");
+            val.validate(&mut cs_legacy.dxil).expect("validate CS legacy");
+            val.validate(&mut vs.dxil).expect("validate VS");
+            val.validate(&mut ps_native.dxil).expect("validate PS native");
+        }
+
+        let (cs_native_root, cs_native_pso) = host.compute_pipeline(&cs_native).expect("CS native PSO");
+        let (cs_legacy_root, cs_legacy_pso) = host.compute_pipeline(&cs_legacy).expect("CS legacy PSO");
+        let (gfx_root, gfx_pso) = host.pipeline(&vs, &ps_native).expect("VS+PS native PSO");
+
+        let buf_bytes = (n * 4) as u64;
+        let dev = &host.device;
+        let (cs_native_out, cs_legacy_out, ps_native_out) = unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .unwrap();
+
+            let input_buf = buffer(dev, buf_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            input_buf.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(vectors.as_ptr(), p.cast::<u32>(), n);
+            input_buf.Unmap(0, None);
+
+            let out_a = buffer(dev, buf_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let out_b = buffer(dev, buf_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let out_c = buffer(dev, buf_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let readback = buffer(dev, buf_bytes * 3, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            // 64x64 R32G32B32A32_UINT render target for PS pass.
+            let rt_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let rt_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32G32B32A32_UINT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut rt: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &rt_props,
+                D3D12_HEAP_FLAG_NONE,
+                &rt_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut rt,
+            )
+            .unwrap();
+            let rt = rt.unwrap();
+            let rtv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            dev.CreateRenderTargetView(&rt, None, rtv);
+
+            let in_va = input_buf.GetGPUVirtualAddress();
+            let groups = n.div_ceil(64) as u32;
+
+            // Pass 1: CS native fptrunc
+            list.SetComputeRootSignature(&cs_native_root);
+            list.SetPipelineState(&cs_native_pso);
+            list.SetComputeRootShaderResourceView(1, in_va);
+            list.SetComputeRootUnorderedAccessView(2, out_a.GetGPUVirtualAddress());
+            list.Dispatch(groups, 1, 1);
+
+            // Pass 2: CS legacyF32ToF16
+            list.SetComputeRootSignature(&cs_legacy_root);
+            list.SetPipelineState(&cs_legacy_pso);
+            list.SetComputeRootShaderResourceView(1, in_va);
+            list.SetComputeRootUnorderedAccessView(2, out_b.GetGPUVirtualAddress());
+            list.Dispatch(groups, 1, 1);
+
+            // Pass 3: VS + PS native fptrunc
+            let vp = D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 64.0,
+                Height: 64.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 };
+            list.SetGraphicsRootSignature(&gfx_root);
+            list.SetPipelineState(&gfx_pso);
+            list.SetGraphicsRootShaderResourceView(2, in_va);
+            list.SetGraphicsRootUnorderedAccessView(3, out_c.GetGPUVirtualAddress());
+            list.RSSetViewports(&[vp]);
+            list.RSSetScissorRects(&[sc]);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.DrawInstanced(3, 1, 0, 0);
+
+            list.ResourceBarrier(&[
+                transition(&out_a, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&out_b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&out_c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyBufferRegion(&readback, 0, &out_a, 0, buf_bytes);
+            list.CopyBufferRegion(&readback, buf_bytes, &out_b, 0, buf_bytes);
+            list.CopyBufferRegion(&readback, buf_bytes * 2, &out_c, 0, buf_bytes);
+            list.Close().unwrap();
+
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = dev.GetDeviceRemovedReason() {
+                    panic!("device removed: {e}");
+                }
+                assert!(start.elapsed().as_secs() < 15, "hardware oracle timed out");
+                std::thread::yield_now();
+            }
+            let mut rp = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut rp)).unwrap();
+            let slice = std::slice::from_raw_parts(rp.cast::<u32>(), n * 3);
+            let a = slice[..n].to_vec();
+            let b = slice[n..2 * n].to_vec();
+            let c = slice[2 * n..3 * n].to_vec();
+            readback.Unmap(0, None);
+            (a, b, c)
+        };
+
+        let mut cs_mismatches = Vec::new();
+        let mut ps_mismatches = Vec::new();
+        let mut legacy_rtne_diff = 0usize;
+        let mut legacy_rtz_diff = 0usize;
+        for (i, &in_bits) in vectors.iter().enumerate() {
+            let is_nan = (in_bits & 0x7FFF_FFFF) > 0x7F80_0000;
+            let got_cs = cs_native_out[i];
+            let got_ps = ps_native_out[i];
+            let got_leg = cs_legacy_out[i];
+            if is_nan {
+                let valid_nan = |v: u32| v <= 0xFFFF && (v & 0x7C00) == 0x7C00 && (v & 0x03FF) != 0;
+                eprintln!(
+                    "NaN {in_bits:#010x}: cs_native={got_cs:#06x} ps_native={got_ps:#06x} legacy={got_leg:#06x}"
+                );
+                assert!(valid_nan(got_cs), "CS native invalid NaN {got_cs:#x} for {in_bits:#010x}");
+                assert!(valid_nan(got_ps), "PS native invalid NaN {got_ps:#x} for {in_bits:#010x}");
+            } else {
+                let want_rtne = u32::from(f32_to_f16_rtne(in_bits));
+                let want_rtz = u32::from(f32_to_f16_rtz(in_bits));
+                if got_cs != want_rtne {
+                    cs_mismatches.push((i, in_bits, want_rtne, got_cs));
+                }
+                if got_ps != want_rtne {
+                    ps_mismatches.push((i, in_bits, want_rtne, got_ps));
+                }
+                if got_leg != want_rtne {
+                    legacy_rtne_diff += 1;
+                }
+                if got_leg != want_rtz {
+                    legacy_rtz_diff += 1;
+                }
+            }
+        }
+        eprintln!(
+            "oracle summary ({n} vectors): cs_native_mismatches={} ps_native_mismatches={} legacy_vs_rtne_diff={legacy_rtne_diff} legacy_vs_rtz_diff={legacy_rtz_diff}",
+            cs_mismatches.len(),
+            ps_mismatches.len()
+        );
+        assert!(
+            cs_mismatches.is_empty(),
+            "CS native fptrunc mismatched IEEE-754 RTNE on {:?}",
+            &cs_mismatches[..cs_mismatches.len().min(8)]
+        );
+        assert!(
+            ps_mismatches.is_empty(),
+            "PS native fptrunc mismatched IEEE-754 RTNE on {:?}",
+            &ps_mismatches[..ps_mismatches.len().min(8)]
+        );
+    }
 }

@@ -65,6 +65,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_NAN_SCRUB",
+    "LARP_NATIVE_F16",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

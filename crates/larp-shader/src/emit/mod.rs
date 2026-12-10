@@ -129,9 +129,9 @@ pub use sampler::StaticSampler;
 pub use lower::{
     barrier_group_on, bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs,
     host_barycentrics, host_doubles, host_is_intel, host_max_wave, host_typed_atomic64, host_uses_wave32,
-    intel_mesh_wave32, intel_wave16_key, lds_wave_fence_on, nan_scrub_on, set_host_amd, set_host_barycentrics,
-    set_host_doubles, set_host_intel, set_host_max_wave, set_host_rdna2, set_host_typed_atomic64,
-    size_uniform_on, uav_fence_group_on, uav_order_on, vmem_align4_on,
+    intel_mesh_wave32, intel_wave16_key, lds_wave_fence_on, nan_scrub_on, native_f16_enabled, set_host_amd,
+    set_host_barycentrics, set_host_doubles, set_host_intel, set_host_max_wave, set_host_native_f16,
+    set_host_rdna2, set_host_typed_atomic64, size_uniform_on, uav_fence_group_on, uav_order_on, vmem_align4_on,
 };
 pub use mesh_bary::mesh_barycentric_pair;
 pub use mesh_link::{link_mesh, link_pixel, link_pixel_quad_masked, mesh_link_enabled, mesh_requires_link};

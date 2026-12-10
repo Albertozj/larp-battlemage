@@ -172,6 +172,9 @@ fn host_values(hash: &mut blake3::Hasher) {
     if !larp_shader::emit::host_typed_atomic64() {
         hash.update(b"no_host_typed_atomic64\0");
     }
+    if larp_shader::emit::native_f16_enabled() {
+        hash.update(b"native_f16_v1\0");
+    }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
 }
 
@@ -859,5 +862,23 @@ mod tests {
 
         assert_eq!(non_intel_a, non_intel_b);
         assert_ne!(non_intel_a, intel);
+    }
+
+    #[test]
+    fn native_f16_changes_host_signature() {
+        let prev = larp_shader::emit::native_f16_enabled();
+        larp_shader::emit::set_host_native_f16(false);
+        let sig_off = host_signature();
+        larp_shader::emit::set_host_native_f16(true);
+        let sig_on = host_signature();
+        larp_shader::emit::set_host_native_f16(prev);
+
+        if std::env::var("LARP_NATIVE_F16").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        }) {
+            assert_eq!(sig_off, sig_on);
+        } else {
+            assert_ne!(sig_off, sig_on);
+        }
     }
 }

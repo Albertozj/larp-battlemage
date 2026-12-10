@@ -2250,6 +2250,12 @@ pub fn host_is_intel() -> bool {
 static HOST_DOUBLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static HOST_TYPED_ATOMIC64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Tells the translator whether the host GPU supports `DoublePrecisionFloatShaderOps`.
 pub fn set_host_doubles(supported: bool) {
@@ -2279,6 +2285,29 @@ pub fn set_host_typed_atomic64(supported: bool) {
 /// Whether the host GPU supports native 64-bit typed UAV atomics (default `true`).
 pub fn host_typed_atomic64() -> bool {
     HOST_TYPED_ATOMIC64.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU supports `D3D12_OPTIONS4::Native16BitShaderOpsSupported`.
+pub fn set_host_native_f16(supported: bool) {
+    HOST_NATIVE_F16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether native SM 6.2+ `f32 -> f16` RTNE (`fptrunc float to half`) is enabled
+/// (`LARP_NATIVE_F16=0` disables; default enabled when `Native16BitShaderOpsSupported`).
+pub fn native_f16_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_NATIVE_F16.get() {
+        return v;
+    }
+    if !HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_NATIVE_F16").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        })
+    })
 }
 
 /// Whether mesh shaders with LDS declare SM 6.6 `WaveSize(32)` on Intel Arc
@@ -5852,6 +5881,16 @@ impl<'a> Lower<'a> {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[clamped_f]);
+        }
+        if native_f16_enabled() {
+            // SM 6.2+ native `fptrunc float to half` rounds to nearest even in 1 op (vs ~50).
+            // `UseNativeLowPrecision` and native datalayout are derived post-opt in `Shader::finish`.
+            let c = self.cur;
+            let half_ty = self.s.m.half();
+            let i16_ty = self.s.m.int(16);
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half_ty);
+            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16_ty);
+            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -17796,12 +17835,24 @@ mod int_image_load_tests {
         int_consts: Vec<i64>,
         float_consts: Vec<u32>,
         bin_ops: Vec<u64>,
+        casts: Vec<u64>,
         cmp_preds: Vec<u64>,
         barrier_modes: Vec<i64>,
         used_int_consts: Vec<i64>,
+        datalayout: String,
+        sfi0: u64,
+        shader_flags: Option<u64>,
     }
 
     fn dxil_inspect(dxil: &[u8]) -> DxilInfo {
+        let sfi0 = crate::dxbc::Container::parse(dxil)
+            .ok()
+            .and_then(|c| {
+                c.part(crate::dxbc::FourCC(*b"SFI0"))
+                    .and_then(|p| p.data.get(..8))
+                    .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            })
+            .unwrap_or(0);
         let start = dxil
             .windows(4)
             .position(|w| w == b"BC\xc0\xde")
@@ -17862,9 +17913,19 @@ mod int_image_load_tests {
         let mut int_consts = Vec::new();
         let mut float_consts = Vec::new();
         let mut bin_ops = Vec::new();
+        let mut casts = Vec::new();
         let mut cmp_preds = Vec::new();
         let mut barrier_modes = Vec::new();
         let mut used_int_consts = Vec::new();
+        let mut datalayout = String::new();
+        enum MdEntry {
+            Str,
+            Value(u64),
+            Node(Vec<u64>),
+        }
+        let mut mds: Vec<MdEntry> = Vec::new();
+        let mut last_named_md = String::new();
+        let mut named_mds: Vec<(String, Vec<u64>)> = Vec::new();
         let mut barrier_val_id: Option<u64> = None;
         let mut inst_id = 0usize;
 
@@ -17896,6 +17957,9 @@ mod int_image_load_tests {
                         ops.push(b.vbr(6));
                     }
                     match stack.last().map(|s| s.0) {
+                        Some(8) if code == 3 => {
+                            datalayout = ops.iter().map(|&c| c as u8 as char).collect();
+                        }
                         Some(8) if code == 7 || code == 8 => {
                             globals_and_funcs += 1;
                         }
@@ -17958,6 +18022,10 @@ mod int_image_load_tests {
                                     bin_ops.push(ops[2]);
                                     false
                                 }
+                                3 => {
+                                    casts.push(ops[2]);
+                                    false
+                                }
                                 28 => {
                                     cmp_preds.push(ops[2]);
                                     false
@@ -17985,6 +18053,14 @@ mod int_image_load_tests {
                                 inst_id += 1;
                             }
                         }
+                        Some(15) => match code {
+                            1 => mds.push(MdEntry::Str),
+                            2 if ops.len() >= 2 => mds.push(MdEntry::Value(ops[1])),
+                            3 => mds.push(MdEntry::Node(ops)),
+                            4 => last_named_md = ops.iter().map(|&c| c as u8 as char).collect(),
+                            10 => named_mds.push((std::mem::take(&mut last_named_md), ops)),
+                            _ => {}
+                        },
                         _ => {}
                     }
                 }
@@ -17992,14 +18068,48 @@ mod int_image_load_tests {
             }
         }
         let _ = symtab;
+        let md_int = |md_ref: u64| -> Option<i64> {
+            let idx = md_ref.checked_sub(1)? as usize;
+            let MdEntry::Value(val_id) = mds.get(idx)? else { return None };
+            let cidx = (*val_id as usize).checked_sub(globals_and_funcs)?;
+            match consts.get(cidx)? {
+                ConstVal::Int(v) => Some(*v),
+                _ => None,
+            }
+        };
+        let shader_flags = named_mds
+            .iter()
+            .find(|(name, _)| name == "dx.entryPoints")
+            .and_then(|(_, nodes)| nodes.first().copied())
+            .and_then(|entry_id| match mds.get(entry_id as usize) {
+                Some(MdEntry::Node(ops)) => ops.get(4).copied().and_then(|p| p.checked_sub(1)),
+                _ => None,
+            })
+            .and_then(|props_id| match mds.get(props_id as usize) {
+                Some(MdEntry::Node(props)) => {
+                    let mut found = None;
+                    for pair in props.chunks_exact(2) {
+                        if md_int(pair[0]) == Some(0) {
+                            found = md_int(pair[1]).map(|v| v as u64);
+                            break;
+                        }
+                    }
+                    found
+                }
+                _ => None,
+            });
         DxilInfo {
             names,
             int_consts,
             float_consts,
             bin_ops,
+            casts,
             cmp_preds,
             barrier_modes,
             used_int_consts,
+            datalayout,
+            sfi0,
+            shader_flags,
         }
     }
 
@@ -19031,5 +19141,206 @@ mod int_image_load_tests {
         super::TEST_UAV_ORDER.set(prev_order);
         super::TEST_HOST_WAVE32.set(prev_wave32);
         super::set_host_intel(prev_intel);
+    }
+
+    fn lower_test_cs(words: &[u32]) -> Vec<u8> {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 3,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    const LEGACY_DL: &str = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
+    const NATIVE_DL: &str = "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
+    const NATIVE_16BIT_FLAGS: u64 = (1 << 23) | (1 << 5);
+
+    #[test]
+    fn native_f16_positive_emits_fptrunc_flags_datalayout_and_validates() {
+        let _guard = INTEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::TEST_NATIVE_F16.replace(Some(true));
+
+        let rtne_words = vec![
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 1, 0),
+            vop1(0x00a, 0, 256 + 1), // v_cvt_f16_f32 v0, v1
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        let mut dxil = lower_test_cs(&rtne_words);
+        let info = dxil_inspect(&dxil);
+        assert_eq!(info.datalayout, NATIVE_DL);
+        assert!(info.casts.contains(&7), "expected Cast::FpTrunc (7): {:?}", info.casts);
+        assert!(info.casts.contains(&11), "expected Cast::Bitcast (11): {:?}", info.casts);
+        assert!(info.casts.contains(&1), "expected Cast::ZExt (1): {:?}", info.casts);
+        assert!(!info.names.iter().any(|n| n == "dx.op.legacyF32ToF16"));
+        let flags = info.shader_flags.expect("shader flags metadata");
+        assert_eq!(flags & NATIVE_16BIT_FLAGS, NATIVE_16BIT_FLAGS, "flags={flags:#x}");
+        assert_ne!(info.sfi0 & 0x4_0000, 0, "sfi0={:#x}", info.sfi0);
+        assert_eq!(info.sfi0 & 0x10, 0, "SFI0 min-precision bit 0x10 must stay 0: {:#x}", info.sfi0);
+        if let Ok(mut val) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            val.validate(&mut dxil).expect("dxil.dll validation of native f16 RTNE shader");
+        }
+
+        // RTZ path (`v_cvt_pkrtz_f16_f32`) must stay untouched on legacyF32ToF16 with no native 16-bit flags.
+        let rtz_words = vec![
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 1, 0),
+            vop1(0x001, 2, 1),
+            vop2(0x2f, 0, 2, 256 + 1), // v_cvt_pkrtz_f16_f32 v0, v1, v2
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        let mut rtz_dxil = lower_test_cs(&rtz_words);
+        let rtz_info = dxil_inspect(&rtz_dxil);
+        assert_eq!(rtz_info.datalayout, LEGACY_DL);
+        assert!(rtz_info.names.iter().any(|n| n == "dx.op.legacyF32ToF16"));
+        assert!(!rtz_info.casts.contains(&7), "RTZ must not emit FpTrunc");
+        assert_eq!(rtz_info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
+        assert_eq!(rtz_info.sfi0 & 0x4_0000, 0);
+        assert_eq!(rtz_info.sfi0 & 0x10, 0);
+        if let Ok(mut val) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            val.validate(&mut rtz_dxil).expect("dxil.dll validation of RTZ shader");
+        }
+
+        super::TEST_NATIVE_F16.set(prev);
+    }
+
+    #[test]
+    fn native_f16_dead_conversion_leaves_no_native_flags_or_datalayout() {
+        let _guard = INTEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::TEST_NATIVE_F16.replace(Some(true));
+
+        let dead_words = vec![
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 1, 0),
+            vop1(0x00a, 0, 256 + 1), // v_cvt_f16_f32 v0, v1 (overwritten immediately)
+            vop1(0x001, 0, 256 + 1), // v_mov_b32 v0, v1
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        let mut dxil = lower_test_cs(&dead_words);
+        let info = dxil_inspect(&dxil);
+        assert_eq!(info.datalayout, LEGACY_DL);
+        assert!(!info.casts.contains(&7), "dead FpTrunc must be DCE'd: {:?}", info.casts);
+        assert_eq!(info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
+        assert_eq!(info.sfi0 & 0x4_0000, 0);
+        assert_eq!(info.sfi0 & 0x10, 0);
+        if let Ok(mut val) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            val.validate(&mut dxil).expect("dxil.dll validation after DCE of dead fptrunc");
+        }
+
+        super::TEST_NATIVE_F16.set(prev);
+    }
+
+    #[test]
+    fn native_f16_off_and_non_fp16_byte_identical() {
+        let _guard = INTEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let non_fp16_words = vec![
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 0, 0),
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        let prev = super::TEST_NATIVE_F16.replace(Some(false));
+        let dxil_off = lower_test_cs(&non_fp16_words);
+        super::TEST_NATIVE_F16.set(Some(true));
+        let dxil_on = lower_test_cs(&non_fp16_words);
+        assert_eq!(dxil_off, dxil_on, "non-FP16 shader must be byte-for-byte identical");
+
+        let rtne_words = vec![
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 1, 0),
+            vop1(0x00a, 0, 256 + 1),
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        super::TEST_NATIVE_F16.set(Some(false));
+        let mut sw_dxil = lower_test_cs(&rtne_words);
+        let sw_info = dxil_inspect(&sw_dxil);
+        assert_eq!(sw_info.datalayout, LEGACY_DL);
+        assert!(!sw_info.casts.contains(&7));
+        assert_eq!(sw_info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
+        assert_eq!(sw_info.sfi0 & 0x4_0000, 0);
+        assert_eq!(sw_info.sfi0 & 0x10, 0);
+        if let Ok(mut val) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            val.validate(&mut sw_dxil).expect("dxil.dll validation of software RTNE shader");
+        }
+
+        super::TEST_NATIVE_F16.set(prev);
     }
 }

@@ -144,6 +144,7 @@ static HOST_DOUBLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static HOST_ROVS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static HOST_TYPED_ATOMIC64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the host GPU is an Intel adapter (`0x8086`).
 pub(crate) fn is_intel() -> bool {
@@ -202,6 +203,11 @@ pub(crate) fn host_barycentrics() -> bool {
 #[allow(dead_code)]
 pub(crate) fn host_typed_atomic64() -> bool {
     HOST_TYPED_ATOMIC64.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn host_native_16bit() -> bool {
+    HOST_NATIVE_16BIT.load(Ordering::Relaxed)
 }
 
 fn encode_intel_gen(intel_gen: Option<crate::intelgen::IntelGen>) -> u8 {
@@ -2131,6 +2137,17 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_doubles(doubles);
         larp_shader::emit::set_host_barycentrics(barycentrics);
         larp_shader::emit::set_host_typed_atomic64(typed_atomic64 || !rovs);
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native_16bit = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        HOST_NATIVE_16BIT.store(native_16bit, Ordering::Relaxed);
+        larp_shader::emit::set_host_native_f16(native_16bit);
 
         // Disable D3D12 background shader recompiles on Intel (`LARP_D3D12_BACKGROUND=0`
         // default on Intel; `=1` to re-enable) so IGC background threads do not stall gameplay.

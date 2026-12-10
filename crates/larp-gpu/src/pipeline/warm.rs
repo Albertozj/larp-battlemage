@@ -819,4 +819,98 @@ mod diag_tests {
         assert!(wave16_cs > 0, "expected at least one Wave16 compute shader to be probed");
         assert_eq!(val_err + pso_err, 0, "Wave16 compute probe had failures: {failed:?}");
     }
+
+    #[test]
+    #[ignore = "offline diag: compares native_f16 off vs on for 3 hot Prison shaders"]
+    fn diag_native_f16_prison_shaders() {
+        const TARGETS: &[&str] = &["f8425d3c03df62a0", "e4576c6eca0f8ce3", "0709e8356abd9082"];
+        let path = diag_dir().join("created-shaders.bin");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let mut stored = super::super::created::ListedShaders::new(&bytes);
+        let mut validator = Validator::load(Validator::default_path().as_deref())
+            .expect("load dxil.dll validator");
+        let dxc = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe");
+        assert!(dxc.exists(), "dxc.exe not found at {}", dxc.display());
+
+        let prev_intel = larp_shader::emit::host_is_intel();
+        let prev_native_f16 = larp_shader::emit::native_f16_enabled();
+        larp_shader::emit::set_host_amd(false);
+        larp_shader::emit::set_host_intel(true);
+        larp_shader::emit::set_host_max_wave(32);
+
+        let dump_stats = |dxil: &[u8], tag: &str| -> (usize, usize, usize) {
+            let tmp = std::env::temp_dir().join(format!("larp_prison_{tag}.dxil"));
+            std::fs::write(&tmp, dxil).expect("write temp dxil");
+            let out = std::process::Command::new(dxc)
+                .arg("-dumpbin")
+                .arg(&tmp)
+                .output()
+                .expect("run dxc -dumpbin");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(out.status.success(), "dxc -dumpbin failed for {tag}");
+            let text = String::from_utf8_lossy(&out.stdout);
+            let total_lines = text.lines().count();
+            let mut in_main = false;
+            let mut main_lines = 0usize;
+            let mut fptrunc_count = 0usize;
+            for line in text.lines() {
+                if line.starts_with("define void @main()") {
+                    in_main = true;
+                    continue;
+                }
+                if in_main {
+                    if line.trim() == "}" {
+                        in_main = false;
+                        continue;
+                    }
+                    if !line.trim().is_empty() {
+                        main_lines += 1;
+                    }
+                    if line.contains("fptrunc float") {
+                        fptrunc_count += 1;
+                    }
+                }
+            }
+            (total_lines, main_lines, fptrunc_count)
+        };
+
+        for &hash in TARGETS {
+            let shader = ["compute", "pixel", "mesh", "vertex", "geometry"]
+                .into_iter()
+                .find_map(|st| stored.resolve(st, hash))
+                .unwrap_or_else(|| panic!("shader {hash} not found in {}", path.display()));
+
+            larp_shader::emit::set_host_native_f16(false);
+            let mut off = larp_shader::emit::translate(&shader.container)
+                .unwrap_or_else(|e| panic!("translate off {hash}: {e}"));
+            let off_val = validator.validate(&mut off.dxil);
+            let (off_total, off_main, off_fptrunc) = dump_stats(&off.dxil, &format!("{hash}_off"));
+
+            larp_shader::emit::set_host_native_f16(true);
+            let mut on = larp_shader::emit::translate(&shader.container)
+                .unwrap_or_else(|e| panic!("translate on {hash}: {e}"));
+            let on_val = validator.validate(&mut on.dxil);
+            let (on_total, on_main, on_fptrunc) = dump_stats(&on.dxil, &format!("{hash}_on"));
+
+            println!(
+                "PRISON {hash} ({:?}): off={}B main_ir={} total={} fptrunc={} val={:?} | on={}B main_ir={} total={} fptrunc={} val={:?}",
+                on.stage,
+                off.dxil.len(),
+                off_main,
+                off_total,
+                off_fptrunc,
+                off_val,
+                on.dxil.len(),
+                on_main,
+                on_total,
+                on_fptrunc,
+                on_val
+            );
+            assert!(off_val.is_ok(), "off {hash} failed dxil.dll validation: {off_val:?}");
+            assert!(on_val.is_ok(), "on {hash} failed dxil.dll validation: {on_val:?}");
+        }
+
+        larp_shader::emit::set_host_native_f16(prev_native_f16);
+        larp_shader::emit::set_host_intel(prev_intel);
+    }
 }
