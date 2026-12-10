@@ -25,7 +25,7 @@
 //
 // The interface is the translation's: user data b0 space0, 8 dwords (4: table 0, root parameter 0; 5: table 1,
 // root parameter 1; 6: Other(260)); t252, t253 space1; views from the heap typed as the translation's handles
-// (table 0 +0x780 RWBuffer<float4>, read .x and written whole; table 1 +0x0 a raw SRV; +0x20 and +0x40 raw
+// (table 0 +0x780 RWBuffer<uint>, read and written as scalar uint; table 1 +0x0 a raw SRV; +0x20 and +0x40 raw
 // UAVs, read only, their strides 8 and 100 the translation's, from the container's resource entries; +0x60 a
 // constant view read as raw bytes, README "Descriptors"). [numthreads(1024, 1, 1)] and
 // [WaveSize(32)] as the translation: the code takes host waves of 32.
@@ -97,8 +97,8 @@
 // - The console's v_rcp_iflag_f32 (0x58) is an approximation; here, as in the translation, a division. The
 //   corrections (0x98-0xc4) make the quotient exact for s10 != 0; for s10 == 0 the result is the host's
 //   conversion of +inf.
-// - The typed buffer is read and written as the translation types it, RWBuffer<float4>, the word as the bits
-//   of x: that the bits reach the texel unchanged rests on the format of the host's view.
+// - The typed buffer is read and written as the translation types it, RWBuffer<uint>, matching the host's
+//   R32_UINT view, so the word's bits reach the texel unchanged.
 // - The strides of table 1 +0x40 and +0x20 (100, 8) are the translation's, not read in the listing (they are
 //   the console descriptors').
 // - The bounds kept above, for want of a bound in the listing.
@@ -169,7 +169,7 @@ void main(uint3 group_id : SV_GroupID)
     uint count = k.y;
     uint width = k.z;
     // 0x38: table 0 +0x780, the typed buffer read at 0x124 and written at 0x10f4.
-    RWBuffer<float4> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
     uint x, y;
     divide(gid, width, y, x);                   // v1 = x, v2 = y
@@ -189,7 +189,7 @@ void main(uint3 group_id : SV_GroupID)
     uint word = 0u;
     if (in_x && in_y && gid < count)
     {
-        word = asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x);
+        word = words[min((count << 1u) + gid, MAX_ELEMENT)];
         live = true;
     }
 
@@ -285,7 +285,7 @@ void main(uint3 group_id : SV_GroupID)
 
     // 0x1060-0x110c: per class of the thread, its element: the class's first, dword 2 c of table 1 +0x20
     // (stride 8; descriptor 0x1060, load 0x10b8), plus the group's, the wave's and the lane's; there the word
-    // (y << 8) | x | (word << 16), in the four components of table 0 +0x780's typed buffer.
+    // (y << 8) | x | (word << 16), to table 0 +0x780's typed uint buffer.
     if (live)
     {
         uint fe = list_word(table1, 32u);
@@ -300,7 +300,7 @@ void main(uint3 group_id : SV_GroupID)
                 uint first_c = fv.Load((c << 3u) + fs);
                 uint in_wave = below[c] + (upper ? xch[lower_wave + c] : 0u);
                 uint at = first_c + lds[800u + c] + lds[w + (c << 5u)] + in_wave;
-                words[min(at, MAX_ELEMENT)] = asfloat(uint4(value, value, value, value));
+                words[min(at, MAX_ELEMENT)] = value;
             }
         }
     }

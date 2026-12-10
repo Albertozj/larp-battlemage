@@ -199,17 +199,33 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
-/// first that exists of `<executable's folder>\shader-replace` and
+/// first that exists of `<executable's folder>\shader-replace`,
+/// `<executable's folder>\..\shader-replace`, and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+    let env_dir = std::env::var_os("LARP_SHADER_REPLACE");
+    if env_dir.is_some() {
+        return folder_from(env_dir, Path::new("."));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    folder_from(None, at)
+}
+
+fn folder_from(env_dir: Option<std::ffi::OsString>, at: &Path) -> Result<PathBuf, String> {
+    if let Some(dir) = env_dir {
+        return Ok(PathBuf::from(dir));
+    }
+    let looked: Vec<PathBuf> = [
+        Some(at),
+        at.parent(),
+        at.parent().and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|d| d.join("shader-replace"))
+    .collect();
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -830,4 +846,81 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_from;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "larp_shader_replace_test_{}_{}_{}",
+                std::process::id(),
+                n,
+                tag
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test root");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn folder_lookup_precedence_and_parent_fallback() {
+        let root = TempDir::new("precedence");
+        let repo = root.path().join("repo");
+        let target = repo.join("target");
+        let exe_dir = target.join("release");
+        std::fs::create_dir_all(&exe_dir).expect("create exe_dir");
+
+        let cand_exe = exe_dir.join("shader-replace");
+        let cand_parent = target.join("shader-replace");
+        let cand_grandparent = repo.join("shader-replace");
+
+        // None exist: error must list all 3 candidate folders in strict priority order.
+        let err = folder_from(None, &exe_dir).unwrap_err();
+        let expected_list = format!(
+            "{}, {}, {}",
+            cand_exe.display(),
+            cand_parent.display(),
+            cand_grandparent.display()
+        );
+        assert!(err.contains(&expected_list), "unexpected error: {err}");
+
+        // Only <exe>\..\..\shader-replace exists.
+        std::fs::create_dir_all(&cand_grandparent).expect("create grandparent");
+        assert_eq!(folder_from(None, &exe_dir).unwrap(), cand_grandparent);
+
+        // <exe>\..\shader-replace exists and wins over <exe>\..\..\shader-replace.
+        std::fs::create_dir_all(&cand_parent).expect("create parent");
+        assert_eq!(folder_from(None, &exe_dir).unwrap(), cand_parent);
+
+        // <exe>\shader-replace exists and wins over <exe>\..\shader-replace.
+        std::fs::create_dir_all(&cand_exe).expect("create exe");
+        assert_eq!(folder_from(None, &exe_dir).unwrap(), cand_exe);
+
+        // LARP_SHADER_REPLACE wins over all exe-relative candidates.
+        let env_override = root.path().join("custom-env-dir");
+        assert_eq!(
+            folder_from(Some(OsString::from(&env_override)), &exe_dir).unwrap(),
+            env_override
+        );
+    }
 }
