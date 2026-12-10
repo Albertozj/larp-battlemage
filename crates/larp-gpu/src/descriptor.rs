@@ -325,6 +325,11 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Defer dropping the host descriptor heap until in-flight GPU
+        // submissions that may still reference it have completed.
+        if let Some(Some(host)) = self.host.take() {
+            crate::host::retire(host);
+        }
     }
 }
 

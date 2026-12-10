@@ -156,6 +156,65 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// Whether typed buffer views are widened on Intel so raw accesses through a typed
+/// view reach all of its bytes (`LARP_WIDE_TYPED_VIEWS=0|1`, default on for Intel).
+pub(crate) fn wide_typed_views() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| std::env::var("LARP_WIDE_TYPED_VIEWS").ok().map(|v| v.trim() != "0"))
+        .unwrap_or_else(crate::host::is_intel)
+}
+
+/// Widened element count for a typed buffer view of `count` elements of `format`
+/// starting at element `first` of a host buffer of `width` bytes.
+pub(crate) fn wide_typed(format: u32, first: u64, count: u32, width: u64) -> u32 {
+    let Some((bytes, 1)) = element(format) else {
+        return count;
+    };
+    if bytes < 2 {
+        return count;
+    }
+    let left = (width / bytes).saturating_sub(first);
+    let wide = (u64::from(count) * bytes).min(left).min(u64::from(u32::MAX));
+    wide.max(u64::from(count)) as u32
+}
+
+/// Whether a raw access through a typed view of `count` elements of `format`, made `made`
+/// elements long, reaches every byte of the view's `count` elements on Intel.
+pub(crate) fn typed_reach_whole(format: u32, count: u32, made: u32) -> bool {
+    element(format).is_some_and(|(bytes, block)| block == 1 && u64::from(made) >= u64::from(count) * bytes)
+}
+
+#[cfg(test)]
+mod typed_reach_tests {
+    #[test]
+    fn wide_typed_and_reach_whole() {
+        const R32_UINT: u32 = 42;
+        const R8_UINT: u32 = 62;
+        const RGBA32_FLOAT: u32 = 2;
+
+        // 256-bin histogram in a 64 KiB buffer: widened to 1024 elements so raw atomics reach all 1024 bytes.
+        let made = super::wide_typed(R32_UINT, 0, 256, 65536);
+        assert_eq!(made, 1024);
+        assert!(super::typed_reach_whole(R32_UINT, 256, made));
+
+        // 52-byte tile counter at offset 0 in 64 KiB buffer: reaches all 52 bytes.
+        let made = super::wide_typed(R32_UINT, 0, 13, 65536);
+        assert_eq!(made, 52);
+        assert!(super::typed_reach_whole(R32_UINT, 13, made));
+
+        // Tail of buffer: cannot widen past buffer end -> reach is short.
+        let last = super::wide_typed(R32_UINT, (65536 - 52) / 4, 13, 65536);
+        assert_eq!(last, 13);
+        assert!(!super::typed_reach_whole(R32_UINT, 13, last));
+
+        assert!(super::typed_reach_whole(R8_UINT, 100, 100));
+        assert!(!super::typed_reach_whole(RGBA32_FLOAT, 4, 16));
+        assert!(super::typed_reach_whole(RGBA32_FLOAT, 4, 64));
+        assert!(!super::typed_reach_whole(0, 4, 1 << 20));
+    }
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
@@ -505,6 +564,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -564,6 +624,7 @@ fn twin_texture(
         }
         texture.map(|texture| {
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -632,6 +693,15 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
     // A stand-in target is typed.
     (format != own && format != target_format(own)).then_some(own)
+}
+
+/// The title's DXGI format for a non-buffer resource object, if `this` is non-null.
+pub(crate) fn texture_format(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    (r.desc.dimension != BUFFER).then_some(r.desc.format)
 }
 
 /// Depth formats with their typeless family: depth textures that shaders
@@ -2349,6 +2419,9 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    crate::residency::set_resource(&host.device, &t, priority);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

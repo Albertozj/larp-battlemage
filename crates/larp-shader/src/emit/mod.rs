@@ -111,6 +111,8 @@ pub mod host;
 pub mod key;
 mod lower;
 mod made;
+mod mesh_bary;
+mod mesh_link;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -125,14 +127,20 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    barrier_group_on, bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs,
+    host_barycentrics, host_doubles, host_is_intel, host_max_wave, host_typed_atomic64, host_uses_wave32,
+    intel_mesh_wave32, intel_wave16_key, lds_wave_fence_on, nan_scrub_on, set_host_amd, set_host_barycentrics,
+    set_host_doubles, set_host_intel, set_host_max_wave, set_host_rdna2, set_host_typed_atomic64,
+    size_uniform_on, uav_fence_group_on, uav_order_on, vmem_align4_on,
 };
-pub use rect::rect_list_gs;
+pub use mesh_bary::mesh_barycentric_pair;
+pub use mesh_link::{link_mesh, link_pixel, link_pixel_quad_masked, mesh_link_enabled, mesh_requires_link};
+pub use rect::{rect_list_gs, triangle_barycentric_gs};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_HALF_FLOAT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -347,6 +355,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// asks for).
 fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
+    lower::note_wave16_program(container);
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
@@ -501,15 +510,24 @@ pub fn learned_takes(container: &[u8]) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: the programs of [`DEFAULT_NO_LIVE_QUADS`] on an AMD host,
-    /// none on another.
+    /// Not set, or not readable: depth-only (`out == 0`) on Intel, the programs of
+    /// [`DEFAULT_NO_LIVE_QUADS`] on AMD, none on NVIDIA.
     ByHost,
     /// `0`, `off`, `none`.
     None,
     /// `1`, `on`, `all`.
     All,
+    /// `depth_only`, `depth`: pixel programs with zero output signature elements (`OSG1 == 0`).
+    DepthOnly,
     /// A list of program hashes (16 hex digits each, by commas), in order.
     Named(Vec<u64>),
+}
+
+fn is_depth_only_ps(c: &Container) -> bool {
+    c.part(FourCC::OSG1)
+        .and_then(|p| crate::dxbc::u32_at(p.data, 0).ok())
+        .unwrap_or(0)
+        == 0
 }
 
 fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
@@ -518,6 +536,7 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
         "" => NoLiveQuads::ByHost,
         "0" | "off" | "none" => NoLiveQuads::None,
         "1" | "on" | "all" => NoLiveQuads::All,
+        "depth_only" | "depth" => NoLiveQuads::DepthOnly,
         list => {
             let hash = |h: &str| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten();
             let named: Option<Vec<u64>> = list.split(',').map(str::trim).filter(|h| !h.is_empty()).map(hash).collect();
@@ -527,7 +546,7 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
                     named.dedup();
                     NoLiveQuads::Named(named)
                 }
-                // One name that is no hash: as not set, so an AMD host keeps its default.
+                // One name that is no hash: as not set, so an AMD/Intel host keeps its default.
                 _ => NoLiveQuads::ByHost,
             }
         }
@@ -536,24 +555,29 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
 
 impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, host_amd: bool, host_intel: bool, hash: u64, depth_only: bool) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            NoLiveQuads::ByHost => {
+                (host_intel && depth_only) || (host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok())
+            }
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
+            NoLiveQuads::DepthOnly => depth_only,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
     /// What the translation cache keys: nothing when no program is taken, so the keys of
     /// the hosts and runs it changes nothing for stay as they were.
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host_amd: bool, host_intel: bool) -> Option<String> {
         match self {
+            NoLiveQuads::ByHost if host_intel => Some("depth_only".to_owned()),
             NoLiveQuads::ByHost => host_amd.then(|| {
                 DEFAULT_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
             }),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::DepthOnly => Some("depth_only".to_owned()),
             NoLiveQuads::Named(named) => {
                 Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
             }
@@ -568,9 +592,9 @@ fn no_live_quads() -> &'static NoLiveQuads {
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
 /// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
-/// at each call (`set_host_amd`, when the host device is made), not kept.
+/// at each call (`set_host_amd`/`set_host_intel`, when the host device is made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
-    no_live_quads().key(lower::host_is_amd())
+    no_live_quads().key(lower::host_is_amd(), lower::host_is_intel())
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -594,7 +618,8 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
+    let depth_only = is_depth_only_ps(c);
+    let takes = no_live_quads().takes(lower::host_is_amd(), lower::host_is_intel(), h, depth_only)
         || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
     if takes && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -684,15 +709,14 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
-            }
-            r => r,
+    let gone = by_hash::stripped_gone(c);
+    ir::with_gone(gone, || match emit_forms(c, native, p, st, io, res) {
+        // A descriptor only measured: once more with eight-dword loads taken for 2D
+        // images ([`lower::with_measured_descriptors`]).
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+            lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
         }
+        r => r,
     })
 }
 
@@ -917,6 +941,24 @@ fn emit_forms(
                 return again.map(|(shader, _)| shader);
             }
         }
+        // Still at 64 lanes: the host refuses the pipeline (E_INVALIDARG) and the program
+        // never runs. Once more without the cautious half of the stall guard of
+        // `ir::without_skips` (from larp-dilih 1.1 / larp-frontier): with it
+        // CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its two variants
+        // (67353810417f6c19, 4e9b58cc637d9272) keep the skip in front of the thread-0 prefix
+        // sum over the group's waves, whose two loops are bounded by scalar counters and end
+        // on any wave; Wave32 hosts (NVIDIA / Intel Arc) refused all three, leaving the
+        // title's material classification indirect-dispatch lists uncounted.
+        if matches!(&original, Ok((_, Some(64)))) {
+            if ir::stall_guard_off() {
+                ir::note_still_wide();
+            } else {
+                let (again, wide) = ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                if again.is_ok() && !wide {
+                    return again;
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
@@ -1129,6 +1171,9 @@ fn emit_program(
         .part(FourCC::PSV0)
         .and_then(|p| psv_interps(p.data, pixel));
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
+    if pixel && !lower::host_barycentrics() {
+        interpolated.retain(|e| e.kind != 28);
+    }
     for e in interpolated {
         let from_psv = psv_modes.as_ref().and_then(|m| {
             let key = match e.row {
@@ -1194,7 +1239,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        lower::with_unwritten_lds(by_hash::unwritten_lds(c), || lower::lower(&parts))
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1216,7 +1263,21 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
-        root_indexed_views: res.root_indexed_views.clone(),
+        root_indexed_views: res
+            .root_indexed_views
+            .iter()
+            .copied()
+            .chain(
+                l.raw_tables
+                    .iter()
+                    .map(|&(slot, descriptor)| crate::resource::RootIndexedView::raw_read(slot, descriptor)),
+            )
+            .chain(
+                l.raw_both
+                    .iter()
+                    .map(|&(slot, descriptor)| crate::resource::RootIndexedView::raw_both(slot, descriptor)),
+            )
+            .collect(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
@@ -1377,16 +1438,23 @@ mod no_live_quads_tests {
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
     #[test]
-    fn unset_takes_the_default_list_on_an_amd_host_and_none_on_another() {
+    fn unset_takes_the_default_list_on_amd_depth_only_on_intel_and_none_on_nvidia() {
         assert!(DEFAULT_NO_LIVE_QUADS.windows(2).all(|w| w[0] < w[1]), "the default list is searched: keep it in order");
         for unset in [None, Some(""), Some("  ")] {
             let asked = parse_no_live_quads(unset);
             assert_eq!(asked, NoLiveQuads::ByHost);
             for program in DEFAULT_NO_LIVE_QUADS {
-                assert!(asked.takes(true, program));
-                assert!(!asked.takes(false, program));
+                assert!(asked.takes(true, false, program, false));
+                assert!(asked.takes(true, false, program, true));
+                assert!(asked.takes(false, true, program, true));
+                assert!(!asked.takes(false, true, program, false));
+                assert!(!asked.takes(false, false, program, false));
+                assert!(!asked.takes(false, false, program, true));
             }
-            assert!(!asked.takes(true, A + 1));
+            assert!(!asked.takes(true, false, A + 1, false));
+            assert!(asked.takes(false, true, A + 1, true));
+            assert!(!asked.takes(false, true, A + 1, false));
+            assert!(!asked.takes(false, false, A + 1, true));
         }
     }
 
@@ -1395,12 +1463,18 @@ mod no_live_quads_tests {
         for off in ["0", "off", "none", " OFF "] {
             let asked = parse_no_live_quads(Some(off));
             assert_eq!(asked, NoLiveQuads::None, "{off:?}");
-            assert!(!asked.takes(true, A) && !asked.takes(false, A));
+            assert!(!asked.takes(true, false, A, true) && !asked.takes(false, true, A, true) && !asked.takes(false, false, A, true));
         }
         for all in ["1", "on", "all", "All"] {
             let asked = parse_no_live_quads(Some(all));
             assert_eq!(asked, NoLiveQuads::All, "{all:?}");
-            assert!(asked.takes(true, A) && asked.takes(false, A));
+            assert!(asked.takes(true, false, A, false) && asked.takes(false, true, A, false) && asked.takes(false, false, A, false));
+        }
+        for depth in ["depth_only", "depth", " DEPTH_ONLY "] {
+            let asked = parse_no_live_quads(Some(depth));
+            assert_eq!(asked, NoLiveQuads::DepthOnly, "{depth:?}");
+            assert!(asked.takes(false, false, A, true) && asked.takes(false, true, A, true));
+            assert!(!asked.takes(false, false, A, false) && !asked.takes(false, true, A, false));
         }
     }
 
@@ -1408,9 +1482,9 @@ mod no_live_quads_tests {
     fn a_list_takes_the_programs_it_names_only_on_any_host() {
         let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
         assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
-        for amd in [false, true] {
-            assert!(asked.takes(amd, A) && asked.takes(amd, B));
-            assert!(!asked.takes(amd, A + 1));
+        for (amd, intel) in [(false, false), (true, false), (false, true)] {
+            assert!(asked.takes(amd, intel, A, false) && asked.takes(amd, intel, B, false));
+            assert!(!asked.takes(amd, intel, A + 1, true));
         }
     }
 
@@ -1426,28 +1500,37 @@ mod no_live_quads_tests {
     /// one it changes something for is never served the other form's.
     #[test]
     fn the_cache_key_differs_exactly_where_the_translations_do() {
-        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
-        // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
-        assert_eq!(key(None, false), None);
-        assert_eq!(key(Some("0"), false), None);
-        assert_eq!(key(Some("0"), true), None);
+        let key = |value: Option<&str>, amd: bool, intel: bool| parse_no_live_quads(value).key(amd, intel);
+        // As before the switch: NVIDIA with it unset or off, AMD/Intel with it off.
+        assert_eq!(key(None, false, false), None);
+        assert_eq!(key(Some("0"), false, false), None);
+        assert_eq!(key(Some("0"), true, false), None);
+        assert_eq!(key(Some("0"), false, true), None);
+        // Intel's default is `depth_only` (matches explicit `depth_only`/`depth`, differs from `all`).
+        assert_eq!(key(None, false, true).as_deref(), Some("depth_only"));
+        assert_eq!(key(None, false, true), key(Some("depth_only"), false, false));
+        assert_eq!(key(None, false, true), key(Some("depth"), false, true));
+        assert_ne!(key(None, false, true), key(Some("all"), false, true));
         // An AMD host's default is its list, keyed as that list asked for is; `all` is another key.
-        assert_eq!(key(None, true).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
-        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false), key(None, true));
-        assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
-        assert_ne!(key(Some("1"), true), key(None, true));
+        assert_eq!(key(None, true, false).as_deref(), Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a"));
+        assert_eq!(key(Some("c10e7d95d8266d2a,59b1ba494f18c894,43fc2af1f70920f1"), false, false), key(None, true, false));
+        assert_eq!(key(Some("ALL"), false, false).as_deref(), Some("all"));
+        assert_ne!(key(Some("1"), true, false), key(None, true, false));
         // A list is keyed by its programs, however it is written.
-        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
+        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true, false);
         assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
-        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
-        assert_ne!(list, key(Some("all"), true));
-        assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
+        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false, false), list);
+        assert_ne!(list, key(Some("all"), true, false));
+        assert_ne!(key(Some("c10e7d95d8266d2a"), true, false), list);
         // What is keyed takes programs, and what is not keyed takes none.
-        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
-            for amd in [false, true] {
+        for value in [None, Some("0"), Some("all"), Some("depth_only"), Some("c10e7d95d8266d2a"), Some("junk")] {
+            for (amd, intel) in [(false, false), (true, false), (false, true)] {
                 let asked = parse_no_live_quads(value);
-                let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
-                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
+                let takes_some = asked.takes(amd, intel, A, true)
+                    || asked.takes(amd, intel, A, false)
+                    || asked.takes(amd, intel, B, true)
+                    || asked.takes(amd, intel, B, false);
+                assert_eq!(asked.key(amd, intel).is_some(), takes_some, "{value:?} amd={amd} intel={intel}");
             }
         }
     }

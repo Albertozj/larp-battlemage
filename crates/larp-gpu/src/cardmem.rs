@@ -265,8 +265,19 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| {
+            *BY_BUDGET.get_or_init(|| share_pool_for_budget(f.budget, crate::host::is_intel()))
+        }),
     })
+}
+
+/// Returns whether `poolheap` alias sharing should be enabled by default for
+/// `budget`. AMD and NVIDIA keep the 10 GiB cutoff untouched; Intel Arc D3D12
+/// defaults off because overlapping RT/DS/UAV/buffer resources in a shared
+/// Tier-2 placed heap corrupt HDR exposure and Xe2 CCS surfaces without
+/// explicit aliasing/discard barriers (`LARP_ALIAS_SHARE=1` still overrides).
+fn share_pool_for_budget(budget: u64, intel: bool) -> bool {
+    !intel && budget < SHARE_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -327,7 +338,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -351,4 +362,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_pool_threshold_intel_vs_other() {
+        // AMD / NVIDIA keep the 10 GiB cutoff untouched.
+        assert!(share_pool_for_budget((10 << 30) - 1, false));
+        assert!(!share_pool_for_budget(10 << 30, false));
+        assert!(!share_pool_for_budget((10 << 30) + (900 << 20), false));
+
+        // Intel Arc defaults off (explicit LARP_ALIAS_SHARE=1 still overrides).
+        assert!(!share_pool_for_budget(8 << 30, true));
+        assert!(!share_pool_for_budget((10 << 30) + (900 << 20), true));
+        assert!(!share_pool_for_budget(12 << 30, true));
+        assert!(!share_pool_for_budget((14 << 30) + (500 << 20), true));
+    }
 }

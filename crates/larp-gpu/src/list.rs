@@ -131,6 +131,36 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Work units recorded into the current host list since its open or last
+    /// length cut (`LARP_LIST_CUT`).
+    cut_units: u32,
+}
+
+/// Dropped title lists' host lists awaiting GPU fence completion under
+/// `LARP_COMMAND_MEMORY=keep`. Each entry is tagged with `crate::host::started()`
+/// at drop time; once `crate::host::finished() >= tag`, `drain_dropped_pending()`
+/// closes (if still recording), releases, strips cold `Pool::Bind` buffers, and
+/// recycles the `HostList` back into `IDLE` so command allocators are reused
+/// instead of leaking forever.
+static DROPPED_PENDING: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+static DROPPED_RECYCLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for List {
+    fn drop(&mut self) {
+        if keep_command_memory() {
+            let tag = crate::host::started();
+            let mut kept = Vec::new();
+            if let Some(host) = self.host.take() {
+                kept.push(Idle(host, tag));
+            }
+            for part in std::mem::take(&mut self.earlier) {
+                kept.push(Idle(part.host, tag));
+            }
+            if !kept.is_empty() {
+                DROPPED_PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
+            }
+        }
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -175,7 +205,6 @@ pub(crate) fn tables_done(lists: &[This]) {
 /// host knows them by: its earlier parts, then the one it records in.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn host_parts(this: This) -> Vec<usize> {
-    use windows::core::Interface;
     if this.is_null() {
         return Vec::new();
     }
@@ -183,7 +212,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     // into it.
     let list = unsafe { &*this.cast::<List>() };
     (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
-        .map(|h| h.list.as_raw() as usize)
+        .map(|h| h.list_raw() as usize)
         .collect()
 }
 
@@ -226,9 +255,13 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    // Charge RT build/copy recordings toward `LARP_LIST_CUT` so they cannot push
+    // a near-full host list past Battlemage's command-memory budget.
+    maybe_cut(this, 16);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    host.leave_mesh();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -281,6 +314,188 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
+/// Under `LARP_COMMAND_MEMORY=keep`, keep per-list `Pool::Bind` buffers
+/// (`card_constants`, `indirect_args`) warm on this many hottest LIFO idle
+/// lists, and release them (strictly after GPU completion) on cold overflow
+/// lists so peak list-cut bursts do not pin VRAM forever.
+const IDLE_BIND_KEEP: usize = 64;
+
+/// Whether host command lists and their command memory are never released
+/// (`LARP_COMMAND_MEMORY`, default `keep` on Intel Arc `0x8086`, `release` on
+/// other cards). On Intel Arc Battlemage (`32.0.101.9175`), releasing command
+/// lists or allocators that recorded title draws causes `0x8000...` GPU page
+/// faults in other running lists.
+fn keep_command_memory() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = match std::env::var("LARP_COMMAND_MEMORY").ok().as_deref().map(str::trim) {
+            Some("release" | "0" | "off") => false,
+            Some("keep" | "1" | "on") => true,
+            _ => crate::host::is_intel(),
+        };
+        if keep {
+            tracing::warn!(
+                "host lists and their command allocators are never released on this card: an Intel Arc card loses its device once command memory the title's draws were recorded into is released (LARP_COMMAND_MEMORY=release: as on other cards)"
+            );
+        }
+        keep
+    })
+}
+
+/// Work-unit cap per host list (`LARP_LIST_CUT`): `192` on Intel Arc Battlemage
+/// (`0x8086`, `Xe2-HPG`), `256` on other Intel Arc cards, `0` = disabled on
+/// other cards. Battlemage never takes more than `192` (an asked value above it
+/// is cut down; `0` still means "not cut"), so no host list / allocator runs
+/// past its safe 64 KiB command-memory budget. Paired with
+/// `LARP_LIST_CUT_MESH_KEPT=4`, `192 / 4 = 48` kept mesh draws a list, under
+/// Darner's 64.
+fn list_cut_for(asked: Option<&str>, is_intel: bool, is_battlemage: bool) -> u32 {
+    const BATTLEMAGE_MAX: u32 = 192;
+    match asked.map(str::trim) {
+        Some(v) => {
+            let asked = v.parse::<u32>().unwrap_or(0);
+            if is_battlemage && asked > BATTLEMAGE_MAX {
+                BATTLEMAGE_MAX
+            } else {
+                asked
+            }
+        }
+        None if is_battlemage => BATTLEMAGE_MAX,
+        None if is_intel => 256,
+        None => 0,
+    }
+}
+
+/// Work-unit cap per host list ([`list_cut_for`]), and whether it cuts at all.
+fn list_cut() -> u32 {
+    static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UNITS.get_or_init(|| {
+        let units = list_cut_for(
+            std::env::var("LARP_LIST_CUT").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_battlemage(),
+        );
+        if units > 0 {
+            tracing::warn!(
+                units,
+                mesh = list_cut_mesh(),
+                kept = crate::mesh_rest::kept_units(),
+                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, `kept` a kept mesh draw, 1 a title call), so that none runs past the first piece of its command memory (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH / LARP_LIST_CUT_MESH_KEPT)"
+            );
+        }
+        units
+    })
+}
+
+/// Units charged for a mesh dispatch / indirect mesh draw under [`list_cut`]
+/// (`LARP_LIST_CUT_MESH`, default `16`, clamped `4..=256`).
+fn list_cut_mesh() -> u32 {
+    static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UNITS.get_or_init(|| {
+        std::env::var("LARP_LIST_CUT_MESH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(16, |n| n.clamp(4, 256))
+    })
+}
+
+static LONG_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Splits `list` onto a fresh host list, replaying draw state and handing over
+/// open queries, then sets `list.cut_units = next_units`.
+fn cut_long_list(list: &mut List, next_units: u32) {
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if current.untouched() {
+        list.cut_units = next_units;
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("command lists: no host list for cutting a long list (said once)");
+        });
+        return;
+    };
+    let open = crate::query::hand_over(current);
+    current.close();
+    let total = LONG_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if total <= 4 || total.is_power_of_two() {
+        tracing::info!(
+            parts = list.earlier.len() + 2,
+            "a long list is cut into host lists (LARP_LIST_CUT), since the start: {total}"
+        );
+    }
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    list.cut_units = next_units;
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+        crate::query::take_over(host, open);
+    }
+}
+
+/// Cuts title list `this` onto a fresh host list when recording `units` more
+/// work would reach [`list_cut`], keeping each host list (and its dedicated
+/// allocator under `LARP_ALLOCATOR_PER_LIST`) inside the first piece of its
+/// command memory.
+fn maybe_cut(this: This, units: u32) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let next = list.cut_units.saturating_add(units);
+    if next < limit {
+        list.cut_units = next;
+        return;
+    }
+    cut_long_list(list, units);
+}
+
+/// Cuts title list `this` before a mesh dispatch / indirect mesh draw if the
+/// upcoming draw would reach [`list_cut`]. Probes with full `list_cut_mesh()`
+/// so a pipeline switch never overshoots `list_cut()` past the first command-memory
+/// page. Actual units are charged after the draw via [`maybe_cut_mesh`].
+fn maybe_cut_before_mesh(this: This) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; single-threaded recording.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let mesh_units = list_cut_mesh();
+    if list.cut_units.saturating_add(mesh_units) >= limit {
+        cut_long_list(list, 0);
+    }
+}
+
+/// Charges a recorded mesh draw toward [`list_cut`]: `kept_units()` when the
+/// draw kept the pipeline bound before it (`LARP_MESH_RUN`), else `list_cut_mesh()`.
+fn maybe_cut_mesh(this: This, kept: bool) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; single-threaded recording.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let mesh_units = list_cut_mesh();
+    let units = if kept {
+        crate::mesh_rest::kept_units().min(mesh_units)
+    } else {
+        mesh_units
+    };
+    list.cut_units = list.cut_units.saturating_add(units);
+}
+
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
@@ -308,7 +523,11 @@ fn fresh_list() -> Option<crate::host::HostList> {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            let mut list = h.new_list().ok()?;
+            list.mark_title();
+            Some(list)
+        }),
     }
 }
 
@@ -317,7 +536,82 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+    idle_list().or_else(|| {
+        crate::host::host().and_then(|h| {
+            let mut list = h.new_closed_list().ok()?;
+            list.mark_title();
+            Some(list)
+        })
+    })
+}
+
+/// Strictly fence-gated drain of [`DROPPED_PENDING`]: only entries whose
+/// submission watermark has completed (`crate::host::finished() >= tag`) are
+/// closed (if open), released, stripped of cold `Pool::Bind` buffers, and
+/// recycled into [`IDLE`] for reuse.
+fn drain_dropped_pending() {
+    if !keep_command_memory() {
+        return;
+    }
+    let finished = crate::host::finished();
+    let mut ready = Vec::new();
+    {
+        let mut pending = DROPPED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < pending.len() {
+            if pending[i].1 <= finished {
+                ready.push(pending.swap_remove(i).0);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if !ready.is_empty() {
+        let count = ready.len() as u64;
+        let mut dropped_bind = Vec::new();
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for host in ready {
+                host.close_if_recording();
+                host.release();
+                let bytes = host.scratch_kept();
+                if idle.0.len() >= IDLE_BIND_KEEP {
+                    dropped_bind.push(host.take_idle_bind_buffers());
+                }
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+            }
+        }
+        DROPPED_RECYCLED.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        drop(dropped_bind);
+    }
+    // Periodic low-frequency telemetry for Intel command-memory residency.
+    static LAST_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let prev = LAST_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms >= prev.saturating_add(30_000)
+        && LAST_LOG_MS
+            .compare_exchange(
+                prev,
+                now_ms,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        let idle_lists = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let pending_dropped = DROPPED_PENDING.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let recycled_dropped = DROPPED_RECYCLED.load(std::sync::atomic::Ordering::Relaxed);
+        let allocators_alive = crate::allocators::alive_count();
+        tracing::info!(
+            idle_lists,
+            pending_dropped,
+            recycled_dropped,
+            allocators_alive,
+            "command memory (LARP_COMMAND_MEMORY=keep): idle lists and live allocators"
+        );
+    }
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -326,6 +620,8 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    drain_dropped_pending();
+    let keep_all = keep_command_memory();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -337,12 +633,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            if !keep_all && !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if projected >= IDLE_MOST.0 {
+            if !keep_all && projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -363,16 +659,27 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
-                    idle.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            let mut dropped_bind = Vec::new();
+            {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for (host, bytes) in to_idle {
+                    if keep_all {
+                        if idle.0.len() >= IDLE_BIND_KEEP {
+                            // Strictly fence-gated: `host.release()` already ran after GPU completion.
+                            dropped_bind.push(host.take_idle_bind_buffers());
+                        }
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    } else if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                    }
                 }
             }
+            drop(dropped_bind);
         }
         return;
     }
@@ -387,12 +694,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !keep_all && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -401,14 +708,29 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-        }
+        let dropped_bind = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if keep_all {
+                let detached = if idle.0.len() >= IDLE_BIND_KEEP {
+                    // Strictly fence-gated: `host.release()` already ran after GPU completion.
+                    Some(host.take_idle_bind_buffers())
+                } else {
+                    None
+                };
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+                detached
+            } else if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0.push(Idle(host, bytes));
+                idle.1 += bytes;
+                None
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                None
+            }
+        };
+        drop(dropped_bind);
     }
 }
 
@@ -468,6 +790,7 @@ fn cut(this: This, wait: ValueWait) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
+    list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -571,6 +894,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
+    list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -650,6 +974,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
+        list.cut_units = 0;
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
@@ -744,6 +1069,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
+        list.cut_units = 0;
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
@@ -849,7 +1175,10 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
+            Ok(mut list) => {
+                list.mark_title();
+                Some(list)
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "command lists: no host command list");
                 None
@@ -865,6 +1194,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        cut_units: 0,
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -914,11 +1244,23 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
+        if !list.earlier.is_empty() {
+            if keep_command_memory() {
+                let tag = crate::host::started();
+                let kept: Vec<Idle> = std::mem::take(&mut list.earlier)
+                    .into_iter()
+                    .map(|part| Idle(part.host, tag))
+                    .collect();
+                DROPPED_PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
+            } else {
+                list.earlier.clear();
+            }
+        }
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        list.cut_units = 0;
     }
     with_state(this, |host, state| {
         host.reset();
@@ -1012,9 +1354,11 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    maybe_cut(this, 1);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        list.leave_mesh();
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
@@ -1031,6 +1375,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1044,7 +1389,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list().ResourceBarrier(host) };
         }
     }
     0
@@ -1152,17 +1497,17 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            list.list().CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.list().ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -1180,13 +1525,17 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+    maybe_cut(this, 1);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
     {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        list.leave_mesh();
+        if !crate::rt::size_copied(list, to as usize, from as usize, len)
+            && !copy_owned(list, to as u64, from as u64, len)
+        {
+            list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        }
     }
 }
 
@@ -1206,9 +1555,11 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    maybe_cut(this, 1);
     let Some(list) = host_list(this) else {
         return;
     };
+    list.leave_mesh();
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1228,7 +1579,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        unsafe { list.list().CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1265,6 +1616,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+    maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1274,6 +1626,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    list.leave_mesh();
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1386,7 +1739,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
-        list.list.CopyTextureRegion(
+        list.list().CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
             y,
@@ -1430,8 +1783,8 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        list.list().CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        list.list().ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1512,7 +1865,7 @@ fn read_back(
         // footprint lies in the copy (checked above); the box is the
         // title's.
         unsafe {
-            list.list
+            list.list()
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -1541,7 +1894,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
+        list.list()
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
@@ -1565,6 +1918,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
+    list.leave_mesh();
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
@@ -1585,7 +1939,7 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
-        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     list.keep(buffer);
     true
@@ -1614,6 +1968,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
+    maybe_cut(this, 1);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1631,6 +1986,7 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        list.leave_mesh();
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1641,9 +1997,9 @@ extern "system" fn resolve(
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
+                list.list()
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else if let Ok(list1) = list.list().cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1683,6 +2039,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    maybe_cut(this, 1);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1713,11 +2070,12 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
+    list.leave_mesh();
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        list.list().ClearRenderTargetView(rtv, color, rects);
     }
 }
 
@@ -1733,11 +2091,13 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
     };
+    list.leave_mesh();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1769,7 +2129,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
+        list.list()
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };
 }
@@ -1781,17 +2141,19 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
-        && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.leave_mesh();
+        if !copy_owned(list, dst, src, len) {
+            let len = len as usize;
+            list.defer(move || {
+                if crate::texture::committed(src as *const u8, len)
+                    && crate::texture::committed(dst as *const u8, len)
+                {
+                    // SAFETY: both ranges are committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                }
+            });
+        }
     }
 }
 
@@ -1856,6 +2218,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    maybe_cut(this, 1);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1969,6 +2332,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(list) = host_list(this) {
+        list.leave_mesh();
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -2238,18 +2602,19 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
-            s.draw(list, vertices, instances, first, first_instance)
-        });
+        super::maybe_cut(this, 4);
+        with_state(this, |list, s| s.draw(list, vertices, instances, first, first_instance));
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        super::maybe_cut(this, 4);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        super::maybe_cut(this, 4);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2261,7 +2626,16 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::maybe_cut_before_mesh(this);
+        let mut drawn: Option<bool> = None;
+        with_state(this, |list, s| {
+            if s.dispatch_mesh(list, x) {
+                drawn = Some(s.take_mesh_draw_kept());
+            }
+        });
+        if let Some(kept) = drawn {
+            super::maybe_cut_mesh(this, kept);
+        }
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2280,7 +2654,16 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::maybe_cut_before_mesh(this);
+        let mut drawn: Option<bool> = None;
+        with_state(this, |list, s| {
+            if s.dispatch_mesh(list, x) {
+                drawn = Some(s.take_mesh_draw_kept());
+            }
+        });
+        if let Some(kept) = drawn {
+            super::maybe_cut_mesh(this, kept);
+        }
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2292,9 +2675,8 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
-            s.draw_indexed(list, indices, instances, first, base, first_instance)
-        });
+        super::maybe_cut(this, 4);
+        with_state(this, |list, s| s.draw_indexed(list, indices, instances, first, base, first_instance));
     }
 }
 
@@ -2336,13 +2718,26 @@ extern "system" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        if kind == MESH {
+            maybe_cut_before_mesh(this);
+        } else {
+            maybe_cut(this, 4);
+        }
+        let mut mesh_kept = false;
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if ran && kind == MESH {
+                mesh_kept = s.take_mesh_draw_kept();
+            }
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
+        if ran && kind == MESH {
+            maybe_cut_mesh(this, mesh_kept);
+        }
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -2526,9 +2921,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    if count > 0 {
+        maybe_cut(this, 1);
+    }
     if count > 0
         && let Some(list) = host_list(this)
     {
+        list.leave_mesh();
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {
@@ -2760,3 +3159,24 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_cut_defaults_and_overrides() {
+        // AMD / NVIDIA stay disabled.
+        assert_eq!(list_cut_for(None, false, false), 0);
+        // Intel Alchemist / other Intel stays at 256.
+        assert_eq!(list_cut_for(None, true, false), 256);
+        // Intel Battlemage locks in 192 (its 64 KiB command-memory budget).
+        assert_eq!(list_cut_for(None, true, true), 192);
+        // An asked value is cut down to Battlemage's ceiling; 0 still disables.
+        assert_eq!(list_cut_for(Some("0"), true, true), 0);
+        assert_eq!(list_cut_for(Some("128"), true, true), 128);
+        assert_eq!(list_cut_for(Some("256"), true, true), 192);
+        assert_eq!(list_cut_for(Some(" 768 "), true, true), 192);
+        assert_eq!(list_cut_for(Some("1024"), false, false), 1024);
+    }
+}

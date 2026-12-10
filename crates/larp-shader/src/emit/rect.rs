@@ -36,6 +36,10 @@ use crate::dxbc::{Container, FourCC};
 /// Vertices emitted per rectangle: two triangles.
 const VERTICES: u32 = 6;
 
+/// Semantic name used for emulated barycentrics when the host lacks
+/// `SV_Barycentrics` (Intel Arc Alchemist / Xe-HPG).
+pub(super) const BARYCENTRIC_SEMANTIC: &str = "ARC_BARYCENTRIC";
+
 /// The scalars a geometry shader may emit per invocation (vertices times
 /// output components).
 const MAX_SCALARS: u32 = 1024;
@@ -61,6 +65,194 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
         None => Vec::new(),
     };
     build(outputs, &wanted)
+}
+
+/// Pass-through triangle geometry shader that supplies emulated barycentrics
+/// (`ARC_BARYCENTRIC`) to a translated pixel shader on hosts without hardware
+/// `SV_Barycentrics`. Returns `Ok(None)` if the pixel shader does not use them.
+pub fn triangle_barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Option<Vec<u8>>, ShaderError> {
+    let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
+        let c = Container::parse(dxil)?;
+        match c.part(fourcc) {
+            Some(part) => super::signature(part.data),
+            None => Ok(Vec::new()),
+        }
+    };
+    let wanted = sig(ps, FourCC::ISG1)?;
+    if !wanted.iter().any(|e| e.name == BARYCENTRIC_SEMANTIC) {
+        return Ok(None);
+    }
+    let outputs = sig(vs, FourCC::OSG1)?;
+    build_triangle_bary(outputs, &wanted).map(Some)
+}
+
+fn build_triangle_bary(
+    mut vs_outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+) -> Result<Vec<u8>, ShaderError> {
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    if vs_outputs.iter().any(|e| e.row.is_none()) {
+        return Err(unsupported("a triangle output without a register"));
+    }
+    if !vs_outputs
+        .iter()
+        .any(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
+    {
+        return Err(unsupported("a triangle without a four-component position"));
+    }
+    for e in &mut vs_outputs {
+        e.interp = match (e.kind, e.comp) {
+            (3, _) => 4,
+            (0 | 6 | 7, 9) => 2,
+            (0, _) => 1,
+            _ => 0,
+        };
+        e.usage = (1 << e.cols) - 1;
+    }
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry { max_vertices: 3 });
+    s.inputs = vs_outputs;
+
+    let ps_reads_generic = |o: &SigElement| {
+        ps_inputs
+            .iter()
+            .any(|p| p.kind == 0 && p.index == o.index && p.name.eq_ignore_ascii_case(&o.name))
+    };
+    let bary_rows: Vec<Option<u32>> = ps_inputs
+        .iter()
+        .filter(|e| e.name == BARYCENTRIC_SEMANTIC)
+        .map(|e| e.row)
+        .collect();
+    let mut outputs: Vec<SigElement> = Vec::with_capacity(s.inputs.len() + bary_rows.len() + 1);
+    let mut from_vs: Vec<Option<usize>> = Vec::with_capacity(s.inputs.len() + bary_rows.len() + 1);
+    for (vs_id, e) in s.inputs.iter().enumerate() {
+        if e.kind == 0 && bary_rows.contains(&e.row) && !ps_reads_generic(e) {
+            continue;
+        }
+        outputs.push(e.clone());
+        from_vs.push(Some(vs_id));
+    }
+    for e in ps_inputs.iter().filter(|e| e.name == BARYCENTRIC_SEMANTIC) {
+        if e.comp != 9
+            || e.cols != 3
+            || e.col != 0
+            || !(2..=7).contains(&e.index)
+            || e.row.is_none()
+            || outputs.iter().any(|o| o.row == e.row)
+        {
+            return Err(unsupported(
+                "a barycentric interpolant that cannot link to the geometry stage",
+            ));
+        }
+        outputs.push(SigElement {
+            interp: e.index as u8,
+            usage: 7,
+            ..e.clone()
+        });
+        from_vs.push(None);
+    }
+    let wanted_prim = ps_inputs
+        .iter()
+        .find(|e| e.kind == 10 && e.row.is_some())
+        .filter(|_| !outputs.iter().any(|o| o.kind == 10));
+    let mut has_primitive = false;
+    if let Some(e) = wanted_prim {
+        let clash = outputs.iter().any(|o| {
+            let overlap = o.col < e.col + e.cols && e.col < o.col + o.cols;
+            o.row == e.row && (o.interp != 1 || overlap)
+        });
+        if clash {
+            return Err(unsupported(
+                "a triangle whose primitive id shares a register with a vertex output",
+            ));
+        }
+        outputs.push(SigElement {
+            interp: 1,
+            usage: (1 << e.cols) - 1,
+            ..e.clone()
+        });
+        has_primitive = true;
+    }
+    let mut scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
+    if scalars * 3 > MAX_SCALARS {
+        let prim_tail = has_primitive.then(|| outputs.pop()).flatten();
+        let mut kept_out = Vec::with_capacity(outputs.len());
+        let mut kept_src = Vec::with_capacity(from_vs.len());
+        for (o, src) in outputs.into_iter().zip(from_vs) {
+            if src.is_some() && o.kind == 0 && !ps_reads_generic(&o) {
+                continue;
+            }
+            kept_out.push(o);
+            kept_src.push(src);
+        }
+        outputs = kept_out;
+        from_vs = kept_src;
+        if let Some(p) = prim_tail {
+            outputs.push(p);
+        }
+        scalars = outputs.iter().map(|e| u32::from(e.cols)).sum();
+    }
+    if scalars * 3 > MAX_SCALARS {
+        return Err(unsupported(
+            "a triangle with more output components than a geometry shader emits",
+        ));
+    }
+    let primitive = has_primitive.then(|| outputs.len() - 1);
+    s.outputs = outputs;
+    let b = s.entry;
+
+    let mut corners: Vec<Vec<[V; 3]>> = Vec::with_capacity(from_vs.len());
+    for src in &from_vs {
+        match *src {
+            Some(vs_id) => {
+                let mut columns = Vec::new();
+                for col in 0..s.inputs[vs_id].cols {
+                    columns.push([0, 1, 2].map(|vertex| load(&mut s, vs_id, col, vertex)));
+                }
+                corners.push(columns);
+            }
+            None => {
+                let (zero, one) = (s.m.f32(0), s.m.f32(1.0f32.to_bits()));
+                corners.push(vec![
+                    [one, zero, zero],
+                    [zero, one, zero],
+                    [zero, zero, one],
+                ]);
+            }
+        }
+    }
+    let mut number = None;
+    if let Some(id) = primitive {
+        let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
+        number = Some((id, n));
+    }
+    let stream = s.m.i8(0);
+    for vertex in 0..3usize {
+        for (id, columns) in corners.iter().enumerate() {
+            let name = if s.outputs[id].comp == 9 {
+                "storeOutput.f32"
+            } else {
+                "storeOutput.i32"
+            };
+            for (col, values) in columns.iter().enumerate() {
+                let args = [
+                    s.m.i32(id as u32),
+                    s.m.i32(0),
+                    s.m.i8(col as u8),
+                    values[vertex],
+                ];
+                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        if let Some((id, n)) = number {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
+            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
+    }
+    s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
+    s.m.terminate(b, Term::Ret);
+    Ok(s.finish())
 }
 
 /// [`rect_list_gs`] from the vertex shader's outputs and the pixel

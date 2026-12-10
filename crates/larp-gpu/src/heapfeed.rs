@@ -363,9 +363,12 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if let Some(mapped) = mapped.filter(|m| m.len >= end - start) {
+        return fill_direct(shadow, start, end, mapped);
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -491,6 +494,11 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // The direct feed: straight into the card buffer, no lock of the feed's.
+    if let Some(base) = direct() {
+        written_direct(address, end, event, base);
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -499,6 +507,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
+        if let Some(base) = direct() {
+            drop(feed);
+            drop(made);
+            written_direct(at, end, event, base);
+            return;
+        }
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -583,7 +597,207 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    // The direct feed's set first, with its own lock let go before the
+    // feed's is taken (the direct feed takes them in the other order).
+    CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()).clone_from(&joined);
     feed().cards_own = joined;
+}
+
+/// The direct feed's switch, `LARP_FEED_DIRECT`: `1`, `on`, `true` or `yes`
+/// turn it on; anything else, or unset, leaves it off.
+fn direct_switch(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+    })
+}
+
+fn direct_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| direct_switch(std::env::var("LARP_FEED_DIRECT").ok().as_deref()))
+}
+
+/// Whether the fed heap's card buffer is to be made over a D3D12 GPU upload
+/// heap and mapped for the direct feed (`LARP_FEED_DIRECT=1`, opt-in).
+pub(crate) fn direct_wanted(gpu_upload_supported: bool) -> bool {
+    let asked = direct_asked();
+    let chosen = asked && gpu_upload_supported;
+    if asked && !chosen {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "the fed graphics heap: LARP_FEED_DIRECT asked for, but the host has no D3D12 GPU upload heaps; fed through copies"
+            );
+        });
+    }
+    chosen
+}
+
+/// The fed heap's card buffer mapped for the direct feed (`LARP_FEED_DIRECT=1`).
+pub(crate) struct Mapped {
+    at: usize,
+    len: usize,
+    unmap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Mapped {
+    pub(crate) fn new(at: *mut u8, len: usize, unmap: Box<dyn FnOnce() + Send>) -> Option<Mapped> {
+        if at.is_null() {
+            unmap();
+            return None;
+        }
+        Some(Mapped { at: at as usize, len, unmap: Some(unmap) })
+    }
+
+    fn keep(mut self) -> usize {
+        self.unmap = None;
+        self.at
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.unmap.take() {
+            unmap();
+        }
+    }
+}
+
+static DIRECT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+const STRIPE_COUNT: usize = 256;
+const STRIPE_SHIFT: u32 = 16;
+static STRIPES: [Mutex<()>; STRIPE_COUNT] = [const { Mutex::new(()) }; STRIPE_COUNT];
+
+fn direct() -> Option<usize> {
+    match DIRECT.load(Ordering::Acquire) {
+        0 => None,
+        at => Some(at),
+    }
+}
+
+fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
+    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
+    if last - first + 1 >= STRIPE_COUNT {
+        return [!0; STRIPE_COUNT / 64];
+    }
+    let mut set = [0u64; STRIPE_COUNT / 64];
+    for g in first..=last {
+        let i = g % STRIPE_COUNT;
+        set[i / 64] |= 1 << (i % 64);
+    }
+    set
+}
+
+fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
+    set.into_iter().enumerate().flat_map(|(w, mut bits)| {
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                w * 64 + i
+            })
+        })
+    })
+}
+
+#[inline]
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of x86-64.
+    #[allow(unused_unsafe)]
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    let set = stripes(a, b);
+    let mut guards = Vec::with_capacity(set.iter().map(|w| w.count_ones() as usize).sum());
+    for i in stripe_order(set) {
+        guards.push(STRIPES[i].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    write((base + a) as *mut u8);
+    store_fence();
+    drop(guards);
+}
+
+fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -> bool {
+    let mut feed = feed();
+    if feed.heap.is_some() {
+        return false;
+    }
+    let dst = mapped.at as *mut u8;
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        let mut model = vec![0; end - start];
+        take(start, model.as_mut_ptr(), end - start);
+        // SAFETY: the mapping holds the heap's range (`fill`); apart from the model.
+        unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), dst, end - start) };
+        feed.model = Some(model);
+    }
+    #[cfg(feature = "diagnostics")]
+    let modelled = feed.model.is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let modelled = false;
+    if !modelled {
+        take(start, dst, end - start);
+    }
+    store_fence();
+    feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+    let _ = FED.set(shadow.clone());
+    RANGE[0].store(start as u64, Ordering::Release);
+    RANGE[1].store(end as u64, Ordering::Release);
+    let megabytes = mapped.len >> 20;
+    DIRECT.store(mapped.keep(), Ordering::Release);
+    drop(feed);
+    tracing::info!(
+        "the title's graphics heap {start:#x}+{:#x}: one buffer in a GPU upload heap, {} MB, written straight from title \
+         memory at the title's announcements (LARP_FEED_DIRECT); nothing queued, nothing copied at submissions",
+        end - start,
+        megabytes
+    );
+    true
+}
+
+fn written_direct(address: usize, end: usize, event: Event, base: usize) {
+    let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (from, to) = (address.max(hs), end.min(he));
+    if from >= to {
+        return;
+    }
+    let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let mut checked = if check_on() { Some(feed()) } else { None };
+    let mut kept = 0;
+    for (a, b) in outside(from, to, &own) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(Feed { model: Some(model), follow, .. }) = checked.as_deref_mut() {
+            let beside = &mut model[a - hs..b - hs];
+            take(a, beside.as_mut_ptr(), b - a);
+            // SAFETY: the mapping holds the heap's range; `[a, b)` lies in it, apart from the model.
+            direct_write(base, a - hs, b - hs, |dst| unsafe {
+                std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, b - a)
+            });
+            follow.stated(a, b, event, model, hs);
+            kept += b - a;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (b - a) as u64);
+            continue;
+        }
+        direct_write(base, a - hs, b - hs, |dst| take(a, dst, b - a));
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+    }
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+    #[cfg(feature = "diagnostics")]
+    drop(checked);
+    drop(own);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers

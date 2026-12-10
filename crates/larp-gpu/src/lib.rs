@@ -21,6 +21,7 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod amdgen;
+mod intelgen;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -32,6 +33,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod residency;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -53,6 +55,7 @@ pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
+pub mod xess;
 mod fsrfg;
 mod xefg;
 pub mod capture;
@@ -81,6 +84,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+mod mesh_rest;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

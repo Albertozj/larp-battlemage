@@ -40,7 +40,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -306,11 +306,12 @@ thread_local! {
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
-/// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`on_disk`]); `make` then sees the creation fail, and says
-/// nothing of it ([`passed_over`]). For a pipeline made at the menu for
-/// its blob alone (`super::make`): at a start after the first, every one.
+/// pipeline [`pipeline`] is asked for on this thread meanwhile is not
+/// created if its entry is on disk or queued for the writer ([`on_disk`]);
+/// `make` then sees the creation fail, and says nothing of it
+/// ([`passed_over`]). Used at the menu for graphics pipelines nothing has
+/// asked for yet, for deferred cached compute pipelines (`make::defer_cached_compute`),
+/// and during `larp warm`.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
     WARMING.set((warming, false));
     let made = make();
@@ -450,6 +451,19 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Offline `larp warm` mode: skips all on-disk kinds (including compute),
+/// marks skipped blobs' shaders known-good for `intel_guard`, and writes
+/// newly compiled blobs synchronously so zero progress is lost on IGC crash.
+static WARM_MODE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_warm_mode(on: bool) {
+    WARM_MODE.store(on, Relaxed);
+}
+
+pub(crate) fn warm_mode() -> bool {
+    WARM_MODE.load(Relaxed)
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -458,7 +472,11 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    let warm = warm_mode();
+    if WARMING.get().0 && on_disk(name) {
+        if warm {
+            super::intel_guard::note_good_current();
+        }
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -474,6 +492,7 @@ pub(crate) fn pipeline(
             };
             match made {
                 Ok(pso) => {
+                    super::intel_guard::note_good_current();
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
@@ -516,8 +535,16 @@ pub(crate) fn pipeline(
     };
     let created = Instant::now();
     let pso = {
+        if super::intel_guard::device_lost() {
+            return Err(windows::core::Error::from(
+                windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED,
+            ));
+        }
         let _call = call("make", name);
-        create(None)?
+        let guard = super::intel_guard::begin_uncached_compile();
+        let res = create(None);
+        guard.finish(&res);
+        res?
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -542,7 +569,13 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            if warm_mode() {
+                write(name, &blob, replace);
+            } else {
+                queue(name, blob, replace);
+            }
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -679,6 +712,15 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Waits until the writer's queue is written, however long (`larp warm`),
+/// and says the counts.
+pub(crate) fn flush() {
+    while COUNTS.queue.load(Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    say("the end of a warm");
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
@@ -739,4 +781,54 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct QueuedEntryGuard(&'static str);
+
+    impl Drop for QueuedEntryGuard {
+        fn drop(&mut self) {
+            if let Ok(mut q) = QUEUED.lock()
+                && let Some(map) = q.as_mut()
+            {
+                map.remove(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_cached_compute_skips_startup_when_not_warm_mode_and_loads_on_first_dispatch() {
+        const KEY: &str = "test_deferred_cached_compute_key_01";
+        let blob: Arc<[u8]> = Arc::from([1u8, 2, 3, 4].as_slice());
+        let _guard = QueuedEntryGuard(KEY);
+        {
+            let mut q = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+            q.get_or_insert_with(HashMap::new).insert(KEY.to_owned(), blob.clone());
+        }
+        assert!(!warm_mode(), "normal runtime must not be in warm_mode");
+
+        // Startup preload (`warming = true`): must skip eager creation even when !warm_mode().
+        let (res, passed) = unless_on_disk(true, || {
+            pipeline(KEY, "compute", |_| {
+                panic!("must not eagerly create deferred cached compute PSO");
+            })
+        });
+        assert!(res.is_err());
+        assert!(passed, "deferred cached compute pipeline must be passed over at startup");
+
+        // First dispatch (`warming = false`): must load from cached blob instead of passing over.
+        let seen_blobs = std::cell::RefCell::new(Vec::new());
+        let (res, passed) = unless_on_disk(false, || {
+            pipeline(KEY, "compute", |cached| {
+                seen_blobs.borrow_mut().push(cached.map(|b| b.to_vec()));
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+            })
+        });
+        assert!(res.is_err());
+        assert!(!passed, "first dispatch must not be passed over");
+        assert_eq!(seen_blobs.into_inner(), vec![Some(vec![1, 2, 3, 4]), None]);
+    }
 }

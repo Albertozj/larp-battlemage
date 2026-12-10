@@ -57,8 +57,34 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float4 fetch(Texture2D<float4> t, float2 uv) {
+    uint w, h;
+    t.GetDimensions(w, h);
+    float2 sz = float2(w, h);
+    float2 step = float2(length(float2(ddx(uv.x), ddy(uv.x))), length(float2(ddx(uv.y), ddy(uv.y)))) * sz;
+    if (max(step.x, step.y) <= 1.01) {
+        return t.SampleLevel(stretch, uv, 0);
+    }
+    float2 pos = uv * sz;
+    float2 lo = clamp(pos - 0.5 * step, 0.0, sz);
+    float2 hi = clamp(pos + 0.5 * step, 0.0, sz);
+    int2 a = clamp(int2(floor(lo)), int2(0, 0), int2(int(w) - 1, int(h) - 1));
+    int2 b = clamp(int2(ceil(hi)) - 1, int2(0, 0), int2(int(w) - 1, int(h) - 1));
+    float4 sum = 0.0;
+    float wt = 0.0;
+    [loop] for (int y = a.y; y <= b.y; y++) {
+        float wy = saturate(min(hi.y, float(y + 1)) - max(lo.y, float(y)));
+        [loop] for (int x = a.x; x <= b.x; x++) {
+            float wx = saturate(min(hi.x, float(x + 1)) - max(lo.x, float(x)));
+            float wxy = wx * wy;
+            sum += t.Load(int3(x, y, 0)) * wxy;
+            wt += wxy;
+        }
+    }
+    return wt > 0.0 ? sum / wt : t.SampleLevel(stretch, uv, 0);
+}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col = fetch(plane, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -434,5 +460,14 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn plane_shaders_compile_with_area_filter() {
+        use windows::core::s;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("corner vs_5_1");
+        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("texel ps_5_1");
+        assert!(!vs.is_empty());
+        assert!(!ps.is_empty());
     }
 }

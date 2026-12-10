@@ -61,6 +61,13 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
+    /// Frame at which a budgeted wait first dropped a draw with this
+    /// pipeline (`u64::MAX` if never dropped). While within
+    /// [`BUDGET_DROP_WINDOW_FRAMES`], subsequent frames keep using the
+    /// budgeted wait so background workers finish compiling without hard
+    /// main-thread stalls; past the window `ready` waits in full so a rare
+    /// draw unknown to [`Pending::lasting`] cannot be dropped forever (#335).
+    first_drop_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -77,6 +84,15 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// Outcome of warming a single pipeline offline (`Pending::warm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmOutcome {
+    Skipped,
+    Cached,
+    Compiled,
+    Failed,
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
@@ -90,6 +106,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            first_drop_frame: AtomicU64::new(u64::MAX),
             base: None,
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
@@ -110,6 +127,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            first_drop_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
             first: AtomicBool::new(false),
             maker: AtomicUsize::new(0),
@@ -119,6 +137,27 @@ impl Pending {
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Compiles this pipeline offline for its disk blob (`larp warm`),
+    /// skipping any quarantined/left-out or already-cached pipeline and
+    /// immediately releasing the host PSO so RAM/VRAM stays bounded.
+    pub(crate) fn warm(&self) -> WarmOutcome {
+        if left_out(&self.key, &self.shaders).is_some() {
+            return WarmOutcome::Skipped;
+        }
+        let _intel_ctx = super::intel_guard::enter(&self.key, &self.shaders);
+        let host = || match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
+        };
+        let (made, passed) = super::blobs::unless_on_disk(true, host);
+        if passed {
+            return WarmOutcome::Cached;
+        }
+        let ok = made.is_some();
+        drop(made);
+        if ok { WarmOutcome::Compiled } else { WarmOutcome::Failed }
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -132,7 +171,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        if let Some(why) = left_out(&self.shaders) {
+        if let Some(why) = left_out(&self.key, &self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
@@ -140,6 +179,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        let _intel_ctx = super::intel_guard::enter(&self.key, &self.shaders);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -162,7 +202,9 @@ impl Pending {
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
-        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let defer_compute = self.computes() && defer_cached_compute();
+        let warming =
+            ((!self.computes() && !drawn) || defer_compute) && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -201,7 +243,7 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            crate::host::retire(made);
         }
         {
             let (lock, done) = &DONE;
@@ -218,6 +260,16 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own (LarpCity #4434).
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
     /// Whether it is a compute pipeline.
@@ -249,6 +301,7 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || (self.shaders.iter().any(|s| s.shadow) && super::shadow_wait())
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -333,6 +386,34 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             })
         }
     }
+}
+
+fn parse_defer_cached_compute(raw: Option<&str>, is_intel: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        _ => is_intel,
+    }
+}
+
+/// Whether cached compute pipelines skip creating resident host PSOs at startup
+/// and load from their disk blobs on first dispatch (`LARP_DEFER_CACHED_COMPUTE`,
+/// default ON on Intel Arc `0x8086` to cut `named by no pool` VRAM, opt-in on
+/// other cards; `=0`/`off` disables).
+fn defer_cached_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_defer_cached_compute(
+            std::env::var("LARP_DEFER_CACHED_COMPUTE").ok().as_deref(),
+            crate::host::is_intel(),
+        );
+        if on {
+            tracing::info!(
+                "pipelines: cached compute pipelines deferred until first dispatch (LARP_DEFER_CACHED_COMPUTE=0 to preload)"
+            );
+        }
+        on
+    })
 }
 
 /// Graphics pipelines kept for the draws that asked for them, compute
@@ -582,10 +663,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         raise_maker(p);
+        const BUDGET_DROP_WINDOW_FRAMES: u64 = 120;
+        let first_drop = p.first_drop_frame.load(Ordering::Relaxed);
+        let within_drop_window =
+            first_drop == u64::MAX || frame.saturating_sub(first_drop) < BUDGET_DROP_WINDOW_FRAMES;
         if !p.lasting()
+            && within_drop_window
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() && first_drop == u64::MAX {
+                let _ = p.first_drop_frame.compare_exchange(
+                    u64::MAX,
+                    frame,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -1518,7 +1612,19 @@ struct Queue {
     first: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: Option<HashSet<usize>>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
+
+/// How far into the rest [`Queue::pop`] looks for a pipeline whose new
+/// shaders no other worker is compiling (LarpCity #4434: a material's
+/// variants run to more than 64 in the world's load; a model of the queue
+/// over its 22,882 pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
 
 /// The first entry of `lane` that still stands at `state`, taken off it.
 fn take_at(lane: &mut VecDeque<Arc<Pending>>, state: u8) -> Option<Arc<Pending>> {
@@ -1531,7 +1637,14 @@ impl Queue {
             first: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: None,
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline (in the first lane if `first`, and counted in it
@@ -1557,16 +1670,52 @@ impl Queue {
 
     /// The next to make, and whether it is of the rest (not asked for, not
     /// of the first lane); of the rest only if `rest`.
-    fn pop(&mut self, rest: bool) -> Option<(Arc<Pending>, bool)> {
+    fn pop(&mut self, rest: bool, worker: usize) -> Option<(Arc<Pending>, bool)> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]);
         // a queued one can have been asked for since, and claimed.
         let (p, of_rest) = match take_at(&mut self.requested, REQUESTED).or_else(|| take_at(&mut self.first, QUEUED)) {
             Some(p) => (p, false),
-            None if rest => (take_at(&mut self.queued, QUEUED)?, true),
+            None if rest => (self.pop_rest()?, true),
             None => return None,
         };
+        let started = self.started.get_or_insert_with(HashSet::new);
+        for key in p.stage_keys() {
+            if started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, of_rest))
+    }
+
+    /// The first queued pipeline of the rest none of whose shaders another
+    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
+    /// the front; else the front one. The host driver compiles each new
+    /// shader at the pipeline it first comes with and reuses it whatever the
+    /// partner or state, and the title creates a material's variants one
+    /// after another: taken in order, 12 workers started 5,943 of the world
+    /// load's 22,882 pipelines while one of their shaders was being compiled
+    /// elsewhere, and the driver compiled it again (LarpCity #4434: 14 % less
+    /// CPU time on a cold load). Only the order changes, never what is made.
+    fn pop_rest(&mut self) -> Option<Arc<Pending>> {
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 
@@ -1613,9 +1762,10 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
     loop {
         let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
         if role == Role::Leave {
+            queue.done(index);
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any) {
+        if let Some(job) = queue.pop(role == Role::Any, index) {
             return Some(job);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1645,6 +1795,7 @@ fn worker_count() -> usize {
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
+        None if crate::host::host().is_some_and(|h| h.is_intel()) => (logical * 3 / 4).clamp(2, 4),
         None => (logical * 3 / 4).clamp(2, 24),
     };
     tracing::info!(workers, "host pipeline workers: started");
@@ -1865,11 +2016,63 @@ fn amd_leave_out_why(hash: &str) -> &'static str {
     }
 }
 
+/// Confirmed shaders that cause Intel's IGC driver (`igc-default64.dll`) to
+/// abort the process with `internal compiler error, abnormal program
+/// termination`. Runtime IGC crashes are also auto-quarantined per driver
+/// version in `intel-quarantine.txt` (`super::intel_guard`).
+/// Left out by default on Intel GPUs (`VendorId == 0x8086`) unless
+/// `LARP_INTEL_LEAVE_OUT=off`.
+const INTEL_IGC_ICE: &[&str] = &[];
+
+fn intel_leave_out_list(value: Option<&str>) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        if token == "default" {
+            for &h in INTEL_IGC_ICE {
+                let s = h.to_owned();
+                if !list.contains(&s) {
+                    list.push(s);
+                }
+            }
+            continue;
+        }
+        if token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()) && !list.contains(&token) {
+            list.push(token);
+        }
+    }
+    list
+}
+
+/// [`intel_leave_out_list`] for this host: none on a card that is not Intel's.
+fn intel_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let ids = crate::host::host().and_then(|h| h.adapter_ids());
+        match ids {
+            Some((0x8086, _)) => intel_leave_out_list(std::env::var("LARP_INTEL_LEAVE_OUT").ok().as_deref()),
+            _ => Vec::new(),
+        }
+    })
+}
+
+fn intel_leave_out_why(hash: &str) -> &'static str {
+    if INTEL_IGC_ICE.contains(&hash) {
+        "Intel IGC: compiler aborts with internal compiler error on this shader (LARP_INTEL_LEAVE_OUT=off draws it)"
+    } else {
+        "Intel: named in LARP_INTEL_LEAVE_OUT"
+    }
+}
+
 /// Says once, at the first pipeline the host makes (at the start), which
 /// programs' pipelines this run leaves out and why.
 fn say_left_out() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
+        super::intel_guard::init();
         let mut out: Vec<String> = Vec::new();
         for h in leave_out() {
             out.push(format!("{h} (named in LARP_LEAVE_OUT)"));
@@ -1877,6 +2080,11 @@ fn say_left_out() {
         for h in amd_leave_out() {
             if !leave_out().contains(h) {
                 out.push(format!("{h} ({})", amd_leave_out_why(h)));
+            }
+        }
+        for h in intel_leave_out() {
+            if !leave_out().contains(h) {
+                out.push(format!("{h} ({})", intel_leave_out_why(h)));
             }
         }
         let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
@@ -1897,13 +2105,19 @@ fn say_left_out() {
     });
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+fn left_out(key: &str, shaders: &[Arc<Shader>]) -> Option<&'static str> {
     say_left_out();
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
     }
     if let Some(s) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
         return Some(amd_leave_out_why(&s.hash.to_ascii_lowercase()));
+    }
+    if let Some(s) = shaders.iter().find(|s| intel_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
+        return Some(intel_leave_out_why(&s.hash.to_ascii_lowercase()));
+    }
+    if let Some(why) = super::intel_guard::quarantine_reason(key, shaders) {
+        return Some(why);
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
@@ -1978,12 +2192,13 @@ mod tests {
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            shadow: false,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {
-        std::iter::from_fn(|| queue.pop(rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
+        std::iter::from_fn(|| queue.pop(rest, 0)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
     }
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {
@@ -2058,5 +2273,83 @@ mod tests {
         // A title thread claimed `a` meanwhile: passed over.
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue, true), named(&[("c", false), ("b", true)]));
+    }
+
+    #[test]
+    fn intel_leave_out_defaults_and_switch() {
+        assert!(intel_leave_out_list(None).is_empty());
+        assert!(intel_leave_out_list(Some("default")).is_empty());
+        assert!(intel_leave_out_list(Some("off")).is_empty());
+        assert!(intel_leave_out_list(Some("none")).is_empty());
+        assert_eq!(
+            intel_leave_out_list(Some("default,41f04527507d7f25")),
+            vec!["41f04527507d7f25"]
+        );
+        assert_eq!(
+            intel_leave_out_list(Some("41F04527507D7F25,41f04527507d7f25,invalid,1234")),
+            vec!["41f04527507d7f25"]
+        );
+    }
+
+    #[test]
+    fn parse_defer_cached_compute_defaults_and_overrides() {
+        assert!(parse_defer_cached_compute(None, true));
+        assert!(!parse_defer_cached_compute(None, false));
+        assert!(!parse_defer_cached_compute(Some("0"), true));
+        assert!(!parse_defer_cached_compute(Some("off"), true));
+        assert!(!parse_defer_cached_compute(Some("false"), true));
+        assert!(parse_defer_cached_compute(Some("1"), false));
+        assert!(parse_defer_cached_compute(Some("on"), false));
+        assert!(parse_defer_cached_compute(Some("true"), false));
+    }
+
+    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            shadow: false,
+        })
+    }
+
+    fn took(queue: &mut Queue, worker: usize) -> String {
+        let (p, _) = queue.pop(true, worker).expect("a pipeline queued");
+        p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn rest_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED, false);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // One asked for by a draw goes first all the same.
+        let asked = of(&m1, &pe);
+        queue.push(&asked, REQUESTED, false);
+        assert_eq!(took(&mut queue, 2), "m1+pe");
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED, false);
+        queue.push(&e2, QUEUED, false);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(true, 2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
     }
 }

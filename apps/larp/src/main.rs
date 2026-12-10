@@ -19,6 +19,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod warm;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -151,6 +152,23 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Offline crash-resilient pipeline warmer: compiles listed pipelines
+    /// into the blob cache in isolated worker processes, auto-quarantining
+    /// any driver compiler crash or hang.
+    Warm {
+        /// Internal: run a single warming worker process directly.
+        #[arg(long, hide = true)]
+        worker: bool,
+        /// Worker threads inside each warm worker process.
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Seconds an unchanged in-flight compile may run before being killed as hung.
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        /// Maximum worker restarts before aborting.
+        #[arg(long, default_value_t = 500)]
+        max_restarts: usize,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -244,6 +262,12 @@ fn main() -> Result<()> {
                 nvprofile::status(&names)
             }
         }
+        Command::Warm {
+            worker,
+            jobs,
+            timeout,
+            max_restarts,
+        } => warm::run(worker, jobs, timeout, max_restarts),
     }
 }
 

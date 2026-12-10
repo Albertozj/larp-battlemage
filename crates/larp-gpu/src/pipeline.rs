@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Draws the title's shadows, by its program's name ([`shadow_container`]).
+    pub(crate) shadow: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -97,6 +99,47 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
 }
 
+/// The program name a shader container carries (`group:Name_hash`, ending
+/// in `_Wrapped` in the container).
+fn program_name(container: &[u8]) -> Option<&str> {
+    const END: &[u8] = b"_Wrapped";
+    let at = container.windows(END.len()).position(|w| w == END)?;
+    let start = container[..at]
+        .iter()
+        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
+        .map_or(0, |i| i + 1);
+    (at - start >= 4).then(|| std::str::from_utf8(&container[start..at]).ok()).flatten()
+}
+
+/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_`
+/// programs of cascaded, cached, local and tiled shadows): its pipeline is waited for,
+/// never skipped while it is made ([`shadow_wait`]).
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
+fn parse_shadow_wait(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_none_or(|v| {
+        v != "0"
+            && !v.eq_ignore_ascii_case("off")
+            && !v.eq_ignore_ascii_case("false")
+            && !v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// `LARP_SHADOW_WAIT` (on; `=0` off): a draw of the title's shadows whose pipeline is still being made
+/// waits for it instead of being skipped (`LARP_COMPILE_ASYNC`). The far shadow cascades are drawn once
+/// and kept: a caster skipped there stayed missing until the cascade was drawn again, so the shadows
+/// came and went from frame to frame.
+pub(crate) fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_shadow_wait(std::env::var("LARP_SHADOW_WAIT").ok().as_deref());
+        tracing::info!(on, "pipelines: shadow draws wait for their pipeline, never skipped while it is made (LARP_SHADOW_WAIT)");
+        on
+    })
+}
+
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -112,6 +155,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                shadow: shadow_container(bytes),
             })
         })
         .clone()
@@ -135,6 +179,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Mesh stage whose outputs exceed D3D12's 32 KiB limit and require
+    /// signature linking against its paired pixel shader (#4672).
+    pub(crate) mesh_requires_link: bool,
 }
 
 impl Shader {
@@ -372,6 +419,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        mesh_requires_link: false,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -380,6 +428,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        shadow: first.shadow,
     }))
 }
 
@@ -435,7 +484,19 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    let mesh_requires_link = host.stage == HwStage::Ms
+        && larp_shader::emit::mesh_link_enabled()
+        && larp_shader::emit::mesh_requires_link(&host.dxil).unwrap_or(false);
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        mesh_requires_link,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -946,10 +1007,12 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 mod created;
 pub(crate) mod host;
+mod intel_guard;
 mod make;
+pub mod warm;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1003,6 +1066,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    intel_guard::mark_clean_shutdown();
     blobs::end();
     blobs::save_created();
 }
@@ -1108,5 +1172,20 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    #[test]
+    fn shadow_container_and_wait_switch_detect_shadow_programs() {
+        assert!(super::shadow_container(b"\0\0MS_VS_CascadeShadows_draw_1234abcd_Wrapped\0"));
+        assert!(super::shadow_container(b"group:CS_ShadowRenderTiled_deadbeef_Wrapped"));
+        assert!(!super::shadow_container(b"\0\0PS_MainPass_1234abcd_Wrapped\0"));
+        assert!(!super::shadow_container(b"no_wrapped_marker"));
+
+        assert!(super::parse_shadow_wait(None));
+        assert!(super::parse_shadow_wait(Some("1")));
+        assert!(super::parse_shadow_wait(Some("on")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!super::parse_shadow_wait(Some(off)), "{off:?}");
+        }
     }
 }

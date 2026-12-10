@@ -750,14 +750,25 @@ void comp_main()
                                 if (_767)
                                 {
                                     uint _796 = _736.CommittedStatus();
-                                    float _798 = _736.CommittedRayT();
-                                    bool _799 = _736.CommittedTriangleFrontFace();
-                                    float2 _801 = _736.CommittedTriangleBarycentrics();
-                                    float2 _803 = _736.CommittedTriangleBarycentrics();
-                                    uint _805 = _736.CommittedInstanceContributionToHitGroupIndex();
-                                    uint _806 = _736.CommittedInstanceIndex();
-                                    uint _807 = _736.CommittedGeometryIndex();
-                                    uint _809 = _736.CommittedPrimitiveIndex();
+                                    float _798 = 0.0f;
+                                    bool _799 = false;
+                                    float2 _801 = float2(0.0f, 0.0f);
+                                    float2 _803 = float2(0.0f, 0.0f);
+                                    uint _805 = 0u;
+                                    uint _806 = 0u;
+                                    uint _807 = 0u;
+                                    uint _809 = 0u;
+                                    [branch] if (_796 == 1u)
+                                    {
+                                        _798 = _736.CommittedRayT();
+                                        _799 = _736.CommittedTriangleFrontFace();
+                                        _801 = _736.CommittedTriangleBarycentrics();
+                                        _803 = _736.CommittedTriangleBarycentrics();
+                                        _805 = _736.CommittedInstanceContributionToHitGroupIndex();
+                                        _806 = _736.CommittedInstanceIndex();
+                                        _807 = _736.CommittedGeometryIndex();
+                                        _809 = _736.CommittedPrimitiveIndex();
+                                    }
                                     _810 = _796 == 1u;
                                     _811 = _798;
                                     _812 = _799;
@@ -1558,7 +1569,11 @@ void comp_main()
                             if (_2281)
                             {
                                 uint _2295 = _2265.CommittedStatus();
-                                float _2297 = _2265.CommittedRayT();
+                                float _2297 = 0.0f;
+                                [branch] if (_2295 == 1u)
+                                {
+                                    _2297 = _2265.CommittedRayT();
+                                }
                                 _2298 = _2295 == 1u;
                                 _2299 = _2297;
                             }

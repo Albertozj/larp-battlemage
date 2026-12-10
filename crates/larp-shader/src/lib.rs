@@ -6,6 +6,7 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+pub(crate) mod analysis;
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -63,6 +64,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_NAN_SCRUB",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

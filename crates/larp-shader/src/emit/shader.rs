@@ -36,7 +36,7 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the
@@ -45,6 +45,10 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: a 16-bit float (`R16*_FLOAT`), packed HDR float
+/// (`R11G11B10_FLOAT`), or shared-exponent HDR float (`R9G9B9E5_SHAREDEXP`) view
+/// whose finite range caps below f32 max (`<= 64512.0` across all channels).
+pub const VIEW_HALF_FLOAT: u32 = 1 << 29;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
@@ -489,12 +493,21 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    let fits = self
+                        .m
+                        .int_value(args[at])
+                        .and_then(|k| u32::try_from(k).ok())
+                        .is_some_and(|u| u <= most);
+                    if !fits {
+                        let last = self.m.i32(most);
+                        let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded = all;
+                        &bounded[..]
+                    } else {
+                        args
+                    }
                 } else {
                     args
                 }
@@ -1105,7 +1118,16 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        let compute = self.threads.is_some()
+            && self.mesh.is_none()
+            && !self.pixel
+            && self.geometry.is_none();
+        // Opt-in `LARP_INTEL_WAVE16` (off by default): compute shaders needing no wave size
+        // declare `WaveSize(16)` on Intel when explicitly opted in via `lower::note_wave16_program`.
+        let wave_size = self
+            .wave_size
+            .or_else(|| (compute && super::lower::wave16_here()).then_some(16));
+        if let Some(n) = wave_size {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1210,7 +1232,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size,
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

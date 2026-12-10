@@ -200,6 +200,13 @@ impl OnList {
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
     }
+    pub(crate) fn has_work(&self) -> bool {
+        if self.open.load(Ordering::Relaxed) {
+            return true;
+        }
+        let s = self.state();
+        s.used > 0 || !s.open.is_empty() || !s.held.is_empty()
+    }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);
@@ -286,7 +293,7 @@ impl Queries {
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
-            list.list
+            list.list()
                 .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
         for q in &mut self.open {
@@ -322,7 +329,7 @@ impl Queries {
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {
-            list.list
+            list.list()
                 .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
         self.segment = Some(slot);
@@ -569,7 +576,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
         unsafe {
-            list.list
+            list.list()
                 .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)
         };
     }

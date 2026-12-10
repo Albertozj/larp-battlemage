@@ -303,15 +303,19 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         heap: usize,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
+    // Intel Arc D3D12 requires separate per-kind heaps (Tier-1 layout: RT/DS,
+    // non-RT/DS textures, buffers) when `LARP_ALIAS_SHARE=1` is opted in, so
+    // compressed Xe2 CCS render/depth targets never share pages with UAV/buffer
+    // allocations.
+    let one_heap = !crate::host::is_intel()
+        && unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            )
+        }
+        .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
@@ -405,6 +409,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        // The pool's members are the title's render targets and depth buffers:
+        // placed here they take the heap's priority, Critical unless turned off
+        // (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
+        if crate::residency::alias_pool() {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);

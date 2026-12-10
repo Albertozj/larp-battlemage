@@ -650,7 +650,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
             q.Abort();
         }
     }
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         h.hit = true;
         h.t = q.CommittedRayT();

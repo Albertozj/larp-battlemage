@@ -316,6 +316,51 @@ impl Module {
         }
     }
 
+    /// The raw IEEE-754 bits of a constant f32 value (including bitcasts of constant ints);
+    /// `None` for non-constant values.
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts.get(i as usize)?.1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts.get(i as usize)?.op {
+                Op::Cast(Cast::Bitcast, V::Const(c)) => match self.consts.get(c as usize)?.1 {
+                    Const::Float(bits) => Some(bits),
+                    Const::Int(x) => Some(x as u32),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is provably a non-negative 4-byte-aligned 32-bit offset.
+    pub fn is_aligned4(&self, v: V) -> bool {
+        if let Some(k) = self.int_value(v) {
+            return u32::try_from(k).is_ok_and(|u| u & 3 == 0);
+        }
+        let V::Inst(i) = v else {
+            return false;
+        };
+        let Some(inst) = self.insts.get(i as usize) else {
+            return false;
+        };
+        match inst.op {
+            Op::Bin(Bin::Shl, _, shift) => self
+                .int_value(shift)
+                .and_then(|k| u32::try_from(k).ok())
+                .is_some_and(|s| (2..32).contains(&s)),
+            Op::Bin(Bin::And, a, b) => [a, b].into_iter().any(|op| {
+                self.int_value(op)
+                    .and_then(|k| u32::try_from(k).ok())
+                    .is_some_and(|m| m & 3 == 0)
+            }),
+            _ => false,
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -343,6 +388,35 @@ impl Module {
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
+        }
+    }
+
+    /// Evaluates a pure 32-bit integer constant expression up to `depth` AST levels.
+    pub fn eval_u32(&self, v: V, depth: u32) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts.get(i as usize)?.1 {
+                Const::Int(x) => Some(x as u32),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let Op::Bin(op, a, b) = self.insts.get(i as usize)?.op else {
+                    return None;
+                };
+                let (a, b) = (self.eval_u32(a, depth - 1)?, self.eval_u32(b, depth - 1)?);
+                Some(match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::Mul => a.wrapping_mul(b),
+                    Bin::Shl => a.wrapping_shl(b & 31),
+                    Bin::LShr => a.wrapping_shr(b & 31),
+                    Bin::AShr => ((a as i32).wrapping_shr(b & 31)) as u32,
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Xor => a ^ b,
+                    _ => return None,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -501,6 +575,84 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Remaps or drops DXIL signature store/load ops after `mesh_link` prunes
+    /// unused mesh outputs or pixel inputs:
+    /// - `171` (`storeVertexOutput`): remapped/dropped via `vertex`
+    /// - `172` (`storePrimitiveOutput`): remapped/dropped via `primitive`
+    /// - `4` (`loadInput`) / `137` (`attributeAtVertex`): remapped via `input`
+    pub(crate) fn link_signature_ops(
+        &mut self,
+        vertex: &[Option<(u32, u8)>],
+        primitive: &[Option<(u32, u8)>],
+        input: &[Option<(u32, u8)>],
+    ) {
+        let const_u32 = |consts: &[(Ty, Const)], v: V| -> Option<u32> {
+            let V::Const(ci) = v else { return None };
+            match consts.get(ci as usize)?.1 {
+                Const::Int(x) => Some(x as u32),
+                _ => None,
+            }
+        };
+        let mut drop_inst = vec![false; self.insts.len()];
+        let mut updates: Vec<(usize, u32)> = Vec::new();
+        for (idx, inst) in self.insts.iter().enumerate() {
+            let Op::Call(_, ref args) = inst.op else {
+                continue;
+            };
+            if args.len() < 4 {
+                continue;
+            }
+            let Some(opcode) = const_u32(&self.consts, args[0]) else {
+                continue;
+            };
+            let Some(sig_id) = const_u32(&self.consts, args[1]) else {
+                continue;
+            };
+            let Some(col) = const_u32(&self.consts, args[3]) else {
+                continue;
+            };
+            match opcode {
+                171 if !vertex.is_empty() => match vertex.get(sig_id as usize).copied().flatten() {
+                    Some((new_id, cols)) if col < u32::from(cols) => {
+                        if new_id != sig_id {
+                            updates.push((idx, new_id));
+                        }
+                    }
+                    _ => drop_inst[idx] = true,
+                },
+                172 if !primitive.is_empty() => {
+                    match primitive.get(sig_id as usize).copied().flatten() {
+                        Some((new_id, cols)) if col < u32::from(cols) => {
+                            if new_id != sig_id {
+                                updates.push((idx, new_id));
+                            }
+                        }
+                        _ => drop_inst[idx] = true,
+                    }
+                }
+                4 | 137 if !input.is_empty() => {
+                    if let Some((new_id, _)) = input.get(sig_id as usize).copied().flatten()
+                        && new_id != sig_id
+                    {
+                        updates.push((idx, new_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (idx, new_id) in updates {
+            let val = self.i32(new_id);
+            if let Op::Call(_, ref mut args) = self.insts[idx].op {
+                args[1] = val;
+            }
+        }
+        if drop_inst.iter().any(|&d| d) {
+            for block in &mut self.blocks {
+                block.body.retain(|&i| !drop_inst[i as usize]);
+            }
+        }
     }
 
     /// How `block` ends, once it does.
@@ -1609,5 +1761,57 @@ mod tests {
             }
             assert!(!m.write().is_empty());
         }
+    }
+
+    #[test]
+    fn float_bits_and_is_aligned4_unsigned_checks() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let f32t = m.float();
+        let i32t = m.int(32);
+
+        let f_const = m.f32(0x8000_0000);
+        assert_eq!(m.float_bits(f_const), Some(0x8000_0000));
+        let i_zero = m.i32(0);
+        let cast_zero = m.cast(entry, Cast::Bitcast, i_zero, f32t);
+        assert_eq!(m.float_bits(cast_zero), Some(0));
+
+        // Positive aligned constants pass; negative i64 constants (-4) must NOT pass is_aligned4.
+        let k0 = m.i32(0);
+        let k16 = m.i32(16);
+        let k6 = m.i32(6);
+        let u_neg4 = m.i32(u32::MAX - 3); // stored as i64(-4)
+        let i_neg4 = m.int_const(i32t, -4);
+        assert!(m.is_aligned4(k0));
+        assert!(m.is_aligned4(k16));
+        assert!(!m.is_aligned4(k6));
+        assert!(!m.is_aligned4(u_neg4));
+        assert!(!m.is_aligned4(i_neg4));
+
+        // Shl by 2..32 passes; Shl by 1, 32, or negative does not.
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let thirty_two = m.i32(32);
+        let neg_two = m.int_const(i32t, -2);
+        let dyn_x = m.bin(entry, Bin::Add, i_zero, one);
+        let shl2 = m.bin(entry, Bin::Shl, dyn_x, two);
+        let shl1 = m.bin(entry, Bin::Shl, dyn_x, one);
+        let shl32 = m.bin(entry, Bin::Shl, dyn_x, thirty_two);
+        let shl_neg = m.bin(entry, Bin::Shl, dyn_x, neg_two);
+        assert!(m.is_aligned4(shl2));
+        assert!(!m.is_aligned4(shl1));
+        assert!(!m.is_aligned4(shl32));
+        assert!(!m.is_aligned4(shl_neg));
+
+        // And with non-negative mask clearing low 2 bits passes; negative mask (-4) or odd mask does not.
+        let m_pos = m.i32(0x7FFF_FFFC);
+        let m_neg = m.i32(!3);
+        let m_odd = m.i32(0xFFFD);
+        let and_pos = m.bin(entry, Bin::And, dyn_x, m_pos);
+        let and_neg = m.bin(entry, Bin::And, dyn_x, m_neg);
+        let and_odd = m.bin(entry, Bin::And, dyn_x, m_odd);
+        assert!(m.is_aligned4(and_pos));
+        assert!(!m.is_aligned4(and_neg));
+        assert!(!m.is_aligned4(and_odd));
     }
 }

@@ -136,6 +136,53 @@ pub struct RootIndexedView {
     pub shift: u8,
 }
 
+impl RootIndexedView {
+    /// [`RootIndexedView::constant_slot`] and [`RootIndexedView::constant_dword`] of a marker
+    /// entry ([`RootIndexedView::raw_read`]): no root parameter has that number.
+    const RAW_SLOT: u8 = 0xFF;
+    const RAW_WORD: u32 = 0x5241_5754;
+    /// [`RootIndexedView::constant_dword`] of a [`RootIndexedView::raw_both`] marker.
+    const BOTH_WORD: u32 = 0x5241_5742;
+
+    /// Note for the host (Intel): the program reads descriptor `descriptor` of the table at
+    /// root parameter `table_slot` as a RAW buffer (`ByteAddressBuffer`).
+    pub fn raw_read(table_slot: u8, descriptor: u32) -> Self {
+        Self {
+            table_slot,
+            constant_slot: Self::RAW_SLOT,
+            constant_dword: Self::RAW_WORD,
+            byte_offset: descriptor.wrapping_mul(32),
+            shift: 0,
+        }
+    }
+
+    /// The descriptor of a [`RootIndexedView::raw_read`] marker; `None` otherwise.
+    pub fn as_raw_read(&self) -> Option<u32> {
+        (self.constant_slot == Self::RAW_SLOT && self.constant_dword == Self::RAW_WORD)
+            .then_some(self.byte_offset / 32)
+    }
+
+    /// Second note beside [`RootIndexedView::raw_read`] (Intel): the program also reads
+    /// descriptor `descriptor` of the table at root parameter `table_slot` as a TYPED buffer.
+    pub fn raw_both(table_slot: u8, descriptor: u32) -> Self {
+        Self {
+            constant_dword: Self::BOTH_WORD,
+            ..Self::raw_read(table_slot, descriptor)
+        }
+    }
+
+    /// The descriptor of a [`RootIndexedView::raw_both`] marker; `None` otherwise.
+    pub fn as_raw_both(&self) -> Option<u32> {
+        (self.constant_slot == Self::RAW_SLOT && self.constant_dword == Self::BOTH_WORD)
+            .then_some(self.byte_offset / 32)
+    }
+
+    /// Whether this entry is a raw-table note for the host rather than a root-constant index.
+    pub fn is_marker(&self) -> bool {
+        self.as_raw_read().is_some() || self.as_raw_both().is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resources {
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and

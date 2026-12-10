@@ -697,6 +697,11 @@ pub(crate) fn list() -> Vec<Listed> {
 }
 
 #[cfg(test)]
+pub(crate) fn list_from_dir_for_diag(dir: &std::path::Path) -> Vec<Listed> {
+    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

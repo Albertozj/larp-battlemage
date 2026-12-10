@@ -4046,7 +4046,7 @@ void comp_main()
         uint _19171;
         uint _19172;
         uint _19173;
-        if ((_15543 == 0u) ? (_15558 ? (!(_15580 < 511u)) : true) : true)
+        if ((_15558 ? (!(_15580 < 511u)) : true)) /* larp: frozen tiles take the branch unfrozen ones would, the history path where it is valid, rather than the console's neighbour-only fill, which is coarse at low trace rates; a fast occluder may leave a slight trail (was ((_15543 == 0u) ? .. : true)) */
         {
             uint _18719;
             uint _18721;
@@ -4501,9 +4501,9 @@ void comp_main()
                         precise float _16085 = 0.01587301678955554962158203125f * _16084;
                         float _16088 = (_16084 == 0.0f) ? 0.0f : _16085;
                         precise float _16092 = _16088 * _16088;
-                        _20960 = asuint((_16088 == 0.0f) ? 0.0f : _16092);
+                        _20960 = asuint(0.0039215688593685626983642578125f * float(_16079 & 255u)); // larp: plain visibility round(255 v)
                         _20961 = _16047;
-                        _20962 = asuint(float(((_16079 >> 6u) & 3u) & 255u));
+                        _20962 = asuint(3.0f); // larp: the atlas the light draws read holds plain visibility, no class: a settled history
                     }
                     else
                     {
@@ -4809,8 +4809,8 @@ void comp_main()
                         precise float _16842 = 0.01587301678955554962158203125f * _16841;
                         float _16844 = (_16841 == 0.0f) ? 0.0f : _16842;
                         precise float _16848 = _16844 * _16844;
-                        _20958 = asuint((_16844 == 0.0f) ? 0.0f : _16848);
-                        _20959 = asuint(float(((_16836 >> 6u) & 3u) & 255u));
+                        _20958 = asuint(0.0039215688593685626983642578125f * float(_16836 & 255u)); // larp: plain visibility round(255 v)
+                        _20959 = asuint(3.0f); // larp: the atlas the light draws read holds plain visibility, no class: a settled history
                     }
                     else
                     {
@@ -5092,8 +5092,8 @@ void comp_main()
                         precise float _17578 = 0.01587301678955554962158203125f * _17577;
                         float _17580 = (_17577 == 0.0f) ? 0.0f : _17578;
                         precise float _17584 = _17580 * _17580;
-                        _20956 = asuint(float(((_17572 >> 6u) & 3u) & 255u));
-                        _20957 = asuint((_17580 == 0.0f) ? 0.0f : _17584);
+                        _20956 = asuint(3.0f); // larp: the atlas the light draws read holds plain visibility, no class: a settled history
+                        _20957 = asuint(0.0039215688593685626983642578125f * float(_17572 & 255u)); // larp: plain visibility round(255 v)
                     }
                     else
                     {
@@ -5374,8 +5374,8 @@ void comp_main()
                         precise float _18310 = 0.01587301678955554962158203125f * _18309;
                         float _18312 = (_18309 == 0.0f) ? 0.0f : _18310;
                         precise float _18316 = _18312 * _18312;
-                        _20954 = asuint(float(((_18304 >> 6u) & 3u) & 255u));
-                        _20955 = asuint((_18312 == 0.0f) ? 0.0f : _18316);
+                        _20954 = asuint(3.0f); // larp: the atlas the light draws read holds plain visibility, no class: a settled history
+                        _20955 = asuint(0.0039215688593685626983642578125f * float(_18304 & 255u)); // larp: plain visibility round(255 v)
                     }
                     else
                     {
@@ -5582,15 +5582,19 @@ void comp_main()
         uint _19216 = (_19183 + 8u) >> 2u;
         _91[_19216] = 0u;
         uint _19218;
+        GroupMemoryBarrierWithGroupSync(); // larp: the console's lockstep wave ordered these group-memory steps; the host's threads need a barrier
         InterlockedMin(_91[_19208], (_19178 < _19167) ? _19178 : _19167, _19218);
         uint _19222 = (_19174 + 2072u) >> 2u;
         uint _19224;
         InterlockedMax(_91[_19222], (_19182 > _19167) ? _19182 : _19167, _19224);
+        GroupMemoryBarrierWithGroupSync(); // larp: the console's lockstep wave ordered these group-memory steps; the host's threads need a barrier
         uint _19228 = _91[_19208];
         uint _19229 = _91[_19211];
+        GroupMemoryBarrierWithGroupSync(); // larp: the console's lockstep wave ordered these group-memory steps; the host's threads need a barrier
         _91[_19208] = 4294967295u;
         _91[_19211] = 0u;
         uint _19232;
+        GroupMemoryBarrierWithGroupSync(); // larp: the console's lockstep wave ordered these group-memory steps; the host's threads need a barrier
         InterlockedAdd(_91[_19213], uint((_19187 == 0.0f) ? 0.0f : _19188), _19232);
         uint _19237;
         InterlockedAdd(_91[(_19174 + 2056u) >> 2u], uint((_19194 == 0.0f) ? 0.0f : _19195), _19237);
@@ -5598,6 +5602,7 @@ void comp_main()
         InterlockedMin(_91[_19208], (_19203 < _19164) ? _19203 : _19164, _19238);
         uint _19239;
         InterlockedMax(_91[_19222], (_19207 > _19164) ? _19207 : _19164, _19239);
+        GroupMemoryBarrierWithGroupSync(); // larp: the console's lockstep wave ordered these group-memory steps; the host's threads need a barrier
         uint _19240 = _91[_19213];
         uint _19242 = _91[_19208];
         uint _19243 = _91[_19211];
@@ -5756,6 +5761,10 @@ void comp_main()
             _91[(_19174 + 2080u) >> 2u] = _19544;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_118 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_302, _303)] = asfloat(_263).xxxx;
         }
+        // larp: the tile's word is written to group memory by one lane of each tile (two or more tiles a group here)
+        // and read by all the tile's lanes: the console's lockstep wave ordered it; the host needs a barrier.
+        GroupMemoryBarrierWithGroupSync();
+        uint tile_word = _91[(_19174 + 2080u) >> 2u];
         float _19571 = float(_19166);
         uint _19576 = min((((_118 + 576u) >> 5u) << 2u), 2147483584u);
         uint _19578 = (_19174 + 2080u) >> 2u;
@@ -5763,8 +5772,8 @@ void comp_main()
         uint _19588 = min((((_118 + 608u) >> 5u) << 2u), 2147483584u);
         precise float _19589 = 0.5f + float(_19165);
         uint _19591 = uint(_19589);
-        bool _19595 = 255u < _91[_19578];
-        uint _19596 = 4294967040u + _91[_19578];
+        bool _19595 = 255u < tile_word;
+        uint _19596 = 4294967040u + tile_word;
         bool _19598 = _984 > _19596;
         bool _19602 = _19595 ? (!_19598) : true;
         if (!_19602)
@@ -5783,7 +5792,7 @@ void comp_main()
             uint _19657 = (((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19651 * _19613))) + _473;
             float _19658 = asfloat((((3u < _19591) ? 3u : _19591) << 6u) | uint(mad(63.0f, sqrt((_19571 == 0.0f) ? 0.0f : _19581), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), 999999u))[uint2(_19657, _19654)] = _19658.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19657, _19654)] = _19658.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19657, _19654)] = asfloat(uint(mad(255.0f, ((float(asuint(_19658) & 63u) * 0.015873016f) * (float(asuint(_19658) & 63u) * 0.015873016f)), 0.5f))).xxxx; // larp: the light draws' copy as plain visibility round(255 v), as they read it (and as flat tiles are)
         }
         float _19679 = float(_19172);
         precise float _19681 = 0.0039215688593685626983642578125f * _19679;
@@ -5805,7 +5814,7 @@ void comp_main()
             uint _19748 = ((((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19741 * _19703))) + _473) + 1u;
             float _19749 = asfloat((((3u < _19686) ? 3u : _19686) << 6u) | uint(mad(63.0f, sqrt((_19679 == 0.0f) ? 0.0f : _19681), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), 999999u))[uint2(_19748, _19744)] = _19749.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19748, _19744)] = _19749.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19748, _19744)] = asfloat(uint(mad(255.0f, ((float(asuint(_19749) & 63u) * 0.015873016f) * (float(asuint(_19749) & 63u) * 0.015873016f)), 0.5f))).xxxx; // larp: the light draws' copy as plain visibility round(255 v), as they read it (and as flat tiles are)
         }
         float _19770 = float(_19171);
         precise float _19772 = 0.0039215688593685626983642578125f * _19770;
@@ -5827,7 +5836,7 @@ void comp_main()
             uint _19839 = (((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19832 * _19794))) + _473;
             float _19840 = asfloat((((3u < _19777) ? 3u : _19777) << 6u) | uint(mad(63.0f, sqrt((_19770 == 0.0f) ? 0.0f : _19772), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), 999999u))[uint2(_19839, _19836)] = _19840.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19839, _19836)] = _19840.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19839, _19836)] = asfloat(uint(mad(255.0f, ((float(asuint(_19840) & 63u) * 0.015873016f) * (float(asuint(_19840) & 63u) * 0.015873016f)), 0.5f))).xxxx; // larp: the light draws' copy as plain visibility round(255 v), as they read it (and as flat tiles are)
         }
         float _19861 = float(_19167);
         precise float _19863 = 0.0039215688593685626983642578125f * _19861;
@@ -5849,7 +5858,7 @@ void comp_main()
             uint _19931 = ((((4u & (~(_141 << 2u))) + 4u) * (_19596 - (_19923 * _19885))) + _473) + 1u;
             float _19932 = asfloat((((3u < _19868) ? 3u : _19868) << 6u) | uint(mad(63.0f, sqrt((_19861 == 0.0f) ? 0.0f : _19863), 0.5f)));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19576 >> 2u) * 4 + 0))), 999999u))[uint2(_19931, _19927)] = _19932.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19931, _19927)] = _19932.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_19588 >> 2u) * 4 + 0))), 999999u))[uint2(_19931, _19927)] = asfloat(uint(mad(255.0f, ((float(asuint(_19932) & 63u) * 0.015873016f) * (float(asuint(_19932) & 63u) * 0.015873016f)), 0.5f))).xxxx; // larp: the light draws' copy as plain visibility round(255 v), as they read it (and as flat tiles are)
         }
     }
 }

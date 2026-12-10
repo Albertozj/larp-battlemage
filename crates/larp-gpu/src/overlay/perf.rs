@@ -366,6 +366,15 @@ mod sampler {
         }
     }
 
+    /// XeSS with its SDK version: "XeSS 3 (3.0.2)".
+    fn xess_label(version: Option<String>) -> String {
+        let Some(v) = version else { return "XeSS".to_owned() };
+        match v.split('.').next().filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit())) {
+            Some(major) => format!("XeSS {major} ({v})"),
+            None => format!("XeSS ({v})"),
+        }
+    }
+
     /// The settings' upscaler modes (`larp_game`'s `upscaler_mode`): the
     /// part of the output's side the title renders, and the key of each's
     /// name.
@@ -641,6 +650,7 @@ mod sampler {
             let named = |kind: u32| match kind {
                 crate::dlss::DLSS => "DLSS".to_owned(),
                 crate::dlss::FSR => fsr(crate::fsr::version()),
+                crate::dlss::XESS => xess_label(crate::xess::version()),
                 _ => larp_core::i18n::text("perf.title_own").to_owned(),
             };
             let told = crate::dlss::told();

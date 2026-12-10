@@ -18,11 +18,13 @@
 //!   data): the 16 hex digits whose first 8 the `translate` tool prints as `~code` beside a
 //!   container's `#hash`.
 //!
-//! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
+//! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`],
+//!   [`UNWRITTEN_LDS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
 //!   [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
+//!   [`unwritten_lds`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
@@ -184,6 +186,21 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: treat the program being emitted as having [`Rule::NoLdsFence`].
+    pub(super) static TEST_NO_LDS_FENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the program currently being emitted on this thread has [`Rule::NoLdsFence`].
+pub(super) fn current_no_lds_fence() -> bool {
+    #[cfg(test)]
+    if TEST_NO_LDS_FENCE.get() {
+        return true;
+    }
+    rule_of(current_hash()) == Some(Rule::NoLdsFence)
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
@@ -238,6 +255,9 @@ pub(super) enum Rule {
     /// and the reservation's base through group memory, and loses one host wave's slots on a
     /// host: the entry's comment says what was seen.
     LocalWaves,
+    /// A compute program whose unsplit wave must not emit [`super::lower::lds_wave_fence_on`]
+    /// shared-memory fences before its LDS accesses: an emergency per-hash kill-switch.
+    NoLdsFence,
 }
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
@@ -259,6 +279,23 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 
 fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
+}
+
+/// Programs that read LDS they never write and take what they read for data
+/// (`lower::with_unwritten_lds`), with the first byte of their LDS past everything they write:
+/// a `ds_read` of a dword at or past it gives 0. On the console such a read gives what an
+/// earlier group left in the memory; on the host a group's shared memory starts with no
+/// value. The entry says where the program reads there and what it takes a 0 for.
+const UNWRITTEN_LDS: &[(u64, u32)] = include!("by_hash/unwritten_lds.rs");
+
+/// The first byte of its LDS the program in `c` never writes, if it is one of
+/// [`UNWRITTEN_LDS`].
+pub(super) fn unwritten_lds(c: &Container) -> Option<u32> {
+    unwritten_lds_of(hash(c))
+}
+
+fn unwritten_lds_of(h: u64) -> Option<u32> {
+    UNWRITTEN_LDS.iter().find(|entry| entry.0 == h).map(|entry| entry.1)
 }
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
@@ -496,6 +533,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             Rule::ConsoleBranches => 2,
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
+            Rule::NoLdsFence => 5,
         });
         any = true;
     }
@@ -531,6 +569,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    }
+    if let Some(end) = unwritten_lds_of(h) {
+        f.u64(8);
+        f.u32(end);
         any = true;
     }
     // (tag 7)
@@ -581,6 +624,35 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
+    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
+    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
+    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
+    /// program.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
 }

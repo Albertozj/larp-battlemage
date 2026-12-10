@@ -13,6 +13,22 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
+    // Ten more tiled shadow variants of MiscCB's kind (`CS_ShadowRenderTiledMisc*` and
+    // `CS_ShadowRenderTiledCascadesAlpha*`): two or four console waves to a group, no LDS, no
+    // `s_barrier`, and like MiscCB no code that moves values between lanes (no DPP rows, no
+    // `v_permlanex16_b32`, `v_readlane_b32` or `v_writelane_b32`). All ten stay in
+    // `STRIPPED_GONE`, as MiscCB does: should lane pairs ever refuse one, its stripped form
+    // keeps its marks.
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
@@ -30,58 +46,38 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
-    // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
-    // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
-    // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
-    // HLSL's wave operations expanded by the console compiler (addresses of the first of
-    // each kind, in f133e35efed2a48a unless named; each program repeats them per cascade):
-    // - "every lane's three weights are 1.0": `v_cmp_eq_f32` x 3, `s_and_b64`,
-    //   `s_xor_b64 .., exec`, `s_bcnt1_i32_b64` and `s_cselect_b32 .., 0, 1` (0x19c8-0x1a34),
-    //   a scalar that later opens a path for the whole wave (`s_cbranch_vccz` at 0x1eb4); in
-    //   fa0bd10a35bfef3c the count is branched on at once (0x1764-0x179c);
-    // - "every lane holds the first lane's value": `v_readfirstlane_b32`, `v_cmp_eq_f32`,
-    //   `s_xor_b64 .., exec`, `s_bcnt1_i32_b64`, `s_cbranch_scc0` (0x38b8-0x38cc; 0x2554 in
-    //   20b78ee12ecdb57d): unless they do, all the wave's lanes take the wide filter, whose
-    //   result replaces the narrow one's also in the lanes that agreed (0x38d0-0x3ff8);
-    // - "some lane's sample is below 0": `v_cmp_gt_f32`, `s_bcnt1_i32_b64 .., vcc`,
-    //   `s_cbranch_scc0` (0x5c58-0x5c64; 0x40b8 in ce79e9eba7ae0348, 0x42ac in
-    //   fa0bd10a35bfef3c) around code that every lane left in EXEC then runs;
-    // - the wave's least and greatest depth ratio: `v_min_f32` / `v_max_f32` rows,
-    //   `v_permlanex16_b32`, `v_readlane_b32` at lanes 32 and 0 (0x15a74-0x15b1c; 0x11118 in
-    //   20b78ee12ecdb57d), compared to pick one path for the wave;
-    // - "some lane has it set": `s_bcnt1_i32_b64 .., vcc` and `s_cbranch_scc0` before the
-    //   wave's first lane sets bit 14 of the tile's word (0x2949c-0x2957c; 0xf7a8 in
-    //   ce79e9eba7ae0348).
-    // A half-wave deciding these for its 32 lanes gives the two halves of a block different
-    // filters. Not every lane reaches them (pixels off the target are masked at 0x164, lanes
-    // outside a cascade inside its code), and the console waves of a group branch on them
-    // each for itself, so the halves cannot meet at a group barrier either.
-    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
-    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
-    (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
-    (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
-    // The same family without the PPPC paths: CascadesAlphaCB (922e1d0ee1e19a85) and CascadesCB
-    // (be6ce5d849d51127). Like the four above: 8 x 16 threads (two console waves), each lane
-    // two pixels of the tile ([v1,v0] and [v20,v0] in 922e), no LDS, no `s_barrier`, the
-    // waves' only shared store the first lane's tile word. Their wave-wide values are the same
-    // kinds, at the first cascade's copy (922e; be6c):
-    // - "every lane's three weights are 1.0": `v_cmp_eq_f32 .., 1.0` x 3 to
-    //   `s_cselect_b32 s18, 0, 1` (0x1864-0x18c8), made a mask at 0x18e8 and branched on at
-    //   0x1d58 (`s_cbranch_vccz`); be6c, like 20b78ee12ecdb57d, has none;
-    // - "every lane holds the first lane's value": 0x3620-0x3634, the wide filter after it
-    //   0x3638-0x3d60 (only the shadow factor; the colour comes after, 0x3ddc-0x3dec);
-    //   0x2420-0x2434 and 0x2438-0x2b48;
-    // - "some lane's sample is below 0": 0x59a0-0x59ac; 0x47f0-0x47fc;
-    // - the wave's least and greatest depth ratio: 0xace8-0xad98 (`v_readlane_b32` at lanes 32
-    //   and 0, 0xad28-0xad90); 0x8980-0x8a30. It decides whether the second pixel's filter
-    //   (0xae9c-0x14ac8) runs;
-    // - "some lane has it set" before the first lane sets bit 14 of the tile's word:
-    //   0x14ae0-0x14b14, the store at 0x14bc0; 0x11540-0x11574, 0x11620.
-    // Their other first-lane reads are of the tile's record (0x58-0x120 in both), of the
-    // tile's flag loaded at the tile's scalar coordinates (0xae20-0xae84; 0x8ab8-0x8b1c) and
-    // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
-    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
-    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // Sibling CS_GenerateShadowMasks variants (8 x 8 threads: one 8 x 8-pixel tile per console
+    // wave). Like 0a5ecfee6b79e13b above, each computes the tile's shadow mean and variance
+    // across all 64 lanes (DPP8 + row_mirror + v_permlanex16_b32 + v_readlane_b32 lane 32,
+    // divided by s_bcnt1_i32_b64 of active lanes) and shares the allocated atlas slot via LDS[0]
+    // (12b0005a30bc18a9 and bc76c37f9fa3672b also compute the 64-lane tile bounding box;
+    // 888af37a584acf98 and 2889c21328c69e58 run in the rt_local_shadows >= medium pipeline for
+    // non-RT local lights). Under local half-waves, v_readlane_b32 lane 32 wraps to lane 0,
+    // doubling both sum(x) and sum(x^2) while s_bcnt1 counts 32 lanes, making mean = 2 *
+    // true_mean and variance = 2 * E[x^2] - 4 * mean^2 < 0 whenever true_mean > 0.5, which
+    // skips atlas allocation and writes solid 8 x 8 uniform shadow blocks across edges.
+    // Each has a single s_endpgm and scalar-bounded or non-cyclic control flow.
+    (0x12b0005a30bc18a9, Rule::WaveWide),
+    (0xbc76c37f9fa3672b, Rule::WaveWide),
+    (0x2889c21328c69e58, Rule::WaveWide),
+    (0x888af37a584acf98, Rule::WaveWide),
+    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136 groups of
+    // 8 x 8: one console wave a tile). Found from a frame capture (affluentlizard): without a rule, the
+    // picture had flat 8 x 4-pixel blocks (one host wave of 32 lanes, half the tile) left unlit in
+    // shadowed and lit places alike, so a half-wave decides for the tile what the whole console wave
+    // should. Not read from its code: the rule is tried first, and the translation goes on as before
+    // if it does not take.
+    (0xf0c91b4d2578f5bf, Rule::WaveWide),
+    // eb9a057a81d18c42, the one 64-lane program among the ray-traced local shadows' trace passes
+    // (its siblings 07c93bfb77fecebb, 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355 and
+    // dbdbf36298727135 have replacements; e6ac855a4cddb16d is a 32-lane program). One console wave
+    // of 64 an 8 x 8 tile (64 x 1 x 1, indirect over a tile list): its lanes' ballots, reductions
+    // and first-lane reads decide for the tile, and it writes the tile's word of the per-light grid
+    // (11520 x 136, R32) that the light passes read to take a flat value or an atlas slot. Without
+    // a rule each host wave decided for the tile on its own, and the half that wrote last left the
+    // other half's pixels flat (8 x 4 blocks in local lights' shadows with ray-traced local shadows
+    // above low). From affluentlizard's fix.
+    (0xeb9a057a81d18c42, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -235,4 +231,14 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // Wave32 whole-wave rules for temporal/lighting/shadow stability with game TAA active (larpcity/larp#1691).
+    (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
+    (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    (0x40bc_5fd0_52ac_fdf4, Rule::WaveWideMade),
+    (0xf8f7_1293_0c60_6707, Rule::WaveWideMade),
+    (0x294e_7cdd_91eb_d1f1, Rule::WaveWideMade),
+    (0xb271_1644_ca55_66cc, Rule::WaveWide),
+    (0x0903_8027_4598_5664, Rule::WaveWide),
+    (0xa893_b565_f109_94b2, Rule::WaveWide),
+    (0x55d2_bce9_1ec9_abcc, Rule::WaveWideMade),
 ]

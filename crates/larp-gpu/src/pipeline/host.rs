@@ -126,15 +126,34 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+/// On an Intel card under Windows ([`crate::host::is_intel`]) a target that
+/// is no integer one and has write mask 0 also gets a blend that writes what
+/// is there ([`host_blend_for`]).
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    host_blend_for(blend, targets, crate::host::is_intel())
+}
+
+/// [`host_blend`] for a host that is (`intel`) or is not an Intel card under
+/// Windows. Not Intel, the description is what it was before the flag: the
+/// title's, or that with blending off on integer targets.
+///
+/// Intel's Windows compiler (`igc-default64.dll`, driver 32.0.101.9175 on an
+/// Arc B580; #2246, #3990) reads a null pointer (`+0x79341f`, `+0xb354f5`; or
+/// ends with `0xc0000409`) compiling a pixel shader with a discard into a
+/// pipeline where a target that is no integer one has
+/// `RenderTargetWriteMask == 0`: it drops the masked `SV_Target` output while
+/// compiling and then reads it. Such a target gets all channels written with
+/// `0 * source + 1 * destination` instead, which keeps the output and leaves
+/// the target's pixels as they are (found and written by Zum0DePapaya, #3990).
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, intel: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    // (By value: the title's description of target `i`.)
+    let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
+    let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
+    let masked =
+        intel && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
+    if !integer_blend && !masked {
         return *blend;
     }
     let mut host = *blend;
@@ -142,9 +161,29 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.IndependentBlendEnable = true.into();
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if integer_blend {
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    }
+    if masked {
+        for i in 0..count {
+            if !integer_format(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+                host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    LogicOpEnable: false.into(),
+                    SrcBlend: D3D12_BLEND_ZERO,
+                    DestBlend: D3D12_BLEND_ONE,
+                    BlendOp: D3D12_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D12_BLEND_ZERO,
+                    DestBlendAlpha: D3D12_BLEND_ONE,
+                    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                    LogicOp: D3D12_LOGIC_OP_NOOP,
+                    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+            }
         }
     }
     host
@@ -393,6 +432,10 @@ pub(crate) struct TablePlan {
     pub(crate) named_bits: Vec<u64>,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
+    /// Table entries read as raw bytes (`RootIndexedView::raw_read`), sorted.
+    pub(crate) raw_entries: Vec<u32>,
+    /// Subset of `raw_entries` also read as typed buffers (`RootIndexedView::raw_both`), sorted.
+    pub(crate) raw_both: Vec<u32>,
     /// The entries the shader moves halves through (`half_views`), in order,
     /// each once; and their dwords as the shader gives them.
     pub(crate) halves: Vec<u32>,
@@ -462,7 +505,34 @@ impl Plan {
                     used,
                     named,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    indexed: host
+                        .root_indexed_views
+                        .iter()
+                        .filter(|v| v.table_slot == slot && !v.is_marker())
+                        .copied()
+                        .collect(),
+                    raw_entries: {
+                        let mut raw: Vec<u32> = host
+                            .root_indexed_views
+                            .iter()
+                            .filter(|v| v.table_slot == slot)
+                            .filter_map(larp_shader::resource::RootIndexedView::as_raw_read)
+                            .collect();
+                        raw.sort_unstable();
+                        raw.dedup();
+                        raw
+                    },
+                    raw_both: {
+                        let mut both: Vec<u32> = host
+                            .root_indexed_views
+                            .iter()
+                            .filter(|v| v.table_slot == slot)
+                            .filter_map(larp_shader::resource::RootIndexedView::as_raw_both)
+                            .collect();
+                        both.sort_unstable();
+                        both.dedup();
+                        both
+                    },
                     halves,
                     half_dwords,
                     slot_bits: {
@@ -501,6 +571,20 @@ impl Plan {
     /// Whether the shader adds the early bytes of root SRV `slot`'s raw view.
     pub(crate) fn biased(&self, slot: u8) -> bool {
         self.biased[usize::from(slot / 64)] & 1 << (slot % 64) != 0
+    }
+}
+
+impl TablePlan {
+    /// How the shader reads table descriptor `entry` when raw-table twin substitution is active.
+    pub(crate) fn slot_read(&self, entry: u32) -> crate::descriptor::host::SlotRead {
+        use crate::descriptor::host::SlotRead;
+        if self.raw_entries.is_empty() || self.raw_entries.binary_search(&entry).is_err() {
+            SlotRead::Elements
+        } else if !self.raw_both.is_empty() && self.raw_both.binary_search(&entry).is_ok() {
+            SlotRead::Both
+        } else {
+            SlotRead::Raw
+        }
     }
 }
 
@@ -786,6 +870,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
@@ -833,18 +918,99 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
-        if mesh.is_some() {
+        if let Some(mesh_shader) = mesh {
+            let linked;
+            let bary_pair;
+            let mut mesh_code = code(0);
+            let mut pixel_code = code(1);
+            let mut used_bary = false;
+            if !crate::host::host_barycentrics()
+                && let Some(&(pixel_s, _, quad_masked)) = stages.get(1)
+            {
+                let px_bytes = code_bytes(&pixel_code);
+                match larp_shader::emit::mesh_barycentric_pair(
+                    &mesh_shader.container,
+                    &pixel_s.container,
+                    &px_bytes,
+                    quad_masked,
+                ) {
+                    Ok(Some([ms, ps])) => {
+                        bary_pair = Some((ms, ps));
+                        if let Some((ms, ps)) = &bary_pair {
+                            mesh_code = D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: ms.dxil.as_ptr().cast(),
+                                BytecodeLength: ms.dxil.len(),
+                            };
+                            pixel_code = D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: ps.dxil.as_ptr().cast(),
+                                BytecodeLength: ps.dxil.len(),
+                            };
+                            used_bary = true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "mesh barycentric pair failed: falling back to unlinked pair");
+                    }
+                }
+            }
+            if !used_bary && mesh_shader.translated().is_some_and(|t| t.mesh_requires_link) {
+                use crate::shader_cache::{MeshLink, linked_shader};
+                let link = || -> Result<_, String> {
+                    let pixel = stages
+                        .get(1)
+                        .map(|&(pixel_s, _, quad_masked)| {
+                            linked_shader(&pixel_s.container, MeshLink::Pixel { quad_masked })
+                        })
+                        .transpose()
+                        .map_err(|error| format!("pixel: {error}"))?;
+                    let pixel_dxil = pixel.as_ref().map(|p| p.dxil.as_slice());
+                    let ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
+                        .map_err(|error| format!("mesh: {error}"))?;
+                    Ok((ms, pixel))
+                };
+                linked = link()
+                    .inspect_err(|error| {
+                        tracing::warn!(%error, ?shaders, "mesh signature link failed: falling back to unlinked pair");
+                    })
+                    .ok();
+                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                };
+                if let Some((ms, ps)) = &linked {
+                    mesh_code = bytecode(&ms.dxil);
+                    if let Some(ps) = ps {
+                        pixel_code = bytecode(&ps.dxil);
+                    }
+                }
+            }
+            let mesh_bytes = code_bytes(&mesh_code);
+            if mesh_output_strict(host.is_intel())
+                && let Some((bytes, max_vertices, max_primitives)) = mesh_output_info(&mesh_bytes)
+                && bytes > INTEL_MESH_OUTPUT_LIMIT
+            {
+                tracing::warn!(
+                    ?shaders,
+                    bytes,
+                    max_vertices,
+                    max_primitives,
+                    limit = INTEL_MESH_OUTPUT_LIMIT,
+                    "host mesh pipeline: skipped on Intel (outputs exceed D3D12 32 KiB limit; LARP_MESH_OUTPUT_STRICT=0 forces it)"
+                );
+                return None;
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&mesh_bytes, &code_bytes(&pixel_code)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, mesh_code, pixel_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -879,12 +1045,26 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
+        let mut gs_kind = "graphics rectangles";
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+            }
+        } else if !crate::host::host_barycentrics()
+            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad))
+        {
+            let vs = &stages[0].0.translated()?.host.dxil;
+            match larp_shader::emit::triangle_barycentric_gs(vs, &ps.host.dxil) {
+                Ok(Some(gs)) => {
+                    rect_gs = Some(gs);
+                    gs_kind = "graphics barycentrics";
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made"),
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -923,7 +1103,7 @@ impl HostPipeline {
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
-                "graphics rectangles",
+                gs_kind,
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -1238,6 +1418,62 @@ fn mesh_pipeline(
     }
 }
 
+/// The most a mesh shader's outputs may take in bytes (D3D12 spec limit).
+/// Intel Arc's `igc-default64.dll` dereferences NULL (`0xc0000005` -> `0x887A0020`)
+/// when handed a mesh shader exceeding this limit.
+const INTEL_MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
+
+fn parse_mesh_output_strict(value: Option<&str>, is_intel: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => is_intel,
+    }
+}
+
+fn mesh_output_strict(is_intel: bool) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let val = OVERRIDE.get_or_init(|| std::env::var("LARP_MESH_OUTPUT_STRICT").ok());
+    parse_mesh_output_strict(val.as_deref(), is_intel)
+}
+
+fn sig_scalar_count(data: &[u8]) -> Option<u64> {
+    let count = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?) as usize;
+    let mut total = 0u64;
+    for i in 0..count {
+        let mask = *data.get(8 + 32 * i + 24)?;
+        total += u64::from((mask & 0x0F).count_ones());
+    }
+    Some(total)
+}
+
+/// Computes `(output_bytes, max_vertices, max_primitives)` for a translated
+/// DXBC mesh shader container, matching `larp-shader`'s `mesh_output_bytes`.
+fn mesh_output_info(dxbc: &[u8]) -> Option<(u64, u32, u32)> {
+    let c = larp_shader::Container::parse(dxbc).ok()?;
+    let psv = c.part(larp_shader::FourCC::PSV0)?.data;
+    if psv.len() < 20 {
+        return None;
+    }
+    let info_size = u32::from_le_bytes(psv[0..4].try_into().ok()?);
+    if info_size < 16 {
+        return None;
+    }
+    let max_vertices = u32::from(u16::from_le_bytes(psv[16..18].try_into().ok()?));
+    let max_primitives = u32::from(u16::from_le_bytes(psv[18..20].try_into().ok()?));
+    let osg_scalars = match c.part(larp_shader::FourCC::OSG1) {
+        Some(p) => sig_scalar_count(p.data)?,
+        None => 0,
+    };
+    let psg_scalars = match c.part(larp_shader::FourCC::PSG1) {
+        Some(p) => sig_scalar_count(p.data)?,
+        None => 0,
+    };
+    let align = |n: u32| u64::from(n).next_multiple_of(32);
+    let bytes = 4 * (osg_scalars * align(max_vertices) + psg_scalars * align(max_primitives));
+    Some((bytes, max_vertices, max_primitives))
+}
+
 /// The bytes of shader code (none for an absent stage).
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
@@ -1291,5 +1527,574 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn mesh_output_info_for_diag(dxbc: &[u8]) -> Option<(u64, u32, u32)> {
+    mesh_output_info(dxbc)
+}
+
+#[cfg(test)]
+fn raw_root_signature_for_diag(
+    host: &crate::host::Host,
+    stage_list: &[(&larp_shader::emit::HostShader, D3D12_SHADER_VISIBILITY)],
+) -> windows::core::Result<ID3D12RootSignature> {
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut samplers = Vec::new();
+    for &(t, visibility) in stage_list {
+        let dwords = t.user_data_dwords();
+        if dwords > 0 {
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: dwords,
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+        for (slots, kind) in [
+            (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV),
+            (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV),
+            (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV),
+        ] {
+            for &slot in slots {
+                let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                let tabled = if uav {
+                    !(slot == larp_shader::emit::SLOT_FAULTS
+                        || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                        || crate::rt::is_positions_slot(slot))
+                } else {
+                    kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                };
+                if tabled {
+                    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: if uav {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                        } else {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                        },
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(slot),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    }));
+                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: range,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                    continue;
+                }
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+        }
+        for (n, s) in t.static_samplers.iter().enumerate() {
+            samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.filter as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: s.mip_lod_bias,
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: s.min_lod,
+                MaxLOD: s.max_lod,
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: visibility,
+            });
+        }
+    }
+    let (root, _) = root_signature(&host.device, &params, &samplers, false)?;
+    Ok(root)
+}
+
+/// Test-only helper: compiles a mesh (plus optional pixel) pipeline directly
+/// against `host.device.CreatePipelineState` using the exact root-signature
+/// and stream layout from `HostPipeline::new`, bypassing `blobs` and
+/// `intel_guard` so live caches are untouched.
+#[cfg(test)]
+pub(super) fn raw_mesh_pso_for_diag(
+    host: &crate::host::Host,
+    ms: &larp_shader::emit::HostShader,
+    ps: Option<&larp_shader::emit::HostShader>,
+    g: &GraphicsState,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+
+    let mut stage_list: Vec<(&larp_shader::emit::HostShader, D3D12_SHADER_VISIBILITY)> =
+        vec![(ms, D3D12_SHADER_VISIBILITY_MESH)];
+    if let Some(ps) = ps {
+        stage_list.push((ps, D3D12_SHADER_VISIBILITY_PIXEL));
+    }
+    let root = raw_root_signature_for_diag(host, &stage_list)?;
+    let ms_bc = D3D12_SHADER_BYTECODE {
+        pShaderBytecode: ms.dxil.as_ptr().cast(),
+        BytecodeLength: ms.dxil.len(),
+    };
+    let ps_bc = ps.map_or(D3D12_SHADER_BYTECODE::default(), |p| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: p.dxil.as_ptr().cast(),
+        BytecodeLength: p.dxil.len(),
+    });
+    let depth_bounds = g.depth_bounds && host.depth_bounds();
+    let device2 = host.device.cast::<ID3D12Device2>()?;
+
+    #[repr(C)]
+    struct Stream<D> {
+        root: Sub<*mut std::ffi::c_void>,
+        ms: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    }
+
+    if depth_bounds {
+        let mut stream = Stream {
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps_bc),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
+        };
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: size_of::<Stream<D3D12_DEPTH_STENCIL_DESC1>>(),
+            pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+        };
+        unsafe { device2.CreatePipelineState(&desc) }
+    } else {
+        let mut stream = Stream {
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms_bc),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps_bc),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
+        };
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+            SizeInBytes: size_of::<Stream<D3D12_DEPTH_STENCIL_DESC>>(),
+            pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+        };
+        unsafe { device2.CreatePipelineState(&desc) }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn raw_graphics_pso_for_diag(
+    host: &crate::host::Host,
+    vs: &larp_shader::emit::HostShader,
+    ps: Option<&larp_shader::emit::HostShader>,
+    g: &GraphicsState,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+
+    let mut stage_list: Vec<(&larp_shader::emit::HostShader, D3D12_SHADER_VISIBILITY)> =
+        vec![(vs, D3D12_SHADER_VISIBILITY_VERTEX)];
+    if let Some(ps) = ps {
+        stage_list.push((ps, D3D12_SHADER_VISIBILITY_PIXEL));
+    }
+    let root = raw_root_signature_for_diag(host, &stage_list)?;
+    let rect_gs = if g.topology.0 == RECTANGLES {
+        larp_shader::emit::rect_list_gs(&vs.dxil, ps.map(|p| p.dxil.as_slice())).ok()
+    } else {
+        None
+    };
+    let vs_bc = D3D12_SHADER_BYTECODE {
+        pShaderBytecode: vs.dxil.as_ptr().cast(),
+        BytecodeLength: vs.dxil.len(),
+    };
+    let ps_bc = ps.map_or(D3D12_SHADER_BYTECODE::default(), |p| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: p.dxil.as_ptr().cast(),
+        BytecodeLength: p.dxil.len(),
+    });
+    let gs_bc = rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: gs.as_ptr().cast(),
+        BytecodeLength: gs.len(),
+    });
+    let topology = match g.topology.0 {
+        RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        _ => g.topology,
+    };
+    let depth_bounds = g.depth_bounds && host.depth_bounds();
+    if depth_bounds {
+        #[repr(C)]
+        struct Stream {
+            root: Sub<*mut std::ffi::c_void>,
+            vs: Sub<D3D12_SHADER_BYTECODE>,
+            ps: Sub<D3D12_SHADER_BYTECODE>,
+            blend: Sub<D3D12_BLEND_DESC>,
+            mask: Sub<u32>,
+            raster: Sub<D3D12_RASTERIZER_DESC>,
+            depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
+            input: Sub<D3D12_INPUT_LAYOUT_DESC>,
+            strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
+            topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+            targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+            dsv: Sub<DXGI_FORMAT>,
+            samples: Sub<DXGI_SAMPLE_DESC>,
+        }
+        #[repr(C)]
+        struct StreamGs {
+            base: Stream,
+            gs: Sub<D3D12_SHADER_BYTECODE>,
+        }
+        let base = Stream {
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vs_bc),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps_bc),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
+            input: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+                D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: g.inputs.as_ptr(),
+                    NumElements: g.inputs.len() as u32,
+                },
+            ),
+            strip_cut: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, g.strip_cut),
+            topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, topology),
+            targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+            dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
+            samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+        };
+        let device2 = host.device.cast::<ID3D12Device2>()?;
+        if gs_bc.pShaderBytecode.is_null() {
+            let mut stream = base;
+            let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: size_of::<Stream>(),
+                pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+            };
+            unsafe { device2.CreatePipelineState(&desc) }
+        } else {
+            let mut stream = StreamGs {
+                base,
+                gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, gs_bc),
+            };
+            let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                SizeInBytes: size_of::<StreamGs>(),
+                pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+            };
+            unsafe { device2.CreatePipelineState(&desc) }
+        }
+    } else {
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: vs_bc,
+            PS: ps_bc,
+            GS: gs_bc,
+            BlendState: host_blend(&g.blend, &g.targets),
+            SampleMask: g.sample_mask,
+            RasterizerState: g.rasterizer,
+            DepthStencilState: g.depth,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: g.inputs.as_ptr(),
+                NumElements: g.inputs.len() as u32,
+            },
+            IBStripCutValue: g.strip_cut,
+            PrimitiveTopologyType: topology,
+            NumRenderTargets: g.targets.NumRenderTargets,
+            RTVFormats: g.targets.RTFormats,
+            DSVFormat: g.depth_format,
+            SampleDesc: g.samples,
+            ..Default::default()
+        };
+        unsafe { host.device.CreateGraphicsPipelineState(&desc) }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn raw_compute_pso_for_diag(
+    host: &crate::host::Host,
+    cs: &larp_shader::emit::HostShader,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let root = raw_root_signature_for_diag(host, &[(cs, D3D12_SHADER_VISIBILITY_ALL)])?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: cs.dxil.as_ptr().cast(),
+            BytecodeLength: cs.dxil.len(),
+        },
+        ..Default::default()
+    };
+    unsafe { host.device.CreateComputePipelineState(&desc) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_mesh_dxbc(osg_rows: usize, psg_rows: usize, max_verts: u16, max_prims: u16) -> Vec<u8> {
+        let make_sig = |rows: usize| {
+            let mut d = Vec::new();
+            d.extend((rows as u32).to_le_bytes());
+            d.extend(8u32.to_le_bytes());
+            for _ in 0..rows {
+                let mut elem = [0u8; 32];
+                elem[24] = 0x0F; // xyzw = 4 scalars
+                d.extend(elem);
+            }
+            d
+        };
+        let osg = make_sig(osg_rows);
+        let psg = make_sig(psg_rows);
+        let mut psv = vec![0u8; 52];
+        psv[0..4].copy_from_slice(&48u32.to_le_bytes());
+        psv[16..18].copy_from_slice(&max_verts.to_le_bytes());
+        psv[18..20].copy_from_slice(&max_prims.to_le_bytes());
+
+        let parts: [(&[u8; 4], &[u8]); 3] = [(b"OSG1", &osg), (b"PSG1", &psg), (b"PSV0", &psv)];
+        let table = 0x20 + 4 * parts.len();
+        let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(total);
+        out.extend(b"DXBC");
+        out.extend([0u8; 16]);
+        out.extend(1u16.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend((total as u32).to_le_bytes());
+        out.extend((parts.len() as u32).to_le_bytes());
+        let mut offset = table;
+        for (_, d) in &parts {
+            out.extend((offset as u32).to_le_bytes());
+            offset += 8 + d.len();
+        }
+        for (fourcc, d) in &parts {
+            out.extend(*fourcc);
+            out.extend((d.len() as u32).to_le_bytes());
+            out.extend(*d);
+        }
+        out
+    }
+
+    #[test]
+    fn mesh_output_info_measures_vertex_and_primitive_bytes() {
+        let small = synthetic_mesh_dxbc(8, 0, 128, 128);
+        assert_eq!(mesh_output_info(&small), Some((16_384, 128, 128)));
+        assert!(mesh_output_info(&small).unwrap().0 <= INTEL_MESH_OUTPUT_LIMIT);
+
+        let over = synthetic_mesh_dxbc(20, 0, 128, 128);
+        assert_eq!(mesh_output_info(&over), Some((40_960, 128, 128)));
+        assert!(mesh_output_info(&over).unwrap().0 > INTEL_MESH_OUTPUT_LIMIT);
+
+        let with_prims = synthetic_mesh_dxbc(12, 2, 100, 64);
+        // align(100)=128 -> 4 * (48*128 + 8*64) = 4 * (6144 + 512) = 26_624
+        assert_eq!(mesh_output_info(&with_prims), Some((26_624, 100, 64)));
+    }
+
+    #[test]
+    fn parse_mesh_output_strict_defaults_to_intel_only() {
+        assert!(parse_mesh_output_strict(None, true));
+        assert!(!parse_mesh_output_strict(None, false));
+        assert!(!parse_mesh_output_strict(Some("0"), true));
+        assert!(!parse_mesh_output_strict(Some("off"), true));
+        assert!(parse_mesh_output_strict(Some("1"), false));
+        assert!(parse_mesh_output_strict(Some("on"), false));
+    }
+}
+
+#[cfg(test)]
+mod host_blend_tests {
+    use super::*;
+
+    const ALL: u8 = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+
+    /// A target's blend as plain values, to compare two descriptions.
+    fn target(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> (bool, bool, [i32; 7], u8) {
+        (
+            t.BlendEnable.as_bool(),
+            t.LogicOpEnable.as_bool(),
+            [
+                t.SrcBlend.0,
+                t.DestBlend.0,
+                t.BlendOp.0,
+                t.SrcBlendAlpha.0,
+                t.DestBlendAlpha.0,
+                t.BlendOpAlpha.0,
+                t.LogicOp.0,
+            ],
+            t.RenderTargetWriteMask,
+        )
+    }
+
+    fn same(a: &D3D12_BLEND_DESC, b: &D3D12_BLEND_DESC) -> bool {
+        a.AlphaToCoverageEnable.as_bool() == b.AlphaToCoverageEnable.as_bool()
+            && a.IndependentBlendEnable.as_bool() == b.IndependentBlendEnable.as_bool()
+            && (0..8).all(|i| target(&a.RenderTarget[i]) == target(&b.RenderTarget[i]))
+    }
+
+    fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut t = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
+        t.RTFormats[..formats.len()].copy_from_slice(formats);
+        t
+    }
+
+    /// The blend [`host_blend_for`] gives a masked target on Intel: on, `0 * source + 1 *
+    /// destination` for colour and alpha, every channel written.
+    fn is_noop(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+        t.BlendEnable.as_bool()
+            && !t.LogicOpEnable.as_bool()
+            && t.SrcBlend == D3D12_BLEND_ZERO
+            && t.DestBlend == D3D12_BLEND_ONE
+            && t.BlendOp == D3D12_BLEND_OP_ADD
+            && t.SrcBlendAlpha == D3D12_BLEND_ZERO
+            && t.DestBlendAlpha == D3D12_BLEND_ONE
+            && t.BlendOpAlpha == D3D12_BLEND_OP_ADD
+            && t.RenderTargetWriteMask == ALL
+    }
+
+    /// #3990's case: one description per target, the first masked.
+    #[test]
+    fn intel_zero_write_mask_uses_noop_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        blend.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(is_noop(&intel.RenderTarget[0]));
+        // The target that is written keeps its own blend.
+        assert_eq!(target(&intel.RenderTarget[1]), target(&blend.RenderTarget[1]));
+        assert!(intel.IndependentBlendEnable.as_bool());
+
+        let other = host_blend_for(&blend, &t, false);
+        assert!(same(&other, &blend));
+    }
+
+    /// One description for every target, masked: each target gets its own copy, and only
+    /// those that are no integer targets (and are targets of the pipeline) get the blend.
+    #[test]
+    fn intel_shared_description_is_split_per_target() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R11G11B10_FLOAT]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(intel.IndependentBlendEnable.as_bool());
+        assert!(is_noop(&intel.RenderTarget[0]));
+        assert!(is_noop(&intel.RenderTarget[2]));
+        // The integer target stays masked, with no blend (D3D12 allows none there).
+        assert_eq!(intel.RenderTarget[1].RenderTargetWriteMask, 0);
+        assert!(!intel.RenderTarget[1].BlendEnable.as_bool());
+        // Past the pipeline's targets: the title's description, as copied.
+        for i in 3..8 {
+            assert_eq!(target(&intel.RenderTarget[i]), target(&blend.RenderTarget[0]), "target {i}");
+        }
+
+        assert!(same(&host_blend_for(&blend, &t, false), &blend));
+    }
+
+    /// Without a masked target that is no integer one, an Intel host's description is the
+    /// one every host gets.
+    #[test]
+    fn intel_without_a_masked_target_is_as_any_host() {
+        // Every target written.
+        let mut written = D3D12_BLEND_DESC::default();
+        written.RenderTarget[0].RenderTargetWriteMask = ALL;
+        written.RenderTarget[0].BlendEnable = true.into();
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]);
+        assert!(same(&host_blend_for(&written, &t, true), &written));
+        assert!(same(&host_blend_for(&written, &t, false), &written));
+
+        // A masked integer target only.
+        let mut masked = D3D12_BLEND_DESC::default();
+        masked.IndependentBlendEnable = true.into();
+        masked.RenderTarget[0].RenderTargetWriteMask = ALL;
+        masked.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        assert!(same(&host_blend_for(&masked, &t, true), &masked));
+
+        // A masked description beyond the pipeline's targets.
+        let mut beyond = D3D12_BLEND_DESC::default();
+        beyond.IndependentBlendEnable = true.into();
+        beyond.RenderTarget[0].RenderTargetWriteMask = ALL;
+        beyond.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert!(same(&host_blend_for(&beyond, &t, true), &beyond));
+
+        // No targets at all (a depth-only pipeline).
+        let none = D3D12_BLEND_DESC::default();
+        assert!(same(&host_blend_for(&none, &targets(&[]), true), &none));
+    }
+
+    /// What every host got before the Intel flag: blending off on integer targets, and
+    /// nothing else changed, whatever the write masks; with the flag both rules apply.
+    #[test]
+    fn integer_targets_lose_blending_on_every_host() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+
+        for intel in [false, true] {
+            let host = host_blend_for(&blend, &t, intel);
+            assert!(host.IndependentBlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(target(&host.RenderTarget[0]), target(&blend.RenderTarget[0]), "intel={intel}");
+            assert!(!host.RenderTarget[1].BlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(host.RenderTarget[1].RenderTargetWriteMask, ALL, "intel={intel}");
+        }
+
+        // Both at once on Intel: a masked colour target beside a blended integer one.
+        let mut both = D3D12_BLEND_DESC::default();
+        both.IndependentBlendEnable = true.into();
+        both.RenderTarget[0].RenderTargetWriteMask = 0;
+        both.RenderTarget[1].BlendEnable = true.into();
+        both.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let host = host_blend_for(&both, &t, true);
+        assert!(is_noop(&host.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+        let host = host_blend_for(&both, &t, false);
+        assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
     }
 }

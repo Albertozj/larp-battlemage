@@ -803,7 +803,7 @@ pub(crate) fn draw_bytes(
             }
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
-            unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
+            unsafe { list.list().CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
         reads.push(ByteRead { label: v.label, address: v.address, len, note: v.note, title, host });
@@ -1147,8 +1147,8 @@ fn dump_one(
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
-        crate::barriers::record_textures(&list.list, &there);
-        let read = read_back(&host.device, &list.list, texture);
+        crate::barriers::record_textures(list.list(), &there);
+        let read = read_back(&host.device, list.list(), texture);
         // The stencil plane of a depth-stencil target, which the title's
         // lighting reads (material class in the low bits; 0x08 "inside a
         // room", which the lamps of a room are multiplied by): the plane
@@ -1156,9 +1156,9 @@ fn dump_one(
         let stencil = (matches!(d.Format.0, 19..=22 | 44..=47)
             && d.MipLevels == 1
             && d.DepthOrArraySize == 1)
-            .then(|| read_back_of(&host.device, &list.list, texture, 1))
+            .then(|| read_back_of(&host.device, list.list(), texture, 1))
             .flatten();
-        crate::barriers::record_textures(&list.list, &back);
+        crate::barriers::record_textures(list.list(), &back);
         (read, stencil)
     };
     let (read, stencil) = read;
@@ -1353,6 +1353,15 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         53..=54 => (2, Box::new(move |b| [half(u16_at(b, 0)); 3])),
         55..=59 => (2, Box::new(move |b| [f32::from(u16_at(b, 0)); 3])),
         60..=65 => (1, Box::new(move |b| [f32::from(b[0]); 3])),
+        67 => (4, Box::new(move |b| {
+            let v = u32_at(b, 0);
+            let scale = 2.0f32.powi((v >> 27) as i32 - 24);
+            [(v & 0x1ff) as f32 * scale, ((v >> 9) & 0x1ff) as f32 * scale, ((v >> 18) & 0x1ff) as f32 * scale]
+        })),
+        86 => (2, Box::new(move |b| {
+            let v = u16_at(b, 0);
+            [f32::from((v >> 10) & 31), f32::from((v >> 5) & 31), f32::from(v & 31)]
+        })),
         _ => return None,
     };
     let values: Vec<[f32; 3]> = (0..h)

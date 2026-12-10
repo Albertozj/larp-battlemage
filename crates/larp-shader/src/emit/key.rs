@@ -26,13 +26,13 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
+pub const EPOCH: u32 = 3;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
 pub const REVISIONS: &[(&str, u32)] = &[
     // Programs lowered with the forms for 32-lane waves (`host_uses_wave32`).
-    ("wave32", 1),
+    ("wave32", 2),
     // A host of 64-lane waves retrying with the 32-lane forms what does not
     // translate for 64 (`host_runs_wave64`).
     ("wave64_retry", 1),
@@ -46,6 +46,12 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("mesh_counts_exact", 1),
     // `LARP_MESH_EDGE_FLAGS=1`.
     ("mesh_edge_flags", 1),
+    // Intel Arc B580/Alchemist shader optimizations (`host_is_intel`).
+    ("intel_b580_opts", 1),
+    // Hardware capability fallbacks (active only when the host GPU lacks support).
+    ("no_host_doubles", 1),
+    ("no_host_barycentrics", 1),
+    ("no_host_typed_atomic64", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -60,6 +66,10 @@ fn takes(name: &str) -> bool {
         "bvh_fences" => lower::bvh_fences_enabled(),
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
+        "intel_b580_opts" => lower::host_is_intel(),
+        "no_host_doubles" => !lower::host_doubles(),
+        "no_host_barycentrics" => !lower::host_barycentrics(),
+        "no_host_typed_atomic64" => !lower::host_typed_atomic64(),
         _ => true,
     }
 }

@@ -151,18 +151,41 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
-/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
+/// Keeps the title's own `graphics.taa` setting (`2` = external-upscaler
+/// temporal mode) untouched when DLSS, FSR, or XeSS is active (default: `true`,
+/// so the title preserves sub-pixel camera jitter and temporal lighting/exposure
+/// stability per larpcity/larp#1691). Opt out via `LARP_BYPASS_GAME_TAA=1` or
+/// `LARP_KEEP_GAME_TAA=0`.
+fn keep_game_taa_from(bypass: Option<&str>, keep: Option<&str>) -> bool {
+    let is_truthy = |v: &str| {
+        let t = v.trim();
+        t == "1"
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("on")
+            || t.eq_ignore_ascii_case("yes")
+    };
+    let is_falsy = |v: &str| {
+        let t = v.trim();
+        t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("no")
+    };
+    if bypass.is_some_and(is_truthy) {
+        return false;
+    }
+    if keep.is_some_and(is_falsy) {
+        return false;
+    }
+    true
+}
+
 fn keep_game_taa() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     *KEEP.get_or_init(|| {
-        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("on")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
+        let bypass = std::env::var("LARP_BYPASS_GAME_TAA").ok();
+        let keep = std::env::var("LARP_KEEP_GAME_TAA").ok();
+        keep_game_taa_from(bypass.as_deref(), keep.as_deref())
     })
 }
 
@@ -228,6 +251,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::Upscaler => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -906,15 +930,21 @@ mod tests {
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
-        // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
+        // Default keeps game TAA untouched (keep_taa = true).
+        assert!(keep_game_taa_from(None, None));
+        assert!(!keep_game_taa_from(Some("1"), None));
+        assert!(!keep_game_taa_from(None, Some("0")));
+        assert!(keep_game_taa_from(Some("0"), Some("1")));
+        assert!(!keep_game_taa_from(Some("1"), Some("1")));
+        // When keep_taa is true (default), title's TAA is untouched under external upscalers.
+        assert_eq!(effective_block_value("taa", None, true, true), None);
+        // When bypassed (LARP_BYPASS_GAME_TAA=1 or LARP_KEEP_GAME_TAA=0), TAA becomes 0.
         assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
-        // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
+        // Title's own upscaler leaves TAA untouched so the title's default applies.
         assert_eq!(effective_block_value("taa", None, false, false), None);
         // Explicit user choice (menu or options.ini) always wins over automatic bypass.
         assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
         assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
-        // LARP_KEEP_GAME_TAA=1 opt-out preserves the title's TAA pass even with external upscaling.
-        assert_eq!(effective_block_value("taa", None, true, true), None);
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
     }

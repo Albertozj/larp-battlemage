@@ -120,6 +120,58 @@ fn host_values(hash: &mut blake3::Hasher) {
         hash.update(value.as_bytes());
         hash.update(&[0]);
     }
+    // Intel Arc shader options: hashed only on Intel so AMD/NVIDIA keys stay untouched.
+    if larp_shader::emit::host_is_intel() {
+        hash.update(b"intel_wave32_lds=");
+        hash.update(&[u8::from(larp_shader::emit::intel_mesh_wave32())]);
+        hash.update(&[0]);
+        hash.update(b"intel_size_uniform=");
+        hash.update(&[u8::from(larp_shader::emit::size_uniform_on())]);
+        hash.update(&[0]);
+        hash.update(b"intel_barrier_group_v2=");
+        hash.update(&[u8::from(larp_shader::emit::barrier_group_on())]);
+        hash.update(&[0]);
+        hash.update(b"intel_lds_wave_fence_v2=");
+        if let Some(v) = std::env::var_os("LARP_LDS_WAVE_FENCE") {
+            hash.update(v.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+        if let Some(v) = std::env::var_os("LARP_LDS_WAVE_FENCE_OF") {
+            hash.update(v.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+        hash.update(b"intel_mesh_link=");
+        hash.update(&[u8::from(larp_shader::emit::mesh_link_enabled())]);
+        hash.update(&[0]);
+        hash.update(b"intel_wave16_v2=");
+        hash.update(larp_shader::emit::intel_wave16_key().as_bytes());
+        hash.update(&[0]);
+        hash.update(b"intel_nan_scrub_f16_v4=");
+        hash.update(&[u8::from(larp_shader::emit::nan_scrub_on())]);
+        hash.update(&[0]);
+        hash.update(b"intel_raw_tables_v1=");
+        hash.update(&[1, 0]);
+        hash.update(b"intel_packed_word_v1=");
+        hash.update(&[1, 0]);
+        hash.update(b"intel_vmem_align4_v1=");
+        hash.update(&[u8::from(larp_shader::emit::vmem_align4_on()), 0]);
+        hash.update(b"intel_uav_order_v1=");
+        hash.update(&[u8::from(larp_shader::emit::uav_order_on()), 0]);
+        hash.update(b"intel_uav_fence_group_v1=");
+        hash.update(&[u8::from(larp_shader::emit::uav_fence_group_on()), 0]);
+        hash.update(b"intel_phase_e_v1=");
+        hash.update(&[1, 0]);
+    }
+    // Capability fallbacks: hashed only when unsupported so B580/AMD/NVIDIA keys stay untouched.
+    if !larp_shader::emit::host_doubles() {
+        hash.update(b"no_host_doubles\0");
+    }
+    if !larp_shader::emit::host_barycentrics() {
+        hash.update(b"no_host_barycentrics\0");
+    }
+    if !larp_shader::emit::host_typed_atomic64() {
+        hash.update(b"no_host_typed_atomic64\0");
+    }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
 }
 
@@ -379,6 +431,55 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// Linked mesh/pixel shader variant for oversized (>32 KiB) mesh pipelines (#4672).
+pub(crate) enum MeshLink<'a> {
+    Pixel { quad_masked: bool },
+    Mesh(Option<&'a [u8]>),
+}
+
+/// Translates and caches a mesh-linked pixel or mesh shader variant.
+pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(build());
+    match link {
+        MeshLink::Pixel { quad_masked } => {
+            hash.update(b"linked pixel\0");
+            hash.update(&[u8::from(quad_masked)]);
+        }
+        MeshLink::Mesh(pixel) => {
+            hash.update(b"linked mesh\0");
+            if let Some(pixel) = pixel {
+                hash.update(pixel);
+            }
+        }
+    }
+    let key: [u8; 32] = *hash.finalize().as_bytes();
+    let translate = |c: &[u8]| match link {
+        MeshLink::Pixel { quad_masked: true } => {
+            larp_shader::emit::link_pixel_quad_masked(c).map_err(|e| e.to_string())
+        }
+        MeshLink::Pixel { quad_masked: false } => {
+            larp_shader::emit::link_pixel(c).map_err(|e| e.to_string())
+        }
+        MeshLink::Mesh(pixel) => {
+            larp_shader::emit::link_mesh(c, pixel).map_err(|e| e.to_string())
+        }
+    };
+    match CACHE.get() {
+        Some(cache) => cached(
+            cache,
+            "shader-mesh-link.dxil",
+            &key,
+            larp_shader::emit::host_uses_wave32(),
+            larp_shader::emit::differs_by_diagnostics(container),
+            &larp_shader::emit::rules_for(container),
+            container,
+            translate,
+        ),
+        None => translate(container),
+    }
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -467,7 +568,7 @@ fn cached(
             let ran = converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if ran { (&MISSES, "translated and cached") } else { (&HITS, "from the cache") };
             let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if !ran && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
+            if !ran && id != "shader-mesh-link.dxil" && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
                 spot_check(id, container, bytes.as_deref().unwrap_or_default());
             }
             tracing::trace!(path = %path.display(), "shader cache: {what}");
@@ -744,5 +845,19 @@ mod tests {
         assert_eq!(due.len() as u64, SPOT_CHECKS);
         assert_eq!(due[..3], [10, 1010, 2010]);
         assert_eq!(*due.last().unwrap(), 15_010);
+    }
+
+    #[test]
+    fn intel_hash_keys_do_not_change_non_intel_signature() {
+        let prev = larp_shader::emit::host_is_intel();
+        larp_shader::emit::set_host_intel(false);
+        let non_intel_a = host_signature();
+        let non_intel_b = host_signature();
+        larp_shader::emit::set_host_intel(true);
+        let intel = host_signature();
+        larp_shader::emit::set_host_intel(prev);
+
+        assert_eq!(non_intel_a, non_intel_b);
+        assert_ne!(non_intel_a, intel);
     }
 }
