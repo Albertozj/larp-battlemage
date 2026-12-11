@@ -595,11 +595,20 @@ impl Stage {
     }
 }
 
+fn depth_stencil_writes(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    (d.DepthEnable.as_bool() && d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL)
+        || (d.StencilEnable.as_bool() && d.StencilWriteMask != 0)
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Whether the pipeline has a bound depth-stencil target (`DSVFormat != UNKNOWN`).
+    pub(crate) has_depth: bool,
+    /// Whether the pipeline can write depth or stencil.
+    pub(crate) depth_writes: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -882,6 +891,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                has_depth: false,
+                depth_writes: false,
                 pso,
                 root,
                 stages: bound,
@@ -1025,6 +1036,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                has_depth: g.depth_format.0 != 0,
+                depth_writes: depth_stencil_writes(&g.depth),
                 pso,
                 root,
                 stages: bound,
@@ -1168,6 +1181,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            has_depth: g.depth_format.0 != 0,
+            depth_writes: depth_stencil_writes(&g.depth),
             pso,
             root,
             stages: bound,
@@ -2096,5 +2111,31 @@ mod host_blend_tests {
         let host = host_blend_for(&both, &t, false);
         assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
         assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+    }
+
+    #[test]
+    fn depth_stencil_writes_tracks_depth_and_stencil_masks() {
+        let off = D3D12_DEPTH_STENCIL_DESC::default();
+        assert!(!depth_stencil_writes(&off));
+
+        let mut depth_ro = D3D12_DEPTH_STENCIL_DESC::default();
+        depth_ro.DepthEnable = true.into();
+        depth_ro.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(!depth_stencil_writes(&depth_ro));
+
+        let mut depth_rw = D3D12_DEPTH_STENCIL_DESC::default();
+        depth_rw.DepthEnable = true.into();
+        depth_rw.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        assert!(depth_stencil_writes(&depth_rw));
+
+        let mut stencil_ro = D3D12_DEPTH_STENCIL_DESC::default();
+        stencil_ro.StencilEnable = true.into();
+        stencil_ro.StencilWriteMask = 0;
+        assert!(!depth_stencil_writes(&stencil_ro));
+
+        let mut stencil_rw = D3D12_DEPTH_STENCIL_DESC::default();
+        stencil_rw.StencilEnable = true.into();
+        stencil_rw.StencilWriteMask = 0xff;
+        assert!(depth_stencil_writes(&stencil_rw));
     }
 }

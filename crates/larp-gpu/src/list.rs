@@ -490,6 +490,16 @@ fn barrier_groups_units(group_count: u32, total_barriers: u32, is_battlemage: bo
     }
 }
 
+fn copy_resource_units(bracketed_textures: u32, is_battlemage: bool) -> u32 {
+    if bracketed_textures == 0 {
+        1
+    } else {
+        // 1 CopyResource + 2 Barrier calls (pre/post bracket).
+        let per_call = barrier_groups_units(1, bracketed_textures, is_battlemage);
+        1u32.saturating_add(per_call.saturating_mul(2))
+    }
+}
+
 fn legacy_barrier_units(count: u32, is_battlemage: bool) -> u32 {
     if !is_battlemage {
         1
@@ -1861,39 +1871,158 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+/// Resolve the whole-texture host layout for `copy` from per-list
+/// `whole_layout_entry` observations (`earlier` cut parts + active `host` list)
+/// and, if no entry in this title list named `copy`, the texture's submitted
+/// `layouts()` fallback (only when it contains a single `WHOLE` entry).
+fn resolve_whole_layout(
+    list_entries: impl IntoIterator<Item = Option<Option<u32>>>,
+    submitted_layouts: impl FnOnce() -> Vec<([u32; 6], u32)>,
+) -> Option<u32> {
+    let mut stated: Option<Option<u32>> = None;
+    for entry in list_entries {
+        if entry.is_some() {
+            stated = entry;
+        }
+    }
+    match stated {
+        Some(layout) => layout,
+        None => match submitted_layouts().as_slice() {
+            [(sub, layout)] if *sub == crate::barriers::WHOLE => Some(*layout),
+            _ => None,
+        },
+    }
+}
+
+/// The whole-texture host layout most recently stated by a title barrier
+/// earlier in this same title command list (`earlier` cut parts + active
+/// `host` list), falling back to `copy.layouts()` when no barrier in this
+/// title list named `copy` (only when `copy.layouts()` has a single `WHOLE`
+/// entry). Returns `None` if the latest barrier named only a subresource
+/// range or submitted layouts are not a single `WHOLE` entry.
+fn title_list_whole_layout(
+    this: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists; single-threaded recording.
+    let list = unsafe { &*this.cast::<List>() };
+    let entries = list
+        .earlier
+        .iter()
+        .map(|part| part.host.whole_layout_entry(copy))
+        .chain(list.host.as_ref().map(|host| host.whole_layout_entry(copy)));
+    resolve_whole_layout(entries, || copy.layouts())
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    maybe_cut(this, 1);
-    let Some(list) = host_list(this) else {
-        return;
-    };
-    list.leave_mesh();
-    if let (Some(to), Some(from)) = (
-        crate::resource::host_resource(dst),
-        crate::resource::host_resource(src),
+    if let (Some((dst_copy, _)), Some((src_copy, _))) = (
+        crate::resource::host_side(dst),
+        crate::resource::host_side(src),
     ) {
         if unlike(dst, src) {
+            maybe_cut(this, 1);
+            if let Some(list) = host_list(this) {
+                list.leave_mesh();
+            }
             return;
+        }
+        if std::sync::Arc::ptr_eq(&dst_copy, &src_copy) {
+            return;
+        }
+        let dst_bracket = dst_copy
+            .rest()
+            .is_none()
+            .then(|| title_list_whole_layout(this, &dst_copy))
+            .flatten()
+            .filter(|&layout| !crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_DEST));
+        let src_bracket = src_copy
+            .rest()
+            .is_none()
+            .then(|| title_list_whole_layout(this, &src_copy))
+            .flatten()
+            .filter(|&layout| !crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE));
+        let bracket_count = u32::from(dst_bracket.is_some()) + u32::from(src_bracket.is_some());
+        maybe_cut(this, copy_resource_units(bracket_count, crate::host::is_battlemage()));
+        let Some(list) = host_list(this) else {
+            return;
+        };
+        list.leave_mesh();
+        let mut to_barriers = Vec::with_capacity(2);
+        let mut back_barriers = Vec::with_capacity(2);
+        #[cfg(feature = "diagnostics")]
+        let mut diag_brackets = Vec::with_capacity(2);
+        if let Some(layout) = dst_bracket {
+            let [to_b, back_b] =
+                crate::barriers::around_copy(&dst_copy, layout, crate::barriers::ACCESS_COPY_DEST);
+            to_barriers.push(to_b);
+            back_barriers.push(back_b);
+            #[cfg(feature = "diagnostics")]
+            diag_brackets.push((dst as usize, crate::barriers::LAYOUT_COPY_DEST));
+        }
+        if let Some(layout) = src_bracket {
+            let [to_b, back_b] =
+                crate::barriers::around_copy(&src_copy, layout, crate::barriers::ACCESS_COPY_SOURCE);
+            to_barriers.push(to_b);
+            back_barriers.push(back_b);
+            #[cfg(feature = "diagnostics")]
+            diag_brackets.push((src as usize, crate::barriers::LAYOUT_COPY_SOURCE));
+        }
+        if !to_barriers.is_empty() {
+            list.noted_barrier();
+            crate::barriers::record_textures(list.list(), &to_barriers);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::passes::by(crate::barriers::stats::SITE_COPY_BEFORE);
+                crate::barriers::recorded(list, crate::barriers::stats::SITE_COPY_BEFORE);
+            }
         }
         // A source the title fills holds what its statements put there
         // (diagnostics: a use before any, counted).
         #[cfg(feature = "diagnostics")]
-        if crate::texture::title_written(from) {
+        if crate::texture::title_written(&src_copy.texture) {
             crate::texture::used(src);
         }
-        uses(list, dst, COPY_DEST);
-        uses(list, src, COPY_SOURCE);
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::with_bracketed_layout(list, &diag_brackets, || {
+            uses(list, dst, COPY_DEST);
+            uses(list, src, COPY_SOURCE);
+        });
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            uses(list, dst, COPY_DEST);
+            uses(list, src, COPY_SOURCE);
+        }
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
-        unsafe { list.list().CopyResource(to, from) };
-    } else if let (Some((to, a)), Some((from, b))) = (
-        crate::resource::buffer_bytes(dst),
-        crate::resource::buffer_bytes(src),
-    ) && !copy_owned(list, to as u64, from as u64, a.min(b))
-    {
-        list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
+        unsafe { list.list().CopyResource(&dst_copy.texture, &src_copy.texture) };
+        if !back_barriers.is_empty() {
+            list.noted_barrier();
+            crate::barriers::record_textures(list.list(), &back_barriers);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::passes::by(crate::barriers::stats::SITE_COPY_AFTER);
+                crate::barriers::recorded(list, crate::barriers::stats::SITE_COPY_AFTER);
+            }
+        }
+    } else {
+        maybe_cut(this, 1);
+        let Some(list) = host_list(this) else {
+            return;
+        };
+        list.leave_mesh();
+        if let (Some((to, a)), Some((from, b))) = (
+            crate::resource::buffer_bytes(dst),
+            crate::resource::buffer_bytes(src),
+        ) && !copy_owned(list, to as u64, from as u64, a.min(b))
+        {
+            list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
+        }
     }
 }
 
@@ -3615,6 +3744,16 @@ mod tests {
     }
 
     #[test]
+    fn copy_resource_units_charges_bracket_barriers_on_battlemage() {
+        assert_eq!(copy_resource_units(0, true), 1);
+        assert_eq!(copy_resource_units(1, true), 3);
+        assert_eq!(copy_resource_units(2, true), 5);
+        assert_eq!(copy_resource_units(0, false), 1);
+        assert_eq!(copy_resource_units(1, false), 3);
+        assert_eq!(copy_resource_units(2, false), 3);
+    }
+
+    #[test]
     fn cut_histogram_buckets_cover_safety_margin_and_cap() {
         assert_eq!(histogram_bucket(0), 0);
         assert_eq!(histogram_bucket(1), 1);
@@ -3927,6 +4066,42 @@ mod tests {
         assert_eq!(
             decide_cut(166, immediate_state_units(ImmediateStateOp::Targets, true), 192, true),
             CutDecision::Cut { next_units: 10 }
+        );
+    }
+
+    #[test]
+    fn title_list_whole_layout_fallback_vs_ranged_entry() {
+        use crate::barriers::WHOLE;
+
+        // No entry in list -> falls back to submitted layouts iff single WHOLE entry.
+        assert_eq!(resolve_whole_layout([None, None], || vec![(WHOLE, 4)]), Some(4));
+        assert_eq!(
+            resolve_whole_layout([None], || vec![([0, 0, 0, 0, 0, 0], 4), ([1, 0, 0, 0, 0, 0], 8)]),
+            None
+        );
+        assert_eq!(resolve_whole_layout([None], || vec![([0, 0, 0, 0, 0, 0], 4)]), None);
+
+        // Earlier whole entry followed by no entry keeps earlier whole layout without falling back.
+        assert_eq!(
+            resolve_whole_layout([Some(Some(4)), None], || vec![(WHOLE, 19)]),
+            Some(4)
+        );
+
+        // Ranged entry blocks fallback to submitted WHOLE layout.
+        assert_eq!(resolve_whole_layout([Some(None)], || vec![(WHOLE, 4)]), None);
+        assert_eq!(
+            resolve_whole_layout([Some(Some(4)), Some(None)], || vec![(WHOLE, 4)]),
+            None
+        );
+        assert_eq!(
+            resolve_whole_layout([Some(None), None], || vec![(WHOLE, 4)]),
+            None
+        );
+
+        // Ranged entry followed by whole entry resolves to the whole entry.
+        assert_eq!(
+            resolve_whole_layout([Some(None), Some(Some(8))], || vec![(WHOLE, 4)]),
+            Some(8)
         );
     }
 }
