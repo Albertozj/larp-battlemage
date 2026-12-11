@@ -462,7 +462,13 @@ mod gpu {
     /// shifts (t253) and every other root view the translation declares
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
-    fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+    fn run(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        read_offset: u64,
+    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -598,7 +604,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, 4 * i as u64, &target, read_offset, 4);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -638,6 +644,16 @@ mod gpu {
         shader: &HostShader,
         cases: &[[u32; 4]],
         typed: Option<Typed>,
+        check: impl FnMut(&str, [u32; 4], u32),
+    ) {
+        run_cases_at(shader, cases, typed, 0, check);
+    }
+
+    fn run_cases_at(
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        read_offset: u64,
         mut check: impl FnMut(&str, [u32; 4], u32),
     ) {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -650,7 +666,7 @@ mod gpu {
                     continue;
                 }
             };
-            let got = run(&host, shader, cases, typed).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let got = run(&host, shader, cases, typed, read_offset).unwrap_or_else(|e| panic!("{label}: {e}"));
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
             }
@@ -756,17 +772,16 @@ mod gpu {
         use super::super::{VIEW_INTEGER, VIEW_SIGNED};
         // s7 = 0, the heap address's high half; v_mov_b32 v5, 0: element 0;
         // s[12:15] the descriptor at byte s3 of the view heap.
-        let program = |access: [u32; 2], out: [u32; 2]| {
+        let program = |access: [u32; 2], out: &[u32]| {
             let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
             body.extend(s_load_dwordx4_at(12, 6, 3));
             body.extend(access);
-            body.extend(out);
+            body.extend_from_slice(out);
             build_cs(&body, true)
         };
-        // buffer_store_format_d16_xyzw v[1:2], v5, s[12:15] idxen, then
-        // buffer_load_dword v0, off, s[8:11] offset:64 / 68.
+        // buffer_store_format_d16_xyzw v[1:2], v5, s[12:15] idxen (writes at byte 64);
+        // readback reads target after the UAV->COPY_SOURCE barrier at byte 64 / 68.
         let store = mubuf(0x87, 1, 5, 12, true, 0);
-        let stores = [mubuf(0x0C, 0, 0, 8, false, 64), mubuf(0x0C, 0, 0, 8, false, 68)];
         // buffer_load_format_d16_xyzw v[6:7], v5, s[12:15] idxen, then
         // v_mov_b32 v0, v6 / v7 (and once more, for two words).
         let load = mubuf(0x83, 6, 5, 12, true, 0);
@@ -778,25 +793,33 @@ mod gpu {
             (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, [0x4000_3C00, 0x3555_C200]),
         ];
         let mut wrong = Vec::new();
+        let mut passed_hw = 0usize;
+        let mut passed_warp = 0usize;
         for (format, stride, data) in views {
             for k in 0..2 {
-                for (what, slot, access, out, read) in [
-                    ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some(data)),
-                ] {
+                let stored_cases: [(&str, u32, [u32; 2], &[u32], Option<[u32; 2]>, u64); 2] = [
+                    ("stored", 1u32, store, &[], None, 64 + 4 * k as u64),
+                    ("loaded", 2, load, &loads[k], Some(data), 0),
+                ];
+                for (what, slot, access, out, read, read_offset) in stored_cases {
                     let typed = Typed { slot, format, stride, read };
                     let case = [data[0], data[1], 0, 32 * slot];
-                    run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
+                    run_cases_at(&program(access, out), &[case], Some(typed), read_offset, |backend, _, got| {
                         let want = data[k];
                         if got != want {
                             wrong.push(format!(
                                 "{backend}: {format:?} ({stride:#x}), dword {k} {what}: {got:#010x}, want {want:#010x}"
                             ));
+                        } else if backend == "hardware" {
+                            passed_hw += 1;
+                        } else {
+                            passed_warp += 1;
                         }
                     });
                 }
             }
         }
+        eprintln!("d16_data_of_integer_views: hardware {passed_hw}/12 passed, warp {passed_warp}/12 passed");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -1836,5 +1859,311 @@ mod gpu {
             "PS native fptrunc mismatched IEEE-754 RTNE on {:?}",
             &ps_mismatches[..ps_mismatches.len().min(8)]
         );
+    }
+
+    #[test]
+    fn b580_raw_buffer_oob_oracle() {
+        use super::super::bitcode::{Attr, Term, Ty, V};
+        use super::super::shader::Shader;
+
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(false) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("b580_raw_buffer_oob_oracle: no hardware SM 6.6 device ({e}); skipped");
+                return;
+            }
+        };
+
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                eprintln!(
+                    "b580_raw_buffer_oob_oracle adapter: {name} ({:#06x}:{:#06x})",
+                    desc.VendorId, desc.DeviceId
+                );
+            }
+        }
+
+        // Emit dx.op.* directly so Shader::op does NOT insert UMin(0x7fffffc0).
+        fn raw_op_unclamped(
+            s: &mut Shader,
+            block: usize,
+            name: &str,
+            attr: Attr,
+            ret: Ty,
+            opcode: u32,
+            args: &[V],
+        ) -> V {
+            let mut params = vec![s.t.i32];
+            params.extend(args.iter().map(|&a| s.m.type_of(a)));
+            let fty = s.m.func_ty(ret, params);
+            s.m.ptr(fty);
+            let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+            let mut all = vec![s.m.i32(opcode)];
+            all.extend(args);
+            s.m.call(block, f, all)
+        }
+
+        #[derive(Clone, Copy)]
+        enum OobOp {
+            RawLoad,
+            RawStore,
+            AtomicAdd,
+        }
+
+        let build_oob_cs = |op: OobOp| -> HostShader {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            let entry = s.entry;
+            let srv_off = s.root_srv_handle(0);
+            let c0 = s.m.i32(0);
+            let c1 = s.m.i32(1);
+            let h_target = s.heap_handle(entry, c0, false, false, (11 | 0x1000, 0));
+            let h_results = s.heap_handle(entry, c1, false, false, (11 | 0x1000, 0));
+            let undef = s.m.undef(s.t.i32);
+            let ret_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+            let mask1 = s.m.i8(1);
+            let mask15 = s.m.i8(15);
+            let align4 = s.m.i32(4);
+
+            // Dynamic byte offset from root SRV so IGC cannot constant-fold OOB offsets.
+            let loaded_off = raw_op_unclamped(
+                &mut s,
+                entry,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                ret_i32,
+                139,
+                &[srv_off, c0, undef, mask1, align4],
+            );
+            let byte_off = s.m.extract(entry, loaded_off, 0);
+            let (t_void, t_i32) = (s.t.void, s.t.i32);
+
+            match op {
+                OobOp::RawLoad => {
+                    let loaded = raw_op_unclamped(
+                        &mut s,
+                        entry,
+                        "rawBufferLoad.i32",
+                        Attr::ReadOnly,
+                        ret_i32,
+                        139,
+                        &[h_target, byte_off, undef, mask15, align4],
+                    );
+                    let w0 = s.m.extract(entry, loaded, 0);
+                    let w1 = s.m.extract(entry, loaded, 1);
+                    let w2 = s.m.extract(entry, loaded, 2);
+                    let w3 = s.m.extract(entry, loaded, 3);
+                    raw_op_unclamped(
+                        &mut s,
+                        entry,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        t_void,
+                        140,
+                        &[h_results, c0, undef, w0, w1, w2, w3, mask15, align4],
+                    );
+                }
+                OobOp::RawStore => {
+                    let v0 = s.m.i32(0xBAD0_0001);
+                    let v1 = s.m.i32(0xBAD0_0002);
+                    let v2 = s.m.i32(0xBAD0_0003);
+                    let v3 = s.m.i32(0xBAD0_0004);
+                    raw_op_unclamped(
+                        &mut s,
+                        entry,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        t_void,
+                        140,
+                        &[h_target, byte_off, undef, v0, v1, v2, v3, mask15, align4],
+                    );
+                }
+                OobOp::AtomicAdd => {
+                    let add_val = s.m.i32(0x0001_0001);
+                    let prev = raw_op_unclamped(
+                        &mut s,
+                        entry,
+                        "atomicBinOp.i32",
+                        Attr::NoUnwind,
+                        t_i32,
+                        78,
+                        &[h_target, c0, byte_off, undef, undef, add_val],
+                    );
+                    raw_op_unclamped(
+                        &mut s,
+                        entry,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        t_void,
+                        140,
+                        &[h_results, c0, undef, prev, undef, undef, undef, mask1, align4],
+                    );
+                }
+            }
+            s.m.terminate(entry, Term::Ret);
+            oracle_host_shader(HwStage::Cs, s.finish(), vec![0], Vec::new())
+        };
+
+        let mut sh_load = build_oob_cs(OobOp::RawLoad);
+        let mut sh_store = build_oob_cs(OobOp::RawStore);
+        let mut sh_atomic = build_oob_cs(OobOp::AtomicAdd);
+        if let Ok(mut val) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            val.validate(&mut sh_load.dxil).expect("validate OOB load");
+            val.validate(&mut sh_store.dxil).expect("validate OOB store");
+            val.validate(&mut sh_atomic.dxil).expect("validate OOB atomic");
+        }
+        let (root_load, pso_load) = host.compute_pipeline(&sh_load).expect("load PSO");
+        let (root_store, pso_store) = host.compute_pipeline(&sh_store).expect("store PSO");
+        let (root_atomic, pso_atomic) = host.compute_pipeline(&sh_atomic).expect("atomic PSO");
+
+        let sentinels: [u32; 4] = [0xDEAD_BEE0, 0xCAFE_BAB1, 0x1337_C0D2, 0x5A5A_A5A3];
+        let clear_res: [u32; 4] = [0xCCCC_CCCC; 4];
+        let store_pat: [u32; 4] = [0xBAD0_0001, 0xBAD0_0002, 0xBAD0_0003, 0xBAD0_0004];
+        let offsets: [u32; 5] = [0x0000_0000, 0xFFFF_FFF0, 0xFFFF_FFF4, 0xFFFF_FFF8, 0xFFFF_FFFC];
+
+        let dev = &host.device;
+        let mut failures: Vec<String> = Vec::new();
+        unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let target = buffer(dev, 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let results = buffer(dev, 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let up_sent = buffer(dev, 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let up_clear = buffer(dev, 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let up_off = buffer(dev, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let readback = buffer(dev, 32, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let write_u32s = |buf: &ID3D12Resource, vals: &[u32]| {
+                let mut p = std::ptr::null_mut();
+                buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(vals.as_ptr(), p.cast::<u32>(), vals.len());
+                buf.Unmap(0, None);
+            };
+            write_u32s(&up_sent, &sentinels);
+            write_u32s(&up_clear, &clear_res);
+
+            let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 4,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            let step = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+            let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+            dev.CreateUnorderedAccessView(&target, None, Some(&raw_uav), cpu0);
+            dev.CreateUnorderedAccessView(&results, None, Some(&raw_uav), cpu1);
+
+            let ops = [
+                ("rawBufferLoad", OobOp::RawLoad, &root_load, &pso_load),
+                ("rawBufferStore", OobOp::RawStore, &root_store, &pso_store),
+                ("atomicBinOp", OobOp::AtomicAdd, &root_atomic, &pso_atomic),
+            ];
+
+            for (op_name, op_kind, root, pso) in ops {
+                for &off in &offsets {
+                    write_u32s(&up_off, &[off]);
+                    let alloc: ID3D12CommandAllocator =
+                        dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList =
+                        dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+
+                    list.ResourceBarrier(&[
+                        transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                        transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyBufferRegion(&target, 0, &up_sent, 0, 16);
+                    list.CopyBufferRegion(&results, 0, &up_clear, 0, 16);
+                    list.ResourceBarrier(&[
+                        transition(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                        transition(&results, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    ]);
+
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootSignature(&*root);
+                    list.SetPipelineState(&*pso);
+                    let ud = [0u32; 4];
+                    list.SetComputeRoot32BitConstants(0, 1, ud.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, up_off.GetGPUVirtualAddress());
+                    list.Dispatch(1, 1, 1);
+
+                    list.ResourceBarrier(&[
+                        transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                    list.CopyBufferRegion(&readback, 0, &results, 0, 16);
+                    list.CopyBufferRegion(&readback, 16, &target, 0, 16);
+                    list.Close().unwrap();
+
+                    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                    queue.Signal(&fence, 1).unwrap();
+                    let start = std::time::Instant::now();
+                    while fence.GetCompletedValue() < 1 {
+                        if let Err(e) = dev.GetDeviceRemovedReason() {
+                            panic!("OOB oracle device removed at {op_name} offset {off:#010x}: {e}");
+                        }
+                        assert!(
+                            start.elapsed().as_secs() < 15,
+                            "OOB oracle timed out at {op_name} offset {off:#010x}"
+                        );
+                        std::thread::yield_now();
+                    }
+
+                    let mut rp = std::ptr::null_mut();
+                    readback.Map(0, None, Some(&mut rp)).unwrap();
+                    let out = std::slice::from_raw_parts(rp.cast::<u32>(), 8);
+                    let ret: [u32; 4] = out[0..4].try_into().unwrap();
+                    let tgt: [u32; 4] = out[4..8].try_into().unwrap();
+                    readback.Unmap(0, None);
+
+                    let ok = match (op_kind, off) {
+                        (OobOp::RawLoad, 0) => ret == sentinels && tgt == sentinels,
+                        (OobOp::RawLoad, _) => ret == [0, 0, 0, 0] && tgt == sentinels,
+                        (OobOp::RawStore, 0) => tgt == store_pat,
+                        (OobOp::RawStore, _) => tgt == sentinels,
+                        (OobOp::AtomicAdd, 0) => {
+                            ret[0] == sentinels[0]
+                                && tgt == [sentinels[0].wrapping_add(0x0001_0001), sentinels[1], sentinels[2], sentinels[3]]
+                        }
+                        (OobOp::AtomicAdd, _) => ret[0] == 0 && tgt == sentinels,
+                    };
+                    let verdict = if ok { "PASS" } else { "FAIL" };
+                    eprintln!(
+                        "OOB ORACLE {op_name:<14} off={off:#010x}: {verdict} ret=[{:#010x},{:#010x},{:#010x},{:#010x}] tgt=[{:#010x},{:#010x},{:#010x},{:#010x}]",
+                        ret[0], ret[1], ret[2], ret[3], tgt[0], tgt[1], tgt[2], tgt[3]
+                    );
+                    if !ok {
+                        failures.push(format!("{op_name} off={off:#010x} ret={ret:#x?} tgt={tgt:#x?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "B580 raw buffer OOB oracle failures:\n{}", failures.join("\n"));
     }
 }

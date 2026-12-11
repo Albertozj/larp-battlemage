@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -29,8 +30,40 @@ pub struct WarmStats {
     pub device_lost: bool,
 }
 
+/// Parses newline-separated 16-hex-char Xbox shader hashes (ignoring blank lines
+/// and `#` comments, case-insensitive).
+pub fn parse_only_hashes(text: &str) -> Result<HashSet<String>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut hashes = HashSet::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tok = trimmed.to_ascii_lowercase();
+        if tok.len() != 16 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid 16-hex-char shader hash on line {}: {tok:?}",
+                idx + 1
+            ));
+        }
+        hashes.insert(tok);
+    }
+    if hashes.is_empty() {
+        return Err("no shader hashes found in --only-hashes file".to_owned());
+    }
+    Ok(hashes)
+}
+
+/// Loads and validates a `--only-hashes` filter file.
+pub fn load_only_hashes(path: &Path) -> Result<HashSet<String>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading --only-hashes file {}: {e}", path.display()))?;
+    parse_only_hashes(&text)
+}
+
 /// Runs one offline warming worker pass over `created-pipelines.bin`.
-pub fn run_worker(jobs: Option<usize>) -> Result<WarmStats, String> {
+pub fn run_worker(jobs: Option<usize>, only_hashes: Option<&HashSet<String>>) -> Result<WarmStats, String> {
     let began = Instant::now();
     let host = crate::host::host().ok_or_else(|| "no host D3D12 device".to_owned())?;
     // Match gameplay's view-heap clamp before any shader translation so the
@@ -64,10 +97,23 @@ pub fn run_worker(jobs: Option<usize>) -> Result<WarmStats, String> {
         (!is_compute, i)
     });
 
+    let mut matched_hashes: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::with_capacity(list.len());
     let mut todo: Vec<Arc<Pending>> = Vec::with_capacity(list.len());
     for i in order {
         let listed = &list[i];
+        if let Some(filter) = only_hashes {
+            let mut matched_any = false;
+            for (_, hash) in &listed.shaders {
+                if filter.contains(hash.as_str()) {
+                    matched_any = true;
+                    matched_hashes.insert(hash.clone());
+                }
+            }
+            if !matched_any {
+                continue;
+            }
+        }
         let shaders: Option<Vec<Arc<Shader>>> = listed
             .shaders
             .iter()
@@ -87,6 +133,23 @@ pub fn run_worker(jobs: Option<usize>) -> Result<WarmStats, String> {
                 }
             }
             todo.push(p);
+        }
+    }
+    if let Some(filter) = only_hashes {
+        eprintln!(
+            "warm: --only-hashes matched {} pipelines ({}/{} requested hashes)",
+            todo.len(),
+            matched_hashes.len(),
+            filter.len()
+        );
+        if matched_hashes.len() < filter.len() {
+            let mut missing: Vec<&str> = filter
+                .iter()
+                .filter(|h| !matched_hashes.contains(h.as_str()))
+                .map(String::as_str)
+                .collect();
+            missing.sort_unstable();
+            eprintln!("warm: --only-hashes unmatched hashes: {}", missing.join(", "));
         }
     }
     drop(stored);
@@ -912,5 +975,38 @@ mod diag_tests {
 
         larp_shader::emit::set_host_native_f16(prev_native_f16);
         larp_shader::emit::set_host_intel(prev_intel);
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::parse_only_hashes;
+
+    #[test]
+    fn parse_only_hashes_accepts_comments_blanks_bom_and_case() {
+        let input = "\u{feff}\n# header comment\n  4A05640EC16718AD  \n\n5b6eed17c131f881 # inline comment\n098fc28e44347a00\nf8425d3c03df62a0\n4a05640ec16718ad\n";
+        let got = parse_only_hashes(input).expect("valid hash list");
+        assert_eq!(got.len(), 4);
+        assert!(got.contains("4a05640ec16718ad"));
+        assert!(got.contains("5b6eed17c131f881"));
+        assert!(got.contains("098fc28e44347a00"));
+        assert!(got.contains("f8425d3c03df62a0"));
+    }
+
+    #[test]
+    fn parse_only_hashes_rejects_empty_and_malformed() {
+        assert!(parse_only_hashes("").is_err());
+        assert!(parse_only_hashes("# only comments\n   \n").is_err());
+        assert!(parse_only_hashes("4a05640ec16718a\n").is_err());
+        assert!(parse_only_hashes("4a05640ec16718az\n").is_err());
+    }
+
+    #[test]
+    fn blobs_name_isolates_distinct_dxil_code() {
+        let wave32 = super::super::blobs::name("compute", b"root", &[b"wave32"], "");
+        let wave16 = super::super::blobs::name("compute", b"root", &[b"wave16"], "");
+        assert_eq!(wave32.len(), 32);
+        assert_eq!(wave16.len(), 32);
+        assert_ne!(wave32, wave16);
     }
 }

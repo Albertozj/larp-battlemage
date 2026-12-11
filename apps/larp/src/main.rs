@@ -168,6 +168,9 @@ enum Command {
         /// Maximum worker restarts before aborting.
         #[arg(long, default_value_t = 500)]
         max_restarts: usize,
+        /// Only warm pipelines using a 16-hex-char Xbox shader hash listed in this file.
+        #[arg(long = "only-hashes", value_name = "FILE")]
+        only_hashes: Option<PathBuf>,
     },
 }
 
@@ -267,7 +270,8 @@ fn main() -> Result<()> {
             jobs,
             timeout,
             max_restarts,
-        } => warm::run(worker, jobs, timeout, max_restarts),
+            only_hashes,
+        } => warm::run(worker, jobs, timeout, max_restarts, only_hashes),
     }
 }
 

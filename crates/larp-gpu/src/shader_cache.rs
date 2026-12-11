@@ -850,8 +850,11 @@ mod tests {
         assert_eq!(*due.last().unwrap(), 15_010);
     }
 
+    static HOST_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn intel_hash_keys_do_not_change_non_intel_signature() {
+        let _guard = HOST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = larp_shader::emit::host_is_intel();
         larp_shader::emit::set_host_intel(false);
         let non_intel_a = host_signature();
@@ -866,6 +869,7 @@ mod tests {
 
     #[test]
     fn native_f16_changes_host_signature() {
+        let _guard = HOST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = larp_shader::emit::native_f16_enabled();
         larp_shader::emit::set_host_native_f16(false);
         let sig_off = host_signature();
@@ -880,5 +884,119 @@ mod tests {
         } else {
             assert_ne!(sig_off, sig_on);
         }
+    }
+
+    #[test]
+    fn intel_wave16_unset_matches_baseline_host_values_and_active_differs() {
+        let _guard = HOST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = larp_shader::emit::host_is_intel();
+        larp_shader::emit::set_host_intel(true);
+
+        assert_eq!(
+            larp_shader::emit::intel_wave16_key(),
+            "off",
+            "LARP_INTEL_WAVE16 must be unset during baseline cache-key test"
+        );
+        let actual = host_signature();
+
+        // Reproduce eb324ec host_values() byte-for-byte with intel_wave16_v2=off vs active list.
+        let manual_with_wave16 = |wave16_val: &[u8]| -> String {
+            let mut hash = blake3::Hasher::new();
+            hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+            hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
+            hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+            hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+            hash.update(&[
+                u8::from(larp_shader::emit::host_uses_wave32()),
+                u8::from(larp_shader::emit::bvh_fences_enabled()),
+                u8::from(larp_shader::emit::heap_first_lane()),
+            ]);
+            hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+            for program in larp_shader::emit::heap_nonuniform_programs() {
+                hash.update(&program.to_le_bytes());
+            }
+            for name in larp_shader::SWITCHES {
+                hash.update(name.as_bytes());
+                hash.update(b"=");
+                if let Some(value) = std::env::var_os(name) {
+                    hash.update(value.as_encoded_bytes());
+                }
+                hash.update(&[0]);
+            }
+            if let Some(value) = larp_shader::emit::no_live_quads_key() {
+                hash.update(b"LARP_NO_LIVE_QUADS=");
+                hash.update(value.as_bytes());
+                hash.update(&[0]);
+            }
+            hash.update(b"intel_wave32_lds=");
+            hash.update(&[u8::from(larp_shader::emit::intel_mesh_wave32())]);
+            hash.update(&[0]);
+            hash.update(b"intel_size_uniform=");
+            hash.update(&[u8::from(larp_shader::emit::size_uniform_on())]);
+            hash.update(&[0]);
+            hash.update(b"intel_barrier_group_v2=");
+            hash.update(&[u8::from(larp_shader::emit::barrier_group_on())]);
+            hash.update(&[0]);
+            hash.update(b"intel_lds_wave_fence_v2=");
+            if let Some(v) = std::env::var_os("LARP_LDS_WAVE_FENCE") {
+                hash.update(v.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+            if let Some(v) = std::env::var_os("LARP_LDS_WAVE_FENCE_OF") {
+                hash.update(v.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+            hash.update(b"intel_mesh_link=");
+            hash.update(&[u8::from(larp_shader::emit::mesh_link_enabled())]);
+            hash.update(&[0]);
+            hash.update(b"intel_wave16_v2=");
+            hash.update(wave16_val);
+            hash.update(&[0]);
+            hash.update(b"intel_nan_scrub_f16_v4=");
+            hash.update(&[u8::from(larp_shader::emit::nan_scrub_on())]);
+            hash.update(&[0]);
+            hash.update(b"intel_raw_tables_v1=");
+            hash.update(&[1, 0]);
+            hash.update(b"intel_packed_word_v1=");
+            hash.update(&[1, 0]);
+            hash.update(b"intel_vmem_align4_v1=");
+            hash.update(&[u8::from(larp_shader::emit::vmem_align4_on()), 0]);
+            hash.update(b"intel_uav_order_v1=");
+            hash.update(&[u8::from(larp_shader::emit::uav_order_on()), 0]);
+            hash.update(b"intel_uav_fence_group_v1=");
+            hash.update(&[u8::from(larp_shader::emit::uav_fence_group_on()), 0]);
+            hash.update(b"intel_phase_e_v1=");
+            hash.update(&[1, 0]);
+            if !larp_shader::emit::host_doubles() {
+                hash.update(b"no_host_doubles\0");
+            }
+            if !larp_shader::emit::host_barycentrics() {
+                hash.update(b"no_host_barycentrics\0");
+            }
+            if !larp_shader::emit::host_typed_atomic64() {
+                hash.update(b"no_host_typed_atomic64\0");
+            }
+            if larp_shader::emit::native_f16_enabled() {
+                hash.update(b"native_f16_v1\0");
+            }
+            hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+            hash.finalize().to_hex().to_string()
+        };
+
+        let baseline = manual_with_wave16(b"off");
+        let wave16_active = manual_with_wave16(
+            b"098fc28e44347a00,4a05640ec16718ad,5b6eed17c131f881,f8425d3c03df62a0",
+        );
+
+        larp_shader::emit::set_host_intel(prev);
+
+        assert_eq!(
+            actual, baseline,
+            "unset LARP_INTEL_WAVE16 host signature must be byte-for-byte identical to eb324ec baseline"
+        );
+        assert_ne!(
+            wave16_active, baseline,
+            "active LARP_INTEL_WAVE16 host signature must be isolated from baseline"
+        );
     }
 }

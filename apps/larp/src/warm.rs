@@ -7,25 +7,36 @@
 //! Each restarted worker automatically quarantines the offending pipeline from
 //! `intel-inflight.txt` into `intel-quarantine.txt` and resumes immediately.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use larp_hle::modules::d3d12x::{shader_replace, warm};
 
-pub fn run(worker: bool, jobs: Option<usize>, timeout_secs: u64, max_restarts: usize) -> Result<()> {
+pub fn run(
+    worker: bool,
+    jobs: Option<usize>,
+    timeout_secs: u64,
+    max_restarts: usize,
+    only_hashes: Option<PathBuf>,
+) -> Result<()> {
     if worker {
-        return run_worker(jobs);
+        return run_worker(jobs, only_hashes);
     }
-    run_supervisor(jobs, timeout_secs, max_restarts)
+    run_supervisor(jobs, timeout_secs, max_restarts, only_hashes)
 }
 
-fn run_worker(jobs: Option<usize>) -> Result<()> {
+fn run_worker(jobs: Option<usize>, only_hashes: Option<PathBuf>) -> Result<()> {
+    let filter = only_hashes
+        .as_deref()
+        .map(warm::load_only_hashes)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
     let cfg = larp_core::Config::load()?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     shader_replace::open().map_err(anyhow::Error::msg)?;
-    let stats = warm::run_worker(jobs).map_err(anyhow::Error::msg)?;
+    let stats = warm::run_worker(jobs, filter.as_ref()).map_err(anyhow::Error::msg)?;
     println!(
         "warm worker: total={} compiled={} cached={} skipped={} failed={} seconds={:.1} device_lost={}",
         stats.total,
@@ -64,7 +75,15 @@ fn count_blobs(blobs_dir: &Path) -> usize {
     total
 }
 
-fn run_supervisor(jobs: Option<usize>, timeout_secs: u64, max_restarts: usize) -> Result<()> {
+fn run_supervisor(
+    jobs: Option<usize>,
+    timeout_secs: u64,
+    max_restarts: usize,
+    only_hashes: Option<PathBuf>,
+) -> Result<()> {
+    if let Some(ref path) = only_hashes {
+        warm::load_only_hashes(path).map_err(anyhow::Error::msg)?;
+    }
     let began = Instant::now();
     let cfg = larp_core::Config::load()?;
     let pipelines_dir = cfg.cache_subdir("pipelines")?;
@@ -95,6 +114,9 @@ fn run_supervisor(jobs: Option<usize>, timeout_secs: u64, max_restarts: usize) -
         cmd.arg("warm").arg("--worker");
         if let Some(j) = jobs {
             cmd.arg("--jobs").arg(j.to_string());
+        }
+        if let Some(ref path) = only_hashes {
+            cmd.arg("--only-hashes").arg(path);
         }
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
 
