@@ -256,18 +256,19 @@ fn change(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+    let opt_when = opt.when(s.live);
+    let when = match opt_when {
+        When::Now if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
-                .to_owned()
+            "at once, by the layer".to_owned()
         }
-        w @ (When::Now | When::Reset) => {
+        When::Now => {
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
+            "at once".to_owned()
         }
+        When::Reset => "at the next start (restart required to rebuild renderer resources)".to_owned(),
         When::Start(why) => format!("at the next start ({why})"),
     };
     println!(
@@ -277,14 +278,14 @@ fn change(s: &mut State, o: usize, to: Pick) {
         opt.text(to)
     );
     if def.target == Target::Upscaler
-        && s.live
-        && let Some(taa) = s.opts.iter_mut().find(|opt| opt.def.key == "taa")
+        && let Some(taa) = s.opts.iter().find(|opt| opt.def.key == "taa")
         && taa.wanted.is_none()
         && taa.running.is_none()
         && taa.env.is_none()
     {
-        taa.queued = Some(None);
-        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        let taa_def = taa.def;
+        s.file.set(taa_def.key, "default", taa_def.page);
+        let _ = save(&s.path, &s.file.text());
     }
 }
 
@@ -357,8 +358,7 @@ fn rule() -> Row {
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
         When::Now => (larp_core::i18n::text("menu.when.now"), Tone::Now),
-        When::Reset => (larp_core::i18n::text("menu.when.reset"), Tone::Now),
-        When::Start(_) => (larp_core::i18n::text("menu.when.start"), Tone::Later),
+        When::Reset | When::Start(_) => (larp_core::i18n::text("menu.when.start"), Tone::Later),
     }
 }
 
@@ -467,12 +467,12 @@ fn show(s: &State) {
             ),
             _ => {
                 let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
+                let tone = if matches!(when, When::Now) {
                     Tone::Now
                 } else {
                     Tone::Later
                 };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+                let running = if o.wanted != o.running && !matches!(when, When::Now) {
                     larp_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
                 } else {
                     super::ours_status(o.def.target)
@@ -592,5 +592,73 @@ mod tests {
             menu.step_focus(NEXT_PAGE, true, true),
             PollEffect::Focused { pressed: NEXT_PAGE }
         );
+    }
+
+    #[test]
+    fn when_reset_change_saves_to_file_without_queueing_live_reset() {
+        use std::sync::atomic::Ordering;
+
+        let path = std::env::temp_dir().join(format!(
+            "larp-hle-when-reset-{}-{:?}.ini",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let mut s = State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: true,
+        };
+
+        QUEUED.store(false, Ordering::SeqCst);
+
+        let shadow_idx = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "directional_shadow_quality")
+            .expect("directional_shadow_quality setting");
+        change(&mut s, shadow_idx, Some(0));
+        assert_eq!(s.opts[shadow_idx].wanted, Some(0));
+        assert_eq!(s.opts[shadow_idx].running, None);
+        assert_eq!(s.opts[shadow_idx].queued, None);
+        assert!(!QUEUED.load(Ordering::SeqCst));
+
+        let upscaler_idx = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "upscaler")
+            .expect("upscaler setting");
+        change(&mut s, upscaler_idx, Some(2));
+        assert_eq!(s.opts[upscaler_idx].wanted, Some(2));
+        assert_eq!(s.opts[upscaler_idx].running, None);
+        assert_eq!(s.opts[upscaler_idx].queued, None);
+        let taa = s.opts.iter().find(|o| o.def.key == "taa").expect("taa setting");
+        assert_eq!(taa.queued, None);
+        assert!(!QUEUED.load(Ordering::SeqCst));
+
+        let saved = std::fs::read_to_string(&path).expect("saved settings.ini");
+        assert!(saved.contains("directional_shadow_quality = low"), "{saved}");
+        assert!(saved.contains("upscaler = fsr"), "{saved}");
+        assert!(saved.contains("taa = default"), "{saved}");
+
+        assert_eq!(when_text(When::Reset).1, Tone::Later);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
