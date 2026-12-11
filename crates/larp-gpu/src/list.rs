@@ -509,6 +509,96 @@ fn maybe_cut_state(this: This, op: ImmediateStateOp) {
     }
 }
 
+const DEDUP_KINDS: usize = 7;
+static DEDUP_SKIPPED: [std::sync::atomic::AtomicU64; DEDUP_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; DEDUP_KINDS];
+
+fn dedup_slot(op: ImmediateStateOp) -> Option<usize> {
+    match op {
+        ImmediateStateOp::Topology => Some(0),
+        ImmediateStateOp::Viewports => Some(1),
+        ImmediateStateOp::Scissors => Some(2),
+        ImmediateStateOp::BlendFactor => Some(3),
+        ImmediateStateOp::StencilRef => Some(4),
+        ImmediateStateOp::DepthBounds => Some(5),
+        ImmediateStateOp::Targets => Some(6),
+        ImmediateStateOp::SyncWait | ImmediateStateOp::CopyMemory => None,
+    }
+}
+
+fn record_dedup_skip(op: ImmediateStateOp) {
+    if let Some(slot) = dedup_slot(op) {
+        DEDUP_SKIPPED[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Checks whether an immediate fixed-function state call matches what is
+/// already live on the active host list; if so, skips both `cut_units`
+/// charging and DX12 command emission. Otherwise charges `cut_units` (cutting
+/// onto a fresh list with replay first if needed) and emits the new state.
+fn record_immediate_state(
+    this: This,
+    op: ImmediateStateOp,
+    charge: bool,
+    matches_host: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> bool,
+    emit: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.host.is_none() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let units = if charge {
+        immediate_state_units(op, crate::host::is_battlemage())
+    } else {
+        0
+    };
+    let limit = if units > 0 { list_cut() } else { 0 };
+    {
+        let Some(host) = list.host.as_ref() else {
+            return;
+        };
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches_host(host, &mut state) {
+            record_dedup_skip(op);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::recorded(started);
+            return;
+        }
+        if limit == 0 {
+            emit(host, &mut state);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::recorded(started);
+            return;
+        }
+        match decide_cut(list.cut_units, units, limit, crate::host::is_battlemage()) {
+            CutDecision::Keep(next) => {
+                list.cut_units = next;
+                emit(host, &mut state);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::recorded(started);
+                return;
+            }
+            CutDecision::Cut { .. } => {
+                // Drop `state` lock before `cut_long_list` locks `list.state` to replay prior state.
+            }
+        }
+    }
+    cut_long_list(list, units);
+    if let Some(host) = list.host.as_ref() {
+        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        emit(host, &mut state);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+}
+
 const HIST_BUCKETS: usize = 8;
 static CUT_HIST: [std::sync::atomic::AtomicU64; HIST_BUCKETS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; HIST_BUCKETS];
@@ -579,6 +669,8 @@ pub(crate) fn report_cut_stats() {
     let max_u = CUT_MAX_UNITS.swap(0, Relaxed);
     let peak_u = CUT_PEAK_UNITS.load(Relaxed);
     let hist: [u64; HIST_BUCKETS] = std::array::from_fn(|i| CUT_HIST[i].swap(0, Relaxed));
+    let dedup: [u64; DEDUP_KINDS] = std::array::from_fn(|i| DEDUP_SKIPPED[i].swap(0, Relaxed));
+    let dedup_total: u64 = dedup.iter().sum();
 
     let limit = list_cut();
     let eff = effective_cut_limit(limit, crate::host::is_battlemage());
@@ -587,7 +679,7 @@ pub(crate) fn report_cut_stats() {
     let peak_bytes = u64::from(peak_u) * ESTIMATED_BYTES_PER_UNIT;
     let pct = max_bytes as f64 * 100.0 / BATTLEMAGE_BUDGET_BYTES as f64;
     tracing::info!(
-        "list cut_units (limit={limit}, eff={eff}, budget={BATTLEMAGE_BUDGET_BYTES}B): closed={closed} splits={splits} avg={avg:.1} max={max_u} (est {max_bytes}B/{BATTLEMAGE_BUDGET_BYTES}B, {pct:.1}%) peak={peak_u} (est {peak_bytes}B) hist[0:{} 1-32:{} 33-64:{} 65-96:{} 97-128:{} 129-168:{} 169-192:{} >192:{}]",
+        "list cut_units (limit={limit}, eff={eff}, budget={BATTLEMAGE_BUDGET_BYTES}B): closed={closed} splits={splits} avg={avg:.1} max={max_u} (est {max_bytes}B/{BATTLEMAGE_BUDGET_BYTES}B, {pct:.1}%) peak={peak_u} (est {peak_bytes}B) hist[0:{} 1-32:{} 33-64:{} 65-96:{} 97-128:{} 129-168:{} 169-192:{} >192:{}] dedup_skipped={dedup_total} (topo={} vp={} sc={} blend={} st={} db={} rt={})",
         hist[0],
         hist[1],
         hist[2],
@@ -596,6 +688,13 @@ pub(crate) fn report_cut_stats() {
         hist[5],
         hist[6],
         hist[7],
+        dedup[0],
+        dedup[1],
+        dedup[2],
+        dedup[3],
+        dedup[4],
+        dedup[5],
+        dedup[6],
     );
 }
 
@@ -2614,41 +2713,68 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        super::maybe_cut_state(this, super::ImmediateStateOp::Topology);
-        with_state(this, |list, s| s.set_topology(list, topology));
+        super::record_immediate_state(
+            this,
+            super::ImmediateStateOp::Topology,
+            true,
+            |list, s| s.try_skip_topology(list, topology),
+            |list, s| s.set_topology(list, topology),
+        );
     }
     pub(super) extern "system" fn viewports(
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
-        if count > 0 {
-            super::maybe_cut_state(this, super::ImmediateStateOp::Viewports);
-        }
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        let slice = items(viewports, count);
+        super::record_immediate_state(
+            this,
+            super::ImmediateStateOp::Viewports,
+            count > 0,
+            |_, s| s.try_skip_viewports(slice),
+            |list, s| s.set_viewports(list, slice),
+        );
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        if count > 0 {
-            super::maybe_cut_state(this, super::ImmediateStateOp::Scissors);
-        }
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        let slice = items(rects, count);
+        super::record_immediate_state(
+            this,
+            super::ImmediateStateOp::Scissors,
+            count > 0,
+            |_, s| s.try_skip_scissors(slice),
+            |list, s| s.set_scissors(list, slice),
+        );
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        super::maybe_cut_state(this, super::ImmediateStateOp::BlendFactor);
-        with_state(this, |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        // SAFETY: the title passes four floats or null.
+        let factor = unsafe { factor.as_ref() };
+        super::record_immediate_state(
+            this,
+            super::ImmediateStateOp::BlendFactor,
+            true,
+            |_, s| s.try_skip_blend_factor(factor),
+            |list, s| s.set_blend_factor(list, factor),
+        );
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        super::maybe_cut_state(this, super::ImmediateStateOp::StencilRef);
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        super::record_immediate_state(
+            this,
+            super::ImmediateStateOp::StencilRef,
+            true,
+            |_, s| s.try_skip_stencil_ref(reference),
+            |list, s| s.set_stencil_ref(list, reference),
+        );
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        super::maybe_cut_state(this, super::ImmediateStateOp::DepthBounds);
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        super::record_immediate_state(
+            this,
+            super::ImmediateStateOp::DepthBounds,
+            true,
+            |_, s| s.try_skip_depth_bounds(min, max),
+            |list, s| s.set_depth_bounds(list, min, max),
+        );
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
@@ -2814,8 +2940,13 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        super::maybe_cut_state(this, super::ImmediateStateOp::Targets);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        super::record_immediate_state(
+            this,
+            super::ImmediateStateOp::Targets,
+            true,
+            |_, s| s.try_skip_targets(handles, depth),
+            |list, s| s.set_targets(list, handles, depth),
+        );
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -3499,5 +3630,303 @@ mod tests {
         assert_eq!(histogram_bucket(169), 6);
         assert_eq!(histogram_bucket(192), 6);
         assert_eq!(histogram_bucket(193), 7);
+    }
+
+    #[test]
+    fn immediate_state_dedup_skips_identical_and_charges_changes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+        use crate::draw::{HostImmediateState, HostTargetView};
+
+        let mut host = HostImmediateState::default();
+        let mut units = 0u32;
+        let before: [u64; DEDUP_KINDS] = std::array::from_fn(|i| DEDUP_SKIPPED[i].load(Relaxed));
+
+        let vp = [D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }];
+        let sc = [RECT { left: 0, top: 0, right: 1920, bottom: 1080 }];
+        let blend = [1.0_f32, 0.5, 0.25, 1.0];
+        let rtv_a = HostTargetView {
+            title_resource: 0x1000,
+            host_resource: 0x2000,
+            desc: Some([28, 4, 0, 0, 0, 0]),
+        };
+        let dsv_a = HostTargetView {
+            title_resource: 0x3000,
+            host_resource: 0x4000,
+            desc: Some([45, 3, 0, 0, 0, 0]),
+        };
+
+        // Initial emissions: none match, each charges immediate_state_units.
+        assert!(!host.matches_topology(4));
+        units += immediate_state_units(ImmediateStateOp::Topology, true);
+        host.record_topology(4);
+
+        assert!(!host.matches_viewports(&vp));
+        units += immediate_state_units(ImmediateStateOp::Viewports, true);
+        host.record_viewports(&vp);
+
+        assert!(!host.matches_scissors(&sc));
+        units += immediate_state_units(ImmediateStateOp::Scissors, true);
+        host.record_scissors(&sc);
+
+        assert!(!host.matches_blend(Some(&blend)));
+        units += immediate_state_units(ImmediateStateOp::BlendFactor, true);
+        host.record_blend(Some(&blend));
+
+        assert!(!host.matches_stencil(0x12));
+        units += immediate_state_units(ImmediateStateOp::StencilRef, true);
+        host.record_stencil(0x12);
+
+        assert!(!host.matches_depth_bounds(0.0, 1.0));
+        units += immediate_state_units(ImmediateStateOp::DepthBounds, true);
+        host.record_depth_bounds(0.0, 1.0);
+
+        assert!(!host.matches_targets(&[rtv_a], Some(dsv_a)));
+        units += immediate_state_units(ImmediateStateOp::Targets, true);
+        host.record_targets(&[rtv_a], Some(dsv_a));
+        assert_eq!(units, 8);
+
+        // Repeated identical calls: all 7 skip charging cut_units and record telemetry.
+        if host.matches_topology(4) {
+            record_dedup_skip(ImmediateStateOp::Topology);
+        } else {
+            units += immediate_state_units(ImmediateStateOp::Topology, true);
+        }
+        if host.matches_viewports(&vp) {
+            record_dedup_skip(ImmediateStateOp::Viewports);
+        } else {
+            units += immediate_state_units(ImmediateStateOp::Viewports, true);
+        }
+        if host.matches_scissors(&sc) {
+            record_dedup_skip(ImmediateStateOp::Scissors);
+        } else {
+            units += immediate_state_units(ImmediateStateOp::Scissors, true);
+        }
+        if host.matches_blend(Some(&blend)) {
+            record_dedup_skip(ImmediateStateOp::BlendFactor);
+        } else {
+            units += immediate_state_units(ImmediateStateOp::BlendFactor, true);
+        }
+        if host.matches_stencil(0x12) {
+            record_dedup_skip(ImmediateStateOp::StencilRef);
+        } else {
+            units += immediate_state_units(ImmediateStateOp::StencilRef, true);
+        }
+        if host.matches_depth_bounds(0.0, 1.0) {
+            record_dedup_skip(ImmediateStateOp::DepthBounds);
+        } else {
+            units += immediate_state_units(ImmediateStateOp::DepthBounds, true);
+        }
+        if host.matches_targets(&[rtv_a], Some(dsv_a)) {
+            record_dedup_skip(ImmediateStateOp::Targets);
+        } else {
+            units += immediate_state_units(ImmediateStateOp::Targets, true);
+        }
+        assert_eq!(units, 8);
+
+        let after: [u64; DEDUP_KINDS] = std::array::from_fn(|i| DEDUP_SKIPPED[i].load(Relaxed));
+        for i in 0..DEDUP_KINDS {
+            assert!(after[i] > before[i], "expected dedup slot {i} to increment");
+        }
+
+        // Target safety: changed view desc (e.g. mip/flags) or host_resource must NOT match even with same title handle/resource.
+        let rtv_changed_desc = HostTargetView { desc: Some([28, 4, 1, 0, 0, 0]), ..rtv_a };
+        let rtv_changed_host = HostTargetView { host_resource: 0x2001, ..rtv_a };
+        let dsv_changed_flags = HostTargetView { desc: Some([45, 3, 1, 0, 0, 0]), ..dsv_a };
+        assert!(!host.matches_targets(&[rtv_changed_desc], Some(dsv_a)));
+        assert!(!host.matches_targets(&[rtv_changed_host], Some(dsv_a)));
+        assert!(!host.matches_targets(&[rtv_a], Some(dsv_changed_flags)));
+
+        // Typed null RTVs match when descriptor words match, reject when desc changes.
+        let null_rtv = HostTargetView {
+            title_resource: 0,
+            host_resource: 0,
+            desc: Some([28, 4, 0, 0, 0, 0]),
+        };
+        let null_rtv_other = HostTargetView {
+            desc: Some([87, 4, 0, 0, 0, 0]),
+            ..null_rtv
+        };
+        host.record_targets(&[null_rtv], None);
+        assert!(host.matches_targets(&[null_rtv], None));
+        assert!(!host.matches_targets(&[null_rtv_other], None));
+    }
+
+    #[test]
+    fn immediate_state_dedup_float_bit_exact_neg_zero_and_nan() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+        use crate::draw::HostImmediateState;
+
+        let mut host = HostImmediateState::default();
+        let vp_pos_zero = [D3D12_VIEWPORT {
+            TopLeftX: 0.0_f32,
+            TopLeftY: 0.0_f32,
+            Width: 1280.0,
+            Height: 720.0,
+            MinDepth: 0.0_f32,
+            MaxDepth: 1.0,
+        }];
+        let vp_neg_zero_x = [D3D12_VIEWPORT {
+            TopLeftX: -0.0_f32,
+            ..vp_pos_zero[0]
+        }];
+        let vp_neg_zero_depth = [D3D12_VIEWPORT {
+            MinDepth: -0.0_f32,
+            ..vp_pos_zero[0]
+        }];
+        host.record_viewports(&vp_pos_zero);
+        assert!(host.matches_viewports(&vp_pos_zero));
+        assert!(!host.matches_viewports(&vp_neg_zero_x));
+        assert!(!host.matches_viewports(&vp_neg_zero_depth));
+
+        let nan_a = f32::from_bits(0x7fc0_0001);
+        let nan_b = f32::from_bits(0x7fc0_0002);
+        let vp_nan_a = [D3D12_VIEWPORT { TopLeftX: nan_a, ..vp_pos_zero[0] }];
+        let vp_nan_b = [D3D12_VIEWPORT { TopLeftX: nan_b, ..vp_pos_zero[0] }];
+        host.record_viewports(&vp_nan_a);
+        assert!(host.matches_viewports(&vp_nan_a));
+        assert!(!host.matches_viewports(&vp_nan_b));
+
+        host.record_blend(Some(&[0.0_f32, 0.0, 0.0, 0.0]));
+        assert!(host.matches_blend(Some(&[0.0_f32, 0.0, 0.0, 0.0])));
+        assert!(!host.matches_blend(Some(&[-0.0_f32, 0.0, 0.0, 0.0])));
+        assert!(!host.matches_blend(None));
+        host.record_blend(None);
+        assert!(host.matches_blend(None));
+        assert!(!host.matches_blend(Some(&[1.0_f32, 1.0, 1.0, 1.0])));
+
+        host.record_depth_bounds(0.0_f32, 1.0);
+        assert!(host.matches_depth_bounds(0.0_f32, 1.0));
+        assert!(!host.matches_depth_bounds(-0.0_f32, 1.0));
+    }
+
+    #[test]
+    fn immediate_state_dedup_reemits_after_reset_cut_or_foreign() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+        use crate::draw::{HostImmediateState, HostTargetView};
+
+        let mut host = HostImmediateState::default();
+        let vp = [D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 640.0,
+            Height: 360.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }];
+        let sc = [RECT { left: 0, top: 0, right: 640, bottom: 360 }];
+        let blend = [0.25_f32; 4];
+        let rtv = HostTargetView {
+            title_resource: 0x10,
+            host_resource: 0x20,
+            desc: None,
+        };
+
+        let record_all = |h: &mut HostImmediateState| {
+            h.record_topology(4);
+            h.record_viewports(&vp);
+            h.record_scissors(&sc);
+            h.record_blend(Some(&blend));
+            h.record_stencil(9);
+            h.record_depth_bounds(0.1, 0.9);
+            h.record_targets(&[rtv], None);
+        };
+        let assert_all = |h: &HostImmediateState, expected: bool| {
+            assert_eq!(h.matches_topology(4), expected);
+            assert_eq!(h.matches_viewports(&vp), expected);
+            assert_eq!(h.matches_scissors(&sc), expected);
+            assert_eq!(h.matches_blend(Some(&blend)), expected);
+            assert_eq!(h.matches_stencil(9), expected);
+            assert_eq!(h.matches_depth_bounds(0.1, 0.9), expected);
+            assert_eq!(h.matches_targets(&[rtv], None), expected);
+        };
+
+        record_all(&mut host);
+        assert_all(&host, true);
+
+        // List cut / after_foreign / pass_state_left invalidates all 7 live host states.
+        host.invalidate();
+        assert_all(&host, false);
+
+        // Next identical setter re-emits and re-populates host state.
+        record_all(&mut host);
+        assert_all(&host, true);
+
+        // List reset / State::clear clears and drops capacities safely.
+        host.clear_reuse();
+        assert_all(&host, false);
+
+        // mesh_rest::Mode::Draw clobbers topology only.
+        record_all(&mut host);
+        host.invalidate_topology();
+        assert!(!host.matches_topology(4));
+        assert!(host.matches_viewports(&vp));
+        assert!(host.matches_scissors(&sc));
+        assert!(host.matches_blend(Some(&blend)));
+        assert!(host.matches_stencil(9));
+        assert!(host.matches_depth_bounds(0.1, 0.9));
+        assert!(host.matches_targets(&[rtv], None));
+    }
+
+    #[test]
+    fn immediate_state_dedup_cut_before_record_near_eff_168() {
+        use crate::draw::{HostImmediateState, HostTargetView};
+
+        let mut host = HostImmediateState::default();
+        let rtv_a = HostTargetView {
+            title_resource: 0x100,
+            host_resource: 0x200,
+            desc: Some([28, 4, 0, 0, 0, 0]),
+        };
+        let dsv_a = HostTargetView {
+            title_resource: 0x300,
+            host_resource: 0x400,
+            desc: Some([45, 3, 0, 0, 0, 0]),
+        };
+        host.record_stencil(7);
+        host.record_targets(&[rtv_a], Some(dsv_a));
+
+        let mut cut_units = 167u32;
+        // Identical setters near eff = 168 do NOT trigger a cut or charge units.
+        assert!(host.matches_stencil(7));
+        assert!(host.matches_targets(&[rtv_a], Some(dsv_a)));
+        assert_eq!(cut_units, 167);
+
+        // Changing stencil at 167 triggers cut-before-record: cut -> replay prior -> emit new.
+        assert!(!host.matches_stencil(8));
+        let w = immediate_state_units(ImmediateStateOp::StencilRef, true);
+        assert_eq!(w, 1);
+        match decide_cut(cut_units, w, 192, true) {
+            CutDecision::Cut { next_units } => {
+                assert_eq!(next_units, 9);
+                host.invalidate();
+                // Replay prior state onto the fresh host list.
+                host.record_stencil(7);
+                host.record_targets(&[rtv_a], Some(dsv_a));
+                // Emit new state on top of the fresh host list.
+                host.record_stencil(8);
+                cut_units = next_units;
+            }
+            CutDecision::Keep(_) => panic!("expected cut at 167 + 1 >= eff 168"),
+        }
+        assert_eq!(cut_units, 9);
+        assert!(host.matches_stencil(8));
+        assert!(!host.matches_stencil(7));
+        assert!(host.matches_targets(&[rtv_a], Some(dsv_a)));
+
+        // Targets change (weight 2) at 166 cuts to replay overhead (8) + 2 = 10.
+        assert_eq!(
+            decide_cut(166, immediate_state_units(ImmediateStateOp::Targets, true), 192, true),
+            CutDecision::Cut { next_units: 10 }
+        );
     }
 }

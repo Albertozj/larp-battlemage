@@ -340,6 +340,175 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// Bit-exact representation of a host render-target or depth-stencil view
+/// emitted on the active `ID3D12GraphicsCommandList`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostTargetView {
+    pub(crate) title_resource: usize,
+    pub(crate) host_resource: usize,
+    pub(crate) desc: Option<[u32; 6]>,
+}
+
+fn viewport_bits(v: &D3D12_VIEWPORT) -> [u32; 6] {
+    [
+        v.TopLeftX.to_bits(),
+        v.TopLeftY.to_bits(),
+        v.Width.to_bits(),
+        v.Height.to_bits(),
+        v.MinDepth.to_bits(),
+        v.MaxDepth.to_bits(),
+    ]
+}
+
+fn rect_words(r: &RECT) -> [i32; 4] {
+    [r.left, r.top, r.right, r.bottom]
+}
+
+fn blend_bits(factor: Option<&[f32; 4]>) -> Option<[u32; 4]> {
+    factor.map(|f| [f[0].to_bits(), f[1].to_bits(), f[2].to_bits(), f[3].to_bits()])
+}
+
+fn depth_bounds_bits(min: f32, max: f32) -> [u32; 2] {
+    [min.to_bits(), max.to_bits()]
+}
+
+fn target_desc_words<T>(desc: &T) -> [u32; 6] {
+    const { assert!(std::mem::size_of::<T>() <= std::mem::size_of::<[u32; 6]>()) };
+    let mut words = [0u32; 6];
+    // SAFETY: `T` fits inside `[u32; 6]` (verified at compile time above).
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(desc).cast::<u8>(),
+            words.as_mut_ptr().cast::<u8>(),
+            std::mem::size_of::<T>(),
+        );
+    }
+    words
+}
+
+/// Immediate fixed-function state currently live on the active host
+/// `ID3D12GraphicsCommandList`, separate from logical replay state.
+/// Cleared on fresh/reset lists, list cuts (before replay), `after_foreign`,
+/// and `pass_state_left` (`set_again`).
+#[derive(Default, Debug)]
+pub(crate) struct HostImmediateState {
+    topology: Option<u32>,
+    viewports_set: bool,
+    viewports: Vec<[u32; 6]>,
+    scissors_set: bool,
+    scissors: Vec<[i32; 4]>,
+    blend: Option<Option<[u32; 4]>>,
+    stencil: Option<u32>,
+    depth_bounds: Option<[u32; 2]>,
+    targets_set: bool,
+    target_rtvs: Vec<HostTargetView>,
+    target_dsv: Option<HostTargetView>,
+}
+
+impl HostImmediateState {
+    pub(crate) fn invalidate(&mut self) {
+        self.topology = None;
+        self.viewports_set = false;
+        self.scissors_set = false;
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.targets_set = false;
+        self.target_dsv = None;
+    }
+
+    pub(crate) fn clear_reuse(&mut self) {
+        use crate::host::Reuse;
+        self.invalidate();
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.target_rtvs.reuse();
+    }
+
+    pub(crate) fn invalidate_topology(&mut self) {
+        self.topology = None;
+    }
+
+    pub(crate) fn matches_topology(&self, host_topology: u32) -> bool {
+        self.topology == Some(host_topology)
+    }
+
+    pub(crate) fn record_topology(&mut self, host_topology: u32) {
+        self.topology = Some(host_topology);
+    }
+
+    pub(crate) fn matches_viewports(&self, viewports: &[D3D12_VIEWPORT]) -> bool {
+        self.viewports_set
+            && self.viewports.len() == viewports.len()
+            && self
+                .viewports
+                .iter()
+                .zip(viewports)
+                .all(|(&a, b)| a == viewport_bits(b))
+    }
+
+    pub(crate) fn record_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        self.viewports.clear();
+        self.viewports.extend(viewports.iter().map(viewport_bits));
+        self.viewports_set = true;
+    }
+
+    pub(crate) fn matches_scissors(&self, rects: &[RECT]) -> bool {
+        self.scissors_set
+            && self.scissors.len() == rects.len()
+            && self
+                .scissors
+                .iter()
+                .zip(rects)
+                .all(|(&a, b)| a == rect_words(b))
+    }
+
+    pub(crate) fn record_scissors(&mut self, rects: &[RECT]) {
+        self.scissors.clear();
+        self.scissors.extend(rects.iter().map(rect_words));
+        self.scissors_set = true;
+    }
+
+    pub(crate) fn matches_blend(&self, factor: Option<&[f32; 4]>) -> bool {
+        self.blend == Some(blend_bits(factor))
+    }
+
+    pub(crate) fn record_blend(&mut self, factor: Option<&[f32; 4]>) {
+        self.blend = Some(blend_bits(factor));
+    }
+
+    pub(crate) fn matches_stencil(&self, reference: u32) -> bool {
+        self.stencil == Some(reference)
+    }
+
+    pub(crate) fn record_stencil(&mut self, reference: u32) {
+        self.stencil = Some(reference);
+    }
+
+    pub(crate) fn matches_depth_bounds(&self, min: f32, max: f32) -> bool {
+        self.depth_bounds == Some(depth_bounds_bits(min, max))
+    }
+
+    pub(crate) fn record_depth_bounds(&mut self, min: f32, max: f32) {
+        self.depth_bounds = Some(depth_bounds_bits(min, max));
+    }
+
+    pub(crate) fn has_targets(&self) -> bool {
+        self.targets_set
+    }
+
+    pub(crate) fn matches_targets(&self, rtvs: &[HostTargetView], dsv: Option<HostTargetView>) -> bool {
+        self.targets_set && self.target_rtvs.as_slice() == rtvs && self.target_dsv == dsv
+    }
+
+    pub(crate) fn record_targets(&mut self, rtvs: &[HostTargetView], dsv: Option<HostTargetView>) {
+        self.target_rtvs.clear();
+        self.target_rtvs.extend_from_slice(rtvs);
+        self.target_dsv = dsv;
+        self.targets_set = true;
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -422,6 +591,8 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    /// Immediate fixed-function state currently live on the active host list.
+    host_immediate: HostImmediateState,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -761,8 +932,10 @@ struct Scratch {
     /// constants.
     addresses: Vec<u64>,
     constants: Vec<u32>,
-    /// [`State::set_targets`]: the host's render target views.
+    /// [`State::set_targets`]: the host's render target views and their
+    /// bit-exact host identities for deduplication.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    target_keys: Vec<HostTargetView>,
     /// [`State::table_lists`]: the words of the stage's own lists, where
     /// the stage reads each table's list, and the entries one table
     /// selects.
@@ -774,12 +947,13 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, target_keys, words, starts, selected } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
+        target_keys.reuse();
         words.reuse();
         starts.reuse();
         selected.reuse();
@@ -2216,6 +2390,7 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            host_immediate,
             heap_tables,
             dynamic,
             held,
@@ -2281,6 +2456,7 @@ impl State {
         *last_mesh_kept = false;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        host_immediate.clear_reuse();
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -2349,24 +2525,45 @@ impl State {
         Some((buffer.clone(), offset + into, gpu + into, block.len - into))
     }
 
-    /// The title's topology; console-only ones become host lists (see
-    /// [`crate::primitive`]).
-    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
-        self.topology = topology;
-        self.topology_set = true;
-        let host = match topology {
+    fn host_topology_of(topology: u32) -> u32 {
+        match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
                 once!(topology, "topology: a console topology is drawn as a triangle list");
                 4
             }
             t => t,
-        };
+        }
+    }
+
+    pub(crate) fn try_skip_topology(&mut self, list: &HostList, topology: u32) -> bool {
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw
+            && self.host_rests != list.rests()
+        {
+            return false;
+        }
+        let host = Self::host_topology_of(topology);
+        if self.host_immediate.matches_topology(host) {
+            self.topology = topology;
+            self.topology_set = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The title's topology; console-only ones become host lists (see
+    /// [`crate::primitive`]).
+    pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        self.topology = topology;
+        self.topology_set = true;
+        let host = Self::host_topology_of(topology);
         // SAFETY: an open list.
         unsafe {
             list.list_state()
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+        self.host_immediate.record_topology(host);
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2579,6 +2776,71 @@ impl State {
         self.index = view.copied().unwrap_or_default();
     }
 
+    pub(crate) fn try_skip_targets(&mut self, handles: &[u64], depth: u64) -> bool {
+        if crate::host::host().is_none() || !self.host_immediate.has_targets() {
+            return false;
+        }
+        let mut keys = std::mem::take(&mut self.scratch.target_keys);
+        keys.clear();
+        let mut missing_rtv = false;
+        for &h in handles {
+            match crate::descriptor::rtv_record(h) {
+                Some(record) => {
+                    if let Some(texture) = crate::resource::host_resource(record.resource) {
+                        keys.push(HostTargetView {
+                            title_resource: record.resource as usize,
+                            host_resource: texture.as_raw() as usize,
+                            desc: record.desc().map(|d| target_desc_words(&d)),
+                        });
+                    } else if let Some(desc) = record
+                        .desc()
+                        .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0)
+                    {
+                        keys.push(HostTargetView {
+                            title_resource: 0,
+                            host_resource: 0,
+                            desc: Some(target_desc_words(&desc)),
+                        });
+                    }
+                }
+                None => {
+                    missing_rtv = true;
+                }
+            }
+        }
+        let dsv_record = crate::descriptor::dsv_record(depth);
+        let dsv_key = dsv_record.and_then(|record| {
+            let texture = crate::resource::host_resource(record.resource)?;
+            Some(HostTargetView {
+                title_resource: record.resource as usize,
+                host_resource: texture.as_raw() as usize,
+                desc: record.depth_desc().map(|d| target_desc_words(&d)),
+            })
+        });
+        let matched = !missing_rtv && self.host_immediate.matches_targets(&keys, dsv_key);
+        self.scratch.target_keys = keys;
+        if !matched {
+            return false;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        for &h in handles {
+            if let Some(record) = crate::descriptor::rtv_record(h) {
+                self.target_views.push(record);
+            }
+        }
+        self.depth_view = dsv_record;
+        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        CELLS_READ.with(|c| c.set((0, 0, 0)));
+        true
+    }
+
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         if crate::host::host().is_none() {
@@ -2617,6 +2879,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let mut target_keys = std::mem::take(&mut self.scratch.target_keys);
+        target_keys.clear();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -2629,6 +2893,11 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
+                    target_keys.push(HostTargetView {
+                        title_resource: 0,
+                        host_resource: 0,
+                        desc: Some(target_desc_words(&desc)),
+                    });
                     rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
                 }
                 continue;
@@ -2636,17 +2905,30 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            let desc = record.desc();
+            target_keys.push(HostTargetView {
+                title_resource: record.resource as usize,
+                host_resource: texture.as_raw() as usize,
+                desc: desc.as_ref().map(target_desc_words),
+            });
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        let mut dsv_key = None;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let desc = record.depth_desc();
+            self.depth_state = depth_state(texture, desc.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            dsv_key = Some(HostTargetView {
+                title_resource: record.resource as usize,
+                host_resource: texture.as_raw() as usize,
+                desc: desc.as_ref().map(target_desc_words),
+            });
+            Some(host.dsv(texture, desc.as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -2658,7 +2940,9 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        self.host_immediate.record_targets(&target_keys, dsv_key);
         self.scratch.rtvs = rtvs;
+        self.scratch.target_keys = target_keys;
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -2679,33 +2963,58 @@ impl State {
         }
     }
 
+    pub(crate) fn try_skip_viewports(&self, viewports: &[D3D12_VIEWPORT]) -> bool {
+        self.host_immediate.matches_viewports(viewports)
+    }
+
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
+        self.host_immediate.record_viewports(viewports);
+    }
+
+    pub(crate) fn try_skip_scissors(&self, rects: &[RECT]) -> bool {
+        self.host_immediate.matches_scissors(rects)
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
+        self.host_immediate.record_scissors(rects);
+    }
+
+    pub(crate) fn try_skip_blend_factor(&self, factor: Option<&[f32; 4]>) -> bool {
+        self.host_immediate.matches_blend(factor)
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
+        self.host_immediate.record_blend(factor);
+    }
+
+    pub(crate) fn try_skip_stencil_ref(&self, reference: u32) -> bool {
+        self.host_immediate.matches_stencil(reference)
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
+        self.host_immediate.record_stencil(reference);
+    }
+
+    pub(crate) fn try_skip_depth_bounds(&self, min: f32, max: f32) -> bool {
+        self.host_immediate.matches_depth_bounds(min, max)
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
+        self.host_immediate.record_depth_bounds(min, max);
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2744,6 +3053,7 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        self.host_immediate.invalidate();
         self.host_rests = list.rests();
         self.host_root_rests = list.root_rests();
         self.host_pipeline = 0;
@@ -2764,19 +3074,23 @@ impl State {
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
+            self.host_immediate.record_viewports(&self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
+            self.host_immediate.record_scissors(&self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
+            self.host_immediate.record_blend(Some(&factor));
         }
         if let Some(reference) = self.stencil {
             crate::draw::stencil_ref(list, reference);
+            self.host_immediate.record_stencil(reference);
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+            self.host_immediate.record_depth_bounds(min, max);
         }
     }
 
@@ -3129,8 +3443,11 @@ impl State {
             self.host_root_rests = roots;
             self.host_roots[0] = 0;
         }
-        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
-            self.set_topology(list, self.topology);
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw {
+            self.host_immediate.invalidate_topology();
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
         }
     }
 
