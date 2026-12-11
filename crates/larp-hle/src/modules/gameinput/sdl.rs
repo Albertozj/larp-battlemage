@@ -242,6 +242,10 @@ impl Source for Sdl {
         host::keys()
     }
 
+    fn keys_with_focus(&mut self) -> (Vec<KeyState>, bool) {
+        host::keys_with_focus()
+    }
+
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();

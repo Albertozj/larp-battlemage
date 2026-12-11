@@ -57,8 +57,44 @@ pub(super) struct Menu {
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
+    /// Focus was lost; absorb held bits on the first focused poll before edge detection.
+    resync_held: bool,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollEffect {
+    /// Poll finished; inner bool is whether the title should receive no input.
+    Done(bool),
+    /// Normal focused poll with newly pressed action bits.
+    Focused { pressed: u32 },
+}
+
+impl Menu {
+    fn step_focus(&mut self, held: u32, anything: bool, focused: bool) -> PollEffect {
+        if !focused {
+            self.repeat = None;
+            self.resync_held = true;
+            return PollEffect::Done(self.open || self.swallow);
+        }
+        if self.resync_held {
+            self.resync_held = false;
+            self.held = held;
+            self.repeat = None;
+            if self.open {
+                return PollEffect::Done(true);
+            }
+            if self.swallow && anything {
+                return PollEffect::Done(true);
+            }
+            self.swallow = false;
+            return PollEffect::Done(false);
+        }
+        let pressed = held & !self.held;
+        self.held = held;
+        PollEffect::Focused { pressed }
+    }
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
@@ -85,15 +121,17 @@ pub fn is_open() -> bool {
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
-/// and whether anything at all is pressed. True if the title is to get no
-/// input from this poll.
-pub fn input(held: u32, anything: bool) -> bool {
+/// whether anything at all is pressed, and whether our process has focus.
+/// True if the title is to get no input from this poll.
+pub fn input(held: u32, anything: bool, focused: bool) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
-    let pressed = held & !s.menu.held;
-    s.menu.held = held;
+    let pressed = match s.menu.step_focus(held, anything, focused) {
+        PollEffect::Done(swallowed) => return swallowed,
+        PollEffect::Focused { pressed } => pressed,
+    };
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -473,4 +511,86 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfocused_poll_does_not_double_toggle_held_f10() {
+        let mut menu = Menu::default();
+        assert_eq!(
+            menu.step_focus(TOGGLE, true, true),
+            PollEffect::Focused { pressed: TOGGLE }
+        );
+        menu.open = true;
+
+        assert_eq!(menu.step_focus(0, false, false), PollEffect::Done(true));
+        assert!(menu.resync_held);
+        assert_eq!(menu.held, TOGGLE);
+
+        assert_eq!(menu.step_focus(TOGGLE, true, true), PollEffect::Done(true));
+        assert!(!menu.resync_held);
+        assert!(menu.open);
+        assert_eq!(menu.held, TOGGLE);
+
+        assert_eq!(
+            menu.step_focus(TOGGLE, true, true),
+            PollEffect::Focused { pressed: 0 }
+        );
+        assert_eq!(
+            menu.step_focus(0, false, true),
+            PollEffect::Focused { pressed: 0 }
+        );
+        assert_eq!(
+            menu.step_focus(TOGGLE, true, true),
+            PollEffect::Focused { pressed: TOGGLE }
+        );
+    }
+
+    #[test]
+    fn swallow_survives_unfocused_poll_until_keys_released() {
+        let mut menu = Menu {
+            open: false,
+            swallow: true,
+            held: BACK,
+            ..Default::default()
+        };
+
+        assert_eq!(menu.step_focus(0, false, false), PollEffect::Done(true));
+        assert!(menu.swallow);
+
+        assert_eq!(menu.step_focus(BACK, true, true), PollEffect::Done(true));
+        assert!(menu.swallow);
+
+        assert_eq!(menu.step_focus(0, false, false), PollEffect::Done(true));
+        assert!(menu.swallow);
+
+        assert_eq!(menu.step_focus(0, false, true), PollEffect::Done(false));
+        assert!(!menu.swallow);
+    }
+
+    #[test]
+    fn alt_tab_return_absorbs_held_tab_without_flipping_page() {
+        let mut menu = Menu {
+            open: true,
+            ..Default::default()
+        };
+
+        assert_eq!(menu.step_focus(0, false, false), PollEffect::Done(true));
+        assert_eq!(menu.step_focus(NEXT_PAGE, true, true), PollEffect::Done(true));
+        assert_eq!(
+            menu.step_focus(NEXT_PAGE, true, true),
+            PollEffect::Focused { pressed: 0 }
+        );
+        assert_eq!(
+            menu.step_focus(0, false, true),
+            PollEffect::Focused { pressed: 0 }
+        );
+        assert_eq!(
+            menu.step_focus(NEXT_PAGE, true, true),
+            PollEffect::Focused { pressed: NEXT_PAGE }
+        );
+    }
 }

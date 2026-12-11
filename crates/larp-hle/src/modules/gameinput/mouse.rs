@@ -350,6 +350,15 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+fn clear_look_filter() {
+    if let Ok(mut f) = LOOK_FILTER.lock() {
+        f.vx = 0.0;
+        f.vy = 0.0;
+        f.last = None;
+        f.last_motion = None;
+    }
+}
+
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
     use windows_sys::Win32::Foundation::RECT;
@@ -378,12 +387,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
-            if let Ok(mut f) = LOOK_FILTER.lock() {
-                f.vx = 0.0;
-                f.vy = 0.0;
-                f.last = None;
-                f.last_motion = None;
-            }
+            WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            clear_look_filter();
             tracing::debug!("mouse: released");
         }
     }
@@ -420,6 +425,10 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
+            if crate::settings::is_open() {
+                set_capture(hwnd, false);
+                return false;
+            }
             if !CAPTURED.load(Ordering::Relaxed)
                 && (controls_mode() == ControlsMode::Mnk
                     || !super::HOST_PAD_USED.load(Ordering::Relaxed))
@@ -480,7 +489,7 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_KEYDOWN => {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
             // Alt+M or F10 releases mouse capture cleanly
             if wparam == 0x79 /* VK_F10 */ {
                 set_capture(hwnd, false);
@@ -581,7 +590,19 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+    mnk_pad_with_menu(keys, crate::settings::is_open())
+}
+
+fn mnk_pad_with_menu(keys: &[KeyState], menu_open: bool) -> PadState {
     let cfg = load_config();
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
+    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    if menu_open {
+        clear_look_filter();
+        return PadState::default();
+    }
+
     let on = |vk: u8| -> f32 {
         if key_held(keys, vk) {
             1.0
@@ -611,7 +632,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT_SHOULDER;
     }
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -621,8 +641,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
     let right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
     let (mut rx, mut ry) = smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed));
 
@@ -689,5 +707,37 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    #[test]
+    fn menu_open_gates_and_drains_mouse_camera_look() {
+        RAW_DX.store(40, Ordering::Relaxed);
+        RAW_DY.store(-25, Ordering::Relaxed);
+        WHEEL_ACCUM.store(120, Ordering::Relaxed);
+
+        let gated = mnk_pad_with_menu(&[], true);
+        assert_eq!(gated.buttons, 0);
+        assert_eq!(gated.left_trigger, 0.0);
+        assert_eq!(gated.right_trigger, 0.0);
+        assert_eq!(gated.left_x, 0.0);
+        assert_eq!(gated.left_y, 0.0);
+        assert_eq!(gated.right_x, 0.0);
+        assert_eq!(gated.right_y, 0.0);
+        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
+        assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+        assert_eq!(WHEEL_ACCUM.load(Ordering::Relaxed), 0);
+
+        let after = mnk_pad_with_menu(&[], false);
+        assert_eq!(after.right_x, 0.0);
+        assert_eq!(after.right_y, 0.0);
+
+        RAW_DX.store(40, Ordering::Relaxed);
+        let active = mnk_pad_with_menu(&[], false);
+        assert!(active.right_x.abs() > 0.0);
+
+        RAW_DX.store(0, Ordering::Relaxed);
+        RAW_DY.store(0, Ordering::Relaxed);
+        WHEEL_ACCUM.store(0, Ordering::Relaxed);
+        clear_look_filter();
     }
 }

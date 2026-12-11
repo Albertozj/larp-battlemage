@@ -201,6 +201,10 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Keys held down and whether our process owns the foreground window.
+    fn keys_with_focus(&mut self) -> (Vec<KeyState>, bool) {
+        (self.keys(), true)
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -291,7 +295,11 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+fn menu_input(
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+    focused: bool,
+) -> ([Option<PadState>; PADS], Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -340,7 +348,7 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
         }
     }
     let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
+    if menu::input(held, anything, focused) {
         (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
     } else {
         (pads, keys)
@@ -658,7 +666,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, keys, focused) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -672,13 +680,13 @@ impl Hub {
                 }
             }
             let typed = Instant::now();
-            let keys = source.keys();
+            let (keys, focused) = source.keys_with_focus();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, keys, focused)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys), focused));
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);
@@ -1542,6 +1550,10 @@ mod host {
             keys()
         }
 
+        fn keys_with_focus(&mut self) -> (Vec<KeyState>, bool) {
+            keys_with_focus()
+        }
+
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
@@ -1563,8 +1575,14 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
+        keys_with_focus().0
+    }
+
+    /// Keys held down while our process has focus, plus whether our process owns the foreground window.
+    pub(super) fn keys_with_focus() -> (Vec<KeyState>, bool) {
         let mut down = Vec::new();
-        if focused() {
+        let is_focused = focused();
+        if is_focused {
             // Left/right modifier keys only, as devices report them; no
             // mouse buttons (below 0x08).
             let held: Vec<u8> = (0x08..=0xFE_u8)
@@ -1574,7 +1592,8 @@ mod host {
                 .collect();
             down.extend(held);
         }
-        down.into_iter()
+        let keys = down
+            .into_iter()
             .map(|vk| KeyState {
                 // SAFETY: plain query.
                 scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
@@ -1583,7 +1602,8 @@ mod host {
                 // the title reads scan codes and virtual keys only.
                 ..Default::default()
             })
-            .collect()
+            .collect();
+        (keys, is_focused)
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
