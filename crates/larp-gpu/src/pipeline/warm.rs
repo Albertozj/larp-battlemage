@@ -265,17 +265,13 @@ mod diag_tests {
     fn diag_dir() -> PathBuf {
         std::env::var_os("LARP_DIAG_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"d:\Runners\larp-amd-fix-4.5.1\cache\pipelines"))
+            .unwrap_or_else(|| std::env::temp_dir().join("larp-diag-pipelines"))
     }
 
     fn diag_out() -> PathBuf {
         std::env::var_os("LARP_DIAG_OUT")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(
-                    r"C:\Users\Fuad\.gemini\antigravity\brain\45330c04-c44b-4844-b430-4cb352f01d08\scratch\diag",
-                )
-            })
+            .unwrap_or_else(|| std::env::temp_dir().join("larp-diag-out"))
     }
 
     fn init_host_and_lists() -> (
