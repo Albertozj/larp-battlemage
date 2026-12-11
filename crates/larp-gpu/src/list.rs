@@ -401,14 +401,213 @@ fn list_cut_mesh() -> u32 {
 
 static LONG_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+const BATTLEMAGE_BUDGET_BYTES: u64 = 65_536;
+const ESTIMATED_BYTES_PER_UNIT: u64 = 340;
+const BATTLEMAGE_REPLAY_OVERHEAD: u32 = 8;
+const BARRIER_MAX_UNITS: u32 = 64;
+
+fn effective_cut_limit(limit: u32, is_battlemage: bool) -> u32 {
+    if limit == 0 {
+        return 0;
+    }
+    if is_battlemage {
+        let margin = (limit / 8).max(1).min(limit.saturating_sub(1));
+        limit - margin
+    } else {
+        limit
+    }
+}
+
+fn replay_overhead_units(is_battlemage: bool) -> u32 {
+    if is_battlemage { BATTLEMAGE_REPLAY_OVERHEAD } else { 0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutDecision {
+    Keep(u32),
+    Cut { next_units: u32 },
+}
+
+fn decide_cut(current_units: u32, add_units: u32, limit: u32, is_battlemage: bool) -> CutDecision {
+    let eff = effective_cut_limit(limit, is_battlemage);
+    if eff == 0 {
+        return CutDecision::Keep(current_units);
+    }
+    let next = current_units.saturating_add(add_units);
+    if next < eff {
+        CutDecision::Keep(next)
+    } else {
+        CutDecision::Cut {
+            next_units: replay_overhead_units(is_battlemage).saturating_add(add_units),
+        }
+    }
+}
+
+fn decide_cut_before_mesh(current_units: u32, mesh_units: u32, limit: u32, is_battlemage: bool) -> Option<u32> {
+    let eff = effective_cut_limit(limit, is_battlemage);
+    if eff > 0 && current_units.saturating_add(mesh_units) >= eff {
+        Some(replay_overhead_units(is_battlemage))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImmediateStateOp {
+    Topology,
+    Viewports,
+    Scissors,
+    BlendFactor,
+    StencilRef,
+    DepthBounds,
+    Targets,
+    SyncWait,
+    CopyMemory,
+}
+
+fn immediate_state_units(op: ImmediateStateOp, is_battlemage: bool) -> u32 {
+    if !is_battlemage {
+        return 0;
+    }
+    match op {
+        ImmediateStateOp::Topology
+        | ImmediateStateOp::Viewports
+        | ImmediateStateOp::Scissors
+        | ImmediateStateOp::BlendFactor
+        | ImmediateStateOp::StencilRef
+        | ImmediateStateOp::DepthBounds => 1,
+        ImmediateStateOp::Targets | ImmediateStateOp::SyncWait | ImmediateStateOp::CopyMemory => 2,
+    }
+}
+
+fn barrier_groups_units(group_count: u32, total_barriers: u32, is_battlemage: bool) -> u32 {
+    if group_count == 0 {
+        0
+    } else if !is_battlemage {
+        1
+    } else {
+        total_barriers.max(group_count).min(BARRIER_MAX_UNITS)
+    }
+}
+
+fn legacy_barrier_units(count: u32, is_battlemage: bool) -> u32 {
+    if !is_battlemage {
+        1
+    } else {
+        count.clamp(1, BARRIER_MAX_UNITS)
+    }
+}
+
+fn begin_query_units(is_battlemage: bool) -> u32 {
+    if is_battlemage { 2 } else { 1 }
+}
+
+fn maybe_cut_state(this: This, op: ImmediateStateOp) {
+    let units = immediate_state_units(op, crate::host::is_battlemage());
+    if units > 0 {
+        maybe_cut(this, units);
+    }
+}
+
+const HIST_BUCKETS: usize = 8;
+static CUT_HIST: [std::sync::atomic::AtomicU64; HIST_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HIST_BUCKETS];
+static CUT_CLOSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CUT_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CUT_SUM_UNITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CUT_MAX_UNITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CUT_PEAK_UNITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn histogram_bucket(units: u32) -> usize {
+    match units {
+        0 => 0,
+        1..=32 => 1,
+        33..=64 => 2,
+        65..=96 => 3,
+        97..=128 => 4,
+        129..=168 => 5,
+        169..=192 => 6,
+        _ => 7,
+    }
+}
+
+fn record_closed_list(units: u32, was_split: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if list_cut() == 0 && !crate::cardzones::times() {
+        return;
+    }
+    CUT_HIST[histogram_bucket(units)].fetch_add(1, Relaxed);
+    let closed = CUT_CLOSED.fetch_add(1, Relaxed) + 1;
+    if was_split {
+        CUT_SPLITS.fetch_add(1, Relaxed);
+    }
+    CUT_SUM_UNITS.fetch_add(u64::from(units), Relaxed);
+    CUT_MAX_UNITS.fetch_max(units, Relaxed);
+    CUT_PEAK_UNITS.fetch_max(units, Relaxed);
+
+    if closed & 0xFFF == 0 && !crate::cardzones::times() && list_cut() > 0 {
+        static LAST_REPORT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let should_emit = {
+            let mut last = LAST_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            match *last {
+                None => {
+                    *last = Some(now);
+                    true
+                }
+                Some(prev) if now.duration_since(prev) >= std::time::Duration::from_secs(30) => {
+                    *last = Some(now);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if should_emit {
+            report_cut_stats();
+        }
+    }
+}
+
+pub(crate) fn report_cut_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let closed = CUT_CLOSED.swap(0, Relaxed);
+    if closed == 0 {
+        return;
+    }
+    let splits = CUT_SPLITS.swap(0, Relaxed);
+    let sum = CUT_SUM_UNITS.swap(0, Relaxed);
+    let max_u = CUT_MAX_UNITS.swap(0, Relaxed);
+    let peak_u = CUT_PEAK_UNITS.load(Relaxed);
+    let hist: [u64; HIST_BUCKETS] = std::array::from_fn(|i| CUT_HIST[i].swap(0, Relaxed));
+
+    let limit = list_cut();
+    let eff = effective_cut_limit(limit, crate::host::is_battlemage());
+    let avg = sum as f64 / closed as f64;
+    let max_bytes = u64::from(max_u) * ESTIMATED_BYTES_PER_UNIT;
+    let peak_bytes = u64::from(peak_u) * ESTIMATED_BYTES_PER_UNIT;
+    let pct = max_bytes as f64 * 100.0 / BATTLEMAGE_BUDGET_BYTES as f64;
+    tracing::info!(
+        "list cut_units (limit={limit}, eff={eff}, budget={BATTLEMAGE_BUDGET_BYTES}B): closed={closed} splits={splits} avg={avg:.1} max={max_u} (est {max_bytes}B/{BATTLEMAGE_BUDGET_BYTES}B, {pct:.1}%) peak={peak_u} (est {peak_bytes}B) hist[0:{} 1-32:{} 33-64:{} 65-96:{} 97-128:{} 129-168:{} 169-192:{} >192:{}]",
+        hist[0],
+        hist[1],
+        hist[2],
+        hist[3],
+        hist[4],
+        hist[5],
+        hist[6],
+        hist[7],
+    );
+}
+
 /// Splits `list` onto a fresh host list, replaying draw state and handing over
-/// open queries, then sets `list.cut_units = next_units`.
-fn cut_long_list(list: &mut List, next_units: u32) {
+/// open queries, then sets `list.cut_units` for the next recording (`after_units`
+/// plus any Battlemage replay preamble overhead).
+fn cut_long_list(list: &mut List, after_units: u32) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
     if current.untouched() {
-        list.cut_units = next_units;
+        list.cut_units = after_units;
         return;
     }
     let Some(fresh) = fresh_list() else {
@@ -419,6 +618,7 @@ fn cut_long_list(list: &mut List, next_units: u32) {
         return;
     };
     let open = crate::query::hand_over(current);
+    record_closed_list(list.cut_units, true);
     current.close();
     let total = LONG_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if total <= 4 || total.is_power_of_two() {
@@ -431,20 +631,22 @@ fn cut_long_list(list: &mut List, next_units: u32) {
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
-    list.cut_units = next_units;
+    let mut next_units = after_units;
     if let Some(host) = list.host.as_ref() {
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replay(host);
         crate::query::take_over(host, open);
+        next_units = replay_overhead_units(crate::host::is_battlemage()).saturating_add(after_units);
     }
+    list.cut_units = next_units;
 }
 
 /// Cuts title list `this` onto a fresh host list when recording `units` more
-/// work would reach [`list_cut`], keeping each host list (and its dedicated
-/// allocator under `LARP_ALLOCATOR_PER_LIST`) inside the first piece of its
-/// command memory.
+/// work would reach [`list_cut`] (with Battlemage safety margin), keeping each
+/// host list (and its dedicated allocator under `LARP_ALLOCATOR_PER_LIST`)
+/// inside the first piece of its command memory.
 fn maybe_cut(this: This, units: u32) {
     let limit = list_cut();
     if limit == 0 || this.is_null() {
@@ -453,12 +655,10 @@ fn maybe_cut(this: This, units: u32) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let next = list.cut_units.saturating_add(units);
-    if next < limit {
-        list.cut_units = next;
-        return;
+    match decide_cut(list.cut_units, units, limit, crate::host::is_battlemage()) {
+        CutDecision::Keep(next) => list.cut_units = next,
+        CutDecision::Cut { .. } => cut_long_list(list, units),
     }
-    cut_long_list(list, units);
 }
 
 /// Cuts title list `this` before a mesh dispatch / indirect mesh draw if the
@@ -473,7 +673,7 @@ fn maybe_cut_before_mesh(this: This) {
     // SAFETY: the title passes one of our lists; single-threaded recording.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let mesh_units = list_cut_mesh();
-    if list.cut_units.saturating_add(mesh_units) >= limit {
+    if decide_cut_before_mesh(list.cut_units, mesh_units, limit, crate::host::is_battlemage()).is_some() {
         cut_long_list(list, 0);
     }
 }
@@ -781,6 +981,7 @@ fn cut(this: This, wait: ValueWait) {
     };
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
+    record_closed_list(list.cut_units, false);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -790,7 +991,7 @@ fn cut(this: This, wait: ValueWait) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
-    list.cut_units = 0;
+    list.cut_units = replay_overhead_units(crate::host::is_battlemage());
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -880,6 +1081,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     };
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
+    record_closed_list(list.cut_units, false);
     current.end_at_write();
     current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -894,7 +1096,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
-    list.cut_units = 0;
+    list.cut_units = replay_overhead_units(crate::host::is_battlemage());
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -1223,8 +1425,15 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
-        host.close();
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists, not recording concurrently.
+        let list = unsafe { &*this.cast::<List>() };
+        if let Some(host) = list.host.as_ref() {
+            if !host.untouched() || list.cut_units > 0 {
+                record_closed_list(list.cut_units, false);
+            }
+            host.close();
+        }
     }
     S_OK
 }
@@ -1354,7 +1563,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    maybe_cut(this, 1);
+    maybe_cut(this, legacy_barrier_units(count, crate::host::is_battlemage()));
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -2138,6 +2347,9 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    if dst != 0 && src != 0 {
+        maybe_cut_state(this, ImmediateStateOp::CopyMemory);
+    }
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2218,7 +2430,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    maybe_cut(this, 1);
+    maybe_cut(this, begin_query_units(crate::host::is_battlemage()));
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2331,6 +2543,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    maybe_cut_state(this, ImmediateStateOp::SyncWait);
     if let Some(list) = host_list(this) {
         list.leave_mesh();
         #[cfg(feature = "diagnostics")]
@@ -2401,6 +2614,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        super::maybe_cut_state(this, super::ImmediateStateOp::Topology);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2408,23 +2622,32 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        if count > 0 {
+            super::maybe_cut_state(this, super::ImmediateStateOp::Viewports);
+        }
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        if count > 0 {
+            super::maybe_cut_state(this, super::ImmediateStateOp::Scissors);
+        }
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        super::maybe_cut_state(this, super::ImmediateStateOp::BlendFactor);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        super::maybe_cut_state(this, super::ImmediateStateOp::StencilRef);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        super::maybe_cut_state(this, super::ImmediateStateOp::DepthBounds);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
@@ -2591,6 +2814,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        super::maybe_cut_state(this, super::ImmediateStateOp::Targets);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
@@ -2922,7 +3146,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0 {
-        maybe_cut(this, 1);
+        let is_bm = crate::host::is_battlemage();
+        let total = if is_bm {
+            crate::barriers::group_barrier_count(count, groups)
+        } else {
+            1
+        };
+        maybe_cut(this, barrier_groups_units(count, total, is_bm));
     }
     if count > 0
         && let Some(list) = host_list(this)
@@ -3178,5 +3408,96 @@ mod tests {
         assert_eq!(list_cut_for(Some("256"), true, true), 192);
         assert_eq!(list_cut_for(Some(" 768 "), true, true), 192);
         assert_eq!(list_cut_for(Some("1024"), false, false), 1024);
+    }
+
+    #[test]
+    fn battlemage_safety_margin_and_non_battlemage_unchanged() {
+        assert_eq!(effective_cut_limit(192, true), 168);
+        assert_eq!(effective_cut_limit(128, true), 112);
+        assert_eq!(effective_cut_limit(0, true), 0);
+        assert_eq!(effective_cut_limit(256, false), 256);
+        assert_eq!(effective_cut_limit(192, false), 192);
+        assert_eq!(effective_cut_limit(0, false), 0);
+        assert_eq!(replay_overhead_units(true), 8);
+        assert_eq!(replay_overhead_units(false), 0);
+    }
+
+    #[test]
+    fn immediate_state_setters_charge_and_cut_before_cap_on_battlemage() {
+        let mut units = 0u32;
+        let mut cuts = 0u32;
+        let ops = [
+            ImmediateStateOp::Targets,
+            ImmediateStateOp::Viewports,
+            ImmediateStateOp::Scissors,
+            ImmediateStateOp::Topology,
+            ImmediateStateOp::StencilRef,
+            ImmediateStateOp::BlendFactor,
+            ImmediateStateOp::DepthBounds,
+            ImmediateStateOp::SyncWait,
+            ImmediateStateOp::CopyMemory,
+        ];
+        for step in 0..300usize {
+            let op = ops[step % ops.len()];
+            let w = immediate_state_units(op, true);
+            assert!(w > 0);
+            match decide_cut(units, w, 192, true) {
+                CutDecision::Keep(next) => {
+                    assert!(next < 168);
+                    units = next;
+                }
+                CutDecision::Cut { next_units } => {
+                    assert!(units < 168);
+                    assert_eq!(next_units, 8 + w);
+                    cuts += 1;
+                    units = next_units;
+                }
+            }
+        }
+        assert!(cuts >= 2);
+        assert_eq!(
+            decide_cut_before_mesh(152, 16, 192, true),
+            Some(8)
+        );
+        assert_eq!(decide_cut_before_mesh(151, 16, 192, true), None);
+
+        for op in ops {
+            assert_eq!(immediate_state_units(op, false), 0);
+        }
+    }
+
+    #[test]
+    fn barrier_groups_charges_proportionally_on_battlemage() {
+        assert_eq!(barrier_groups_units(0, 0, true), 0);
+        assert_eq!(barrier_groups_units(1, 1, true), 1);
+        assert_eq!(barrier_groups_units(2, 10, true), 10);
+        assert_eq!(barrier_groups_units(4, 100, true), 64);
+        assert_eq!(decide_cut(160, barrier_groups_units(2, 10, true), 192, true), CutDecision::Cut { next_units: 18 });
+
+        assert_eq!(barrier_groups_units(0, 0, false), 0);
+        assert_eq!(barrier_groups_units(2, 10, false), 1);
+        assert_eq!(barrier_groups_units(4, 100, false), 1);
+        assert_eq!(legacy_barrier_units(12, true), 12);
+        assert_eq!(legacy_barrier_units(12, false), 1);
+        assert_eq!(begin_query_units(true), 2);
+        assert_eq!(begin_query_units(false), 1);
+    }
+
+    #[test]
+    fn cut_histogram_buckets_cover_safety_margin_and_cap() {
+        assert_eq!(histogram_bucket(0), 0);
+        assert_eq!(histogram_bucket(1), 1);
+        assert_eq!(histogram_bucket(32), 1);
+        assert_eq!(histogram_bucket(33), 2);
+        assert_eq!(histogram_bucket(64), 2);
+        assert_eq!(histogram_bucket(65), 3);
+        assert_eq!(histogram_bucket(96), 3);
+        assert_eq!(histogram_bucket(97), 4);
+        assert_eq!(histogram_bucket(128), 4);
+        assert_eq!(histogram_bucket(129), 5);
+        assert_eq!(histogram_bucket(168), 5);
+        assert_eq!(histogram_bucket(169), 6);
+        assert_eq!(histogram_bucket(192), 6);
+        assert_eq!(histogram_bucket(193), 7);
     }
 }

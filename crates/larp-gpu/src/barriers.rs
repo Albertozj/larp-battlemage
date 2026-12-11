@@ -1343,6 +1343,31 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// Counts total barrier records across `count` title `D3D12_BARRIER_GROUP`s
+/// for command-list budget accounting (`crate::list::barrier_groups`).
+/// Uses the same bounds and null guards as [`read`]; a null/malformed group
+/// still counts as at least 1 (fallback `FULL` barrier).
+pub(crate) fn group_barrier_count(count: u32, groups: *const u8) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    if groups.is_null() || count > MOST_GROUPS {
+        return count.min(MOST_GROUPS);
+    }
+    // SAFETY: the title passes `count` groups (`count <= MOST_GROUPS`).
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    let mut total: u32 = 0;
+    for group in groups {
+        let n = if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            1
+        } else {
+            group.count
+        };
+        total = total.saturating_add(n);
+    }
+    total
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -2345,5 +2370,40 @@ mod tests {
         record_textures(&list, &[back_undef]);
 
         unsafe { list.Close() }.expect("D3D12 list.Close() failed after narrow copy_dest barriers");
+    }
+
+    #[test]
+    fn group_barrier_count_handles_zero_null_valid_and_malformed() {
+        assert_eq!(group_barrier_count(0, std::ptr::null()), 0);
+        assert_eq!(group_barrier_count(3, std::ptr::null()), 3);
+
+        let dummy_records = [0u8; 64];
+        let groups = [
+            Group {
+                kind: GROUP_BUFFER,
+                count: 3,
+                records: dummy_records.as_ptr(),
+            },
+            Group {
+                kind: GROUP_TEXTURE,
+                count: 7,
+                records: dummy_records.as_ptr(),
+            },
+        ];
+        assert_eq!(group_barrier_count(2, groups.as_ptr().cast()), 10);
+
+        let malformed = [
+            Group {
+                kind: GROUP_BUFFER,
+                count: 5,
+                records: std::ptr::null(),
+            },
+            Group {
+                kind: GROUP_TEXTURE,
+                count: 4,
+                records: dummy_records.as_ptr(),
+            },
+        ];
+        assert_eq!(group_barrier_count(2, malformed.as_ptr().cast()), 5);
     }
 }
