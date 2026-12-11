@@ -57,19 +57,36 @@ fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.len())
 }
 
-fn count_blobs(blobs_dir: &Path) -> usize {
+fn count_blobs_in_dir(blobs_dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(blobs_dir) else {
         return 0;
     };
     let mut total = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            if let Ok(sub) = std::fs::read_dir(&path) {
-                total += sub.flatten().filter(|e| e.path().is_file()).count();
-            }
-        } else if path.is_file() {
-            total += 1;
+        if path.is_dir()
+            && let Ok(sub) = std::fs::read_dir(&path)
+        {
+            total += sub.flatten().filter(|e| e.path().is_file()).count();
+        }
+    }
+    total
+}
+
+fn count_blobs(pipelines_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(pipelines_dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if (name == "blobs" || name.starts_with("blobs-"))
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            total += count_blobs_in_dir(&entry.path());
         }
     }
     total
@@ -89,9 +106,8 @@ fn run_supervisor(
     let pipelines_dir = cfg.cache_subdir("pipelines")?;
     let inflight_path = pipelines_dir.join("intel-inflight.txt");
     let quarantine_path = pipelines_dir.join("intel-quarantine.txt");
-    let blobs_dir = pipelines_dir.join("blobs");
     let exe = std::env::current_exe().context("locating current larp.exe")?;
-    let initial_blobs = count_blobs(&blobs_dir);
+    let initial_blobs = count_blobs(&pipelines_dir);
 
     eprintln!(
         "warm supervisor: cache={} initial_blobs={} timeout={}s max_restarts={}",
@@ -108,7 +124,7 @@ fn run_supervisor(
     let mut stalled = 0usize;
     for attempt in 1..=max_restarts.max(1) {
         let before_q = file_len(&quarantine_path);
-        let before_blobs = count_blobs(&blobs_dir);
+        let before_blobs = count_blobs(&pipelines_dir);
 
         let mut cmd = Command::new(&exe);
         cmd.arg("warm").arg("--worker");
@@ -153,7 +169,7 @@ fn run_supervisor(
         };
 
         if status.success() {
-            let final_blobs = count_blobs(&blobs_dir);
+            let final_blobs = count_blobs(&pipelines_dir);
             let elapsed = began.elapsed().as_secs_f64();
             println!(
                 "warm complete: restarts={} elapsed={:.1}s blobs={} (+{})",
@@ -178,7 +194,7 @@ fn run_supervisor(
 
         let had_inflight = inflight_path.is_file();
         let after_q = file_len(&quarantine_path);
-        let after_blobs = count_blobs(&blobs_dir);
+        let after_blobs = count_blobs(&pipelines_dir);
         if had_inflight || after_q > before_q || after_blobs > before_blobs {
             stalled = 0;
         } else {
