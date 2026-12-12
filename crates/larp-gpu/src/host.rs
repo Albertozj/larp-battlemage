@@ -15976,7 +15976,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
-            crate::mesh_rest::line(frames);
+            crate::mesh_rest::line(line_frames.max(1.0));
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
