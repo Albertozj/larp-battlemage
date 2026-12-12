@@ -12880,6 +12880,27 @@ impl HostList {
         Some(layout)
     }
 
+    /// If this host list's own barrier entries name `copy`, returns
+    /// `Some(Some(layout))` when the latest entry left the whole texture in
+    /// `layout`, `Some(None)` when the latest entry named only a subresource
+    /// range, or `None` when no entry in this host list named `copy`.
+    pub(crate) fn whole_layout_entry(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Option<Option<u32>> {
+        let mut result = None;
+        for (held, sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if std::sync::Arc::ptr_eq(held, copy) {
+                result = Some(if sub[1] == 0 && sub[0] == u32::MAX {
+                    Some(*stated)
+                } else {
+                    None
+                });
+            }
+        }
+        result
+    }
+
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting

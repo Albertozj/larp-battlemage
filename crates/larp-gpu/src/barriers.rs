@@ -117,6 +117,7 @@ pub(crate) const ACCESS_COMMON: u32 = 0;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
@@ -148,6 +149,7 @@ const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
 const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
+const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
@@ -170,6 +172,7 @@ const _: () = {
     assert!(ACCESS_RENDER_TARGET == D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32);
     assert!(ACCESS_UNORDERED_ACCESS == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
     assert!(ACCESS_DEPTH_STENCIL_WRITE == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32);
+    assert!(ACCESS_DEPTH_STENCIL_READ == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32);
     assert!(ACCESS_SHADER_RESOURCE == D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
     assert!(ACCESS_INDIRECT_ARGUMENT == D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32);
     assert!(ACCESS_COPY_DEST == D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32);
@@ -196,6 +199,7 @@ const _: () = {
     assert!(LAYOUT_DIRECT_UNORDERED_ACCESS == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32);
     assert!(LAYOUT_DIRECT_SHADER_RESOURCE == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32);
     assert!(LAYOUT_DIRECT_COPY_SOURCE == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32);
+    assert!(LAYOUT_DIRECT_COPY_DEST == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST.0 as u32);
 
     assert!(RESOURCE_FLAG_ALLOW_DEPTH_STENCIL == D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32);
     assert!(RESOURCE_FLAG_DENY_SHADER_RESOURCE == D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32);
@@ -372,7 +376,7 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
@@ -551,6 +555,68 @@ pub(crate) fn bracket_copy_dest(
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
     (there, back)
+}
+
+/// Narrow `(Sync, Access)` compatible with `layout` when bracketing a
+/// title `CopyResource` inside a title list. Uses scoped depth-stencil
+/// sync/access for depth layouts instead of `(SYNC_ALL, ACCESS_COMMON)`.
+fn copy_bracket_layout_sync_access(layout: u32, generic_read_fallback: bool) -> (u32, u32) {
+    match layout {
+        LAYOUT_DEPTH_STENCIL_WRITE => (
+            SYNC_DEPTH_STENCIL,
+            ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+        ),
+        LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+        _ => copy_dest_layout_sync_access(layout, generic_read_fallback),
+    }
+}
+
+fn around_copy_raw(
+    resource: *mut core::ffi::c_void,
+    layout: u32,
+    access: u32,
+    generic_read_fallback: bool,
+) -> [Texture; 2] {
+    let to = match access {
+        ACCESS_COPY_DEST => LAYOUT_COPY_DEST,
+        ACCESS_COPY_SOURCE => LAYOUT_COPY_SOURCE,
+        _ => unreachable!("around_copy_raw expects ACCESS_COPY_DEST or ACCESS_COPY_SOURCE"),
+    };
+    let (sync, held) = copy_bracket_layout_sync_access(layout, generic_read_fallback);
+    [
+        Texture {
+            sync: [sync, SYNC_COPY],
+            access: [held, access],
+            layout: [layout, to],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COPY, sync],
+            access: [access, held],
+            layout: [to, layout],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+    ]
+}
+
+/// Two symmetric Enhanced Barriers bracketing `WHOLE` of `texture` from
+/// `layout` into `LAYOUT_COPY_DEST` / `LAYOUT_COPY_SOURCE` and back.
+pub(crate) fn around_copy(
+    texture: &crate::resource::HostTexture,
+    layout: u32,
+    access: u32,
+) -> [Texture; 2] {
+    let fb = if matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
+        generic_read_needs_fallback(texture)
+    } else {
+        false
+    };
+    around_copy_raw(texture.texture.as_raw(), layout, access, fb)
 }
 
 /// Diagnostics (the pass recorder's and the capture's copies inside a
@@ -1578,6 +1644,61 @@ fn stated(list: &HostList, read: &Read) {
     }
 }
 
+/// Diagnostics: temporarily marks `entries` `(resource, layout)` in
+/// `Marks::stated` while `f` runs (for layer-bracketed title commands such
+/// as `copy_resource`), restoring each resource's prior entry afterward.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn with_bracketed_layout<R>(
+    list: &HostList,
+    entries: &[(usize, u32)],
+    f: impl FnOnce() -> R,
+) -> R {
+    if entries.is_empty() {
+        return f();
+    }
+    let saved: Vec<(usize, Option<Option<u32>>)> = {
+        let mut marks = marks(list);
+        entries
+            .iter()
+            .map(|&(res, layout)| {
+                let prev = marks.stated.insert(res, Some(layout));
+                (res, prev)
+            })
+            .collect()
+    };
+    let out = f();
+    let mut marks = marks(list);
+    for (res, prev) in saved {
+        match prev {
+            Some(v) => {
+                marks.stated.insert(res, v);
+            }
+            None => {
+                marks.stated.remove(&res);
+            }
+        }
+    }
+    out
+}
+
+/// Diagnostics: last layout stated by title barriers in this host list for
+/// `resource` (`None` if no barrier in this list named it; `Some(None)` if
+/// ranged; `Some(Some(layout))` if whole).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stated_in_list(list: &HostList, resource: usize) -> Option<Option<u32>> {
+    marks(list).stated.get(&resource).copied()
+}
+
+/// Diagnostics: whether host `layout` holds legacy state `wanted`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn layout_holds_state(layout: u32, wanted: u32) -> bool {
+    if wanted == 0 {
+        matches!(layout, 0 | 18)
+    } else {
+        layout_holds(layout) & wanted == wanted
+    }
+}
+
 /// The host states a texture in layout `layout` (a `D3D12_BARRIER_LAYOUT`)
 /// may be used in, by the enhanced barriers specification's table of the
 /// accesses each layout is compatible with: shader reads 0x40 | 0x80, depth
@@ -2521,5 +2642,37 @@ mod tests {
         record_textures(&list, &[back_undef]);
 
         unsafe { list.Close() }.expect("D3D12 list.Close() failed after narrow copy_dest barriers");
+    }
+
+    #[test]
+    fn copy_bracket_depth_stencil_is_narrow_and_symmetric() {
+        assert!(!holds(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_COPY_DEST));
+        assert!(!holds(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_COPY_SOURCE));
+
+        for (access, target_layout) in [
+            (ACCESS_COPY_DEST, LAYOUT_COPY_DEST),
+            (ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE),
+        ] {
+            let [to_copy, back] = around_copy_raw(core::ptr::null_mut(), LAYOUT_DEPTH_STENCIL_WRITE, access, false);
+            assert_eq!(to_copy.sync, [SYNC_DEPTH_STENCIL, SYNC_COPY]);
+            assert_eq!(to_copy.access, [ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, access]);
+            assert_eq!(to_copy.layout, [LAYOUT_DEPTH_STENCIL_WRITE, target_layout]);
+            assert_eq!(to_copy.sub, WHOLE);
+            assert_eq!(to_copy.flags, 0);
+            assert_ne!(to_copy.sync[0], SYNC_ALL);
+            assert_ne!(to_copy.access[0], ACCESS_COMMON);
+
+            assert_eq!(back.sync, [SYNC_COPY, SYNC_DEPTH_STENCIL]);
+            assert_eq!(back.access, [access, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ]);
+            assert_eq!(back.layout, [target_layout, LAYOUT_DEPTH_STENCIL_WRITE]);
+            assert_eq!(back.sub, WHOLE);
+            assert_eq!(back.flags, 0);
+        }
+
+        let [to_read, back_read] = around_copy_raw(core::ptr::null_mut(), LAYOUT_DEPTH_STENCIL_READ, ACCESS_COPY_DEST, false);
+        assert_eq!(to_read.sync, [SYNC_DEPTH_STENCIL, SYNC_COPY]);
+        assert_eq!(to_read.access, [ACCESS_DEPTH_STENCIL_READ, ACCESS_COPY_DEST]);
+        assert_eq!(back_read.sync, [SYNC_COPY, SYNC_DEPTH_STENCIL]);
+        assert_eq!(back_read.access, [ACCESS_COPY_DEST, ACCESS_DEPTH_STENCIL_READ]);
     }
 }

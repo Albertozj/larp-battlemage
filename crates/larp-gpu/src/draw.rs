@@ -3317,7 +3317,7 @@ impl State {
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
-        self.targets_used(list);
+        self.targets_used(list, p);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -3411,15 +3411,55 @@ impl State {
         true
     }
 
+    #[inline]
+    const fn depth_pso_accounting_enabled_for(is_intel: bool, enhanced_barriers_supported: bool) -> bool {
+        is_intel && enhanced_barriers_supported
+    }
+
+    #[inline]
+    fn depth_pso_accounting_enabled() -> bool {
+        Self::depth_pso_accounting_enabled_for(
+            crate::host::is_intel(),
+            crate::host::enhanced_barriers_supported(),
+        )
+    }
+
+    fn effective_depth_state(
+        depth: usize,
+        has_depth: bool,
+        depth_writes: bool,
+        depth_state: u32,
+        account_read_only_pso: bool,
+    ) -> u32 {
+        if depth == 0 {
+            0
+        } else if !account_read_only_pso {
+            depth_state
+        } else if !has_depth {
+            0
+        } else if !depth_writes && depth_state == DEPTH_WRITE {
+            DEPTH_READ
+        } else {
+            depth_state
+        }
+    }
+
     /// The render targets and the depth texture noted as the draw uses
     /// them (`HostList::uses`: the title's barriers have them in the
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
-    fn targets_used(&mut self, list: &HostList) {
+    fn targets_used(&mut self, list: &HostList, p: &HostPipeline) {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
-        let depth_state = if self.depth == 0 { 0 } else { self.depth_state };
+        let account_read_only_pso = Self::depth_pso_accounting_enabled();
+        let depth_state = Self::effective_depth_state(
+            self.depth,
+            p.has_depth,
+            p.depth_writes,
+            self.depth_state,
+            account_read_only_pso,
+        );
         if self.targets_noted == Some((list.uses_key(), depth_state)) {
             #[cfg(feature = "diagnostics")]
             {
@@ -3431,7 +3471,30 @@ impl State {
         for &t in &self.targets {
             crate::list::uses(list, t as This, RENDER_TARGET);
         }
-        if self.depth != 0 {
+        if depth_state != 0 {
+            #[cfg(feature = "diagnostics")]
+            if account_read_only_pso
+                && let Some(Some(layout)) = crate::barriers::stated_in_list(list, self.depth)
+                && !crate::barriers::layout_holds_state(layout, depth_state)
+            {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    let dsv_desc = self.depth_view.and_then(|r| r.depth_desc());
+                    let tex_fmt = crate::resource::host_resource(self.depth as This)
+                        .map(|t| unsafe { t.GetDesc() }.Format.0);
+                    tracing::warn!(
+                        texture = format_args!("{:#x}", self.depth),
+                        layout,
+                        depth_state = format_args!("{depth_state:#x}"),
+                        dsv_format = ?dsv_desc.map(|d| d.Format.0),
+                        dsv_flags = ?dsv_desc.map(|d| d.Flags.0),
+                        tex_format = ?tex_fmt,
+                        pso_state = %p.state,
+                        pipeline = %p.name,
+                        "draw depth layout mismatch (first 8)"
+                    );
+                }
+            }
             crate::list::uses(list, self.depth as This, depth_state);
         }
         self.targets_noted = Some((list.uses_key(), depth_state));
@@ -3449,7 +3512,7 @@ impl State {
             .targets
             .iter()
             .map(|&t| (t, target_state))
-            .chain((self.depth != 0).then_some((self.depth, depth_state)));
+            .chain((self.depth != 0 && depth_state != 0).then_some((self.depth, depth_state)));
         for (t, state) in wanted {
             let Some(copy) = crate::resource::host_copy_made(t as This) else { continue };
             drawstat::add(drawstat::TARGETS_COMPARED, 1);
@@ -7624,13 +7687,25 @@ fn lasts_of(steady: Option<Steady>) -> Lasts {
     steady.map_or(Lasts::Counts, Steady::lasts)
 }
 
+fn depth_state_for(format: i32, flags: i32) -> u32 {
+    // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
+    const ONE_PLANE: [i32; 2] = [55, 40];
+    let mut needed = D3D12_DSV_FLAG_READ_ONLY_DEPTH.0;
+    if !ONE_PLANE.contains(&format) {
+        needed |= D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
+    }
+    if flags & needed == needed {
+        DEPTH_READ
+    } else {
+        DEPTH_WRITE
+    }
+}
+
 /// What a depth view does with its texture: `DEPTH_READ` if the view
 /// writes no plane the format has (the title's read-only flags, with
 /// which the host view is made), else `DEPTH_WRITE`
 /// (`State::targets_used` notes each).
 fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
-    // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
-    const ONE_PLANE: [i32; 2] = [55, 40];
     let Some(desc) = desc else {
         return DEPTH_WRITE;
     };
@@ -7640,15 +7715,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     } else {
         desc.Format.0
     };
-    let mut needed = D3D12_DSV_FLAG_READ_ONLY_DEPTH.0;
-    if !ONE_PLANE.contains(&format) {
-        needed |= D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
-    }
-    if desc.Flags.0 & needed == needed {
-        DEPTH_READ
-    } else {
-        DEPTH_WRITE
-    }
+    depth_state_for(format, desc.Flags.0)
 }
 
 /// `staged`: the staged view the list took for `view`. What its making
@@ -8447,6 +8514,51 @@ mod tests {
             opt_dt.as_secs_f64() * 1e6,
             opt_dt.as_secs_f64() * 1e9 / ITERS as f64,
         );
+    }
+
+    #[test]
+    fn depth_state_for_handles_one_and_two_plane_formats() {
+        const RO_DEPTH: i32 = D3D12_DSV_FLAG_READ_ONLY_DEPTH.0;
+        const RO_STENCIL: i32 = D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
+        const RO_BOTH: i32 = RO_DEPTH | RO_STENCIL;
+
+        for one_plane in [55, 40] {
+            assert_eq!(depth_state_for(one_plane, 0), DEPTH_WRITE);
+            assert_eq!(depth_state_for(one_plane, RO_DEPTH), DEPTH_READ);
+            assert_eq!(depth_state_for(one_plane, RO_STENCIL), DEPTH_WRITE);
+            assert_eq!(depth_state_for(one_plane, RO_BOTH), DEPTH_READ);
+        }
+
+        for two_plane in [45, 20] {
+            assert_eq!(depth_state_for(two_plane, 0), DEPTH_WRITE);
+            assert_eq!(depth_state_for(two_plane, RO_DEPTH), DEPTH_WRITE);
+            assert_eq!(depth_state_for(two_plane, RO_STENCIL), DEPTH_WRITE);
+            assert_eq!(depth_state_for(two_plane, RO_BOTH), DEPTH_READ);
+        }
+    }
+
+    #[test]
+    fn effective_depth_state_downgrades_read_only_pso() {
+        assert_eq!(State::effective_depth_state(0, true, true, DEPTH_WRITE, true), 0);
+        assert_eq!(State::effective_depth_state(0x100, false, true, DEPTH_WRITE, true), 0);
+        assert_eq!(State::effective_depth_state(0x100, true, true, DEPTH_WRITE, true), DEPTH_WRITE);
+        assert_eq!(State::effective_depth_state(0x100, true, true, DEPTH_READ, true), DEPTH_READ);
+        assert_eq!(State::effective_depth_state(0x100, true, false, DEPTH_WRITE, true), DEPTH_READ);
+        assert_eq!(State::effective_depth_state(0x100, true, false, DEPTH_READ, true), DEPTH_READ);
+    }
+
+    #[test]
+    fn effective_depth_state_preserves_legacy_behavior_when_gated_off() {
+        assert!(!State::depth_pso_accounting_enabled_for(false, false));
+        assert!(!State::depth_pso_accounting_enabled_for(false, true));
+        assert!(!State::depth_pso_accounting_enabled_for(true, false));
+        assert!(State::depth_pso_accounting_enabled_for(true, true));
+
+        // Non-Intel / !enhanced_barriers_supported preserves verbatim 64ee528d behavior.
+        assert_eq!(State::effective_depth_state(0, true, true, DEPTH_WRITE, false), 0);
+        assert_eq!(State::effective_depth_state(0x100, false, false, DEPTH_WRITE, false), DEPTH_WRITE);
+        assert_eq!(State::effective_depth_state(0x100, true, false, DEPTH_WRITE, false), DEPTH_WRITE);
+        assert_eq!(State::effective_depth_state(0x100, false, false, DEPTH_READ, false), DEPTH_READ);
     }
 }
 
