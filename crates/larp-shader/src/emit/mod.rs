@@ -533,29 +533,43 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 ///
 /// On Intel Arc cards under Windows (a B580 in the report, #2246) Intel's compiler
 /// (`igc-default64.dll`) read a null pointer in `CreatePipelineState` of mesh and pixel
-/// pipelines, and the process ended while the pipelines were made; with every program in the
-/// other form (`LARP_NO_LIVE_QUADS=all`, set by hand) all 22,867 pipelines were made. So an
-/// Intel host under Windows takes them by default as an AMD one does.
+/// pipelines, and the process ended while the pipelines were made; depth-only pixel programs
+/// (`OSG1 == 0`) are the ones that need the kill-leaves form on Intel (`depth_only`), while
+/// color-output pixel programs keep live quads so derivatives on alpha-tested surfaces stay
+/// intact.
 ///
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on an AMD or Intel host under Windows, none
-    /// on another (nor under Wine, [`live_quads_host`]).
+    /// Not set, or not readable: every such program on an AMD host under Windows, depth-only
+    /// (`OSG1 == 0`) on an Intel host under Windows, none on another (nor under Wine,
+    /// [`live_quads_host`]).
     ByHost,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
     /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
     All,
+    /// `depth_only`, `depth`: pixel programs with zero output signature elements (`OSG1 == 0`).
+    DepthOnly,
     /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
 }
 
-/// The words for every program and for none, as `LARP_NO_LIVE_QUADS` takes them (case aside).
+/// Whether `c` has zero output signature elements (`OSG1 == 0`, or no `OSG1` part).
+fn is_depth_only_ps(c: &Container) -> bool {
+    c.part(FourCC::OSG1)
+        .and_then(|p| crate::dxbc::u32_at(p.data, 0).ok())
+        .unwrap_or(0)
+        == 0
+}
+
+/// The words for every program, for none, and for depth-only programs, as `LARP_NO_LIVE_QUADS`
+/// takes them (case aside).
 const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+const NO_LIVE_QUADS_DEPTH_ONLY: [&str; 2] = ["depth_only", "depth"];
 
 #[cfg(test)]
 fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
@@ -575,6 +589,9 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     }
     if NO_LIVE_QUADS_ALL.contains(&word.as_str()) {
         return (NoLiveQuads::All, Vec::new());
+    }
+    if NO_LIVE_QUADS_DEPTH_ONLY.contains(&word.as_str()) {
+        return (NoLiveQuads::DepthOnly, Vec::new());
     }
     let hash = |h: &str| {
         let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
@@ -604,26 +621,46 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
     (asked, unread)
 }
 
+/// What [`NoLiveQuads::ByHost`] resolves to on a host ([`live_quads_host`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveQuadsHost {
+    /// NVIDIA, unknown, or any card under Wine: takes no program.
+    Off,
+    /// AMD under Windows: takes every such program (`all`).
+    All,
+    /// Intel under Windows: takes depth-only pixel programs (`depth_only`).
+    DepthOnly,
+}
+
 impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
-    /// `host`: whether the host is one [`NoLiveQuads::ByHost`] takes programs on
-    /// ([`live_quads_host`]).
-    fn takes(&self, host: bool, hash: u64) -> bool {
+    /// `host`: what [`NoLiveQuads::ByHost`] resolves to on this host ([`live_quads_host`]).
+    fn takes(&self, host: LiveQuadsHost, hash: u64, depth_only: bool) -> bool {
         match self {
-            NoLiveQuads::ByHost => host,
+            NoLiveQuads::ByHost => match host {
+                LiveQuadsHost::Off => false,
+                LiveQuadsHost::All => true,
+                LiveQuadsHost::DepthOnly => depth_only,
+            },
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
+            NoLiveQuads::DepthOnly => depth_only,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
     /// What the translation cache keys: nothing when no program is taken, so the keys of
     /// the hosts and runs it changes nothing for stay as they were.
-    fn key(&self, host: bool) -> Option<String> {
+    fn key(&self, host: LiveQuadsHost) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => match host {
+                LiveQuadsHost::Off => None,
+                LiveQuadsHost::All => Some("all".to_owned()),
+                LiveQuadsHost::DepthOnly => Some("depth_only".to_owned()),
+            },
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
+            NoLiveQuads::DepthOnly => Some("depth_only".to_owned()),
             NoLiveQuads::Named(named) => {
                 Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
             }
@@ -647,26 +684,36 @@ pub fn no_live_quads_unread() -> &'static [String] {
 }
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
-/// cache's key and the log: `all`, a list of hashes, or nothing. The host's vendor is read
-/// at each call (`set_host_amd` and `set_host_intel`, when the host device is made), not kept.
+/// cache's key and the log: `all`, `depth_only`, a list of hashes, or nothing. The host's
+/// vendor is read at each call (`set_host_amd` and `set_host_intel`, when the host device is
+/// made), not kept.
 pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
 }
 
-/// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD or an Intel card, under Windows
-/// only. The device losses it avoids were AMD's Windows driver's (`amdxc64`) and the compiler
-/// crash Intel's (`igc-default64`, #2246); under Wine the programs go to vkd3d-proton and
-/// RADV/ACO or ANV, which run the first form, and the other form there gives the quad partners
-/// of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT under
+/// What [`NoLiveQuads::ByHost`] resolves to on this host: `all` on an AMD card under Windows,
+/// `depth_only` on an Intel card under Windows, and off on another vendor or under Wine. The
+/// device losses it avoids were AMD's Windows driver's (`amdxc64`) and the compiler crash
+/// Intel's (`igc-default64`, #2246); under Wine the programs go to vkd3d-proton and RADV/ACO
+/// or ANV, which run the first form, and the other form there gives the quad partners of
+/// killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT under
 /// Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
-fn live_quads_host() -> bool {
+fn live_quads_host() -> LiveQuadsHost {
     live_quads_host_for(lower::host_is_amd(), lower::host_is_intel(), on_wine())
 }
 
 /// [`live_quads_host`] of a host: whether its card is AMD's, whether Intel's, whether the
-/// process runs under Wine. Another vendor's host (NVIDIA) is never one.
-fn live_quads_host_for(amd: bool, intel: bool, wine: bool) -> bool {
-    (amd || intel) && !wine
+/// process runs under Wine. Another vendor's host (NVIDIA) is always [`LiveQuadsHost::Off`].
+fn live_quads_host_for(amd: bool, intel: bool, wine: bool) -> LiveQuadsHost {
+    if wine {
+        LiveQuadsHost::Off
+    } else if amd {
+        LiveQuadsHost::All
+    } else if intel {
+        LiveQuadsHost::DepthOnly
+    } else {
+        LiveQuadsHost::Off
+    }
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
@@ -689,7 +736,9 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+    if no_live_quads().takes(live_quads_host(), by_hash::hash(c), is_depth_only_ps(c))
+        && !structure::live_quad_sources(p).is_empty()
+    {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -1507,32 +1556,53 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, live_quads_host_for, parse_no_live_quads, read_no_live_quads};
+    use super::{
+        Container, FourCC, LiveQuadsHost, NoLiveQuads, is_depth_only_ps, live_quads_host_for,
+        parse_no_live_quads, read_no_live_quads,
+    };
+    use crate::dxbc::Part;
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
     #[test]
-    fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
+    fn unset_takes_every_program_on_amd_depth_only_on_intel_and_none_on_other() {
         for unset in [None, Some(""), Some("  ")] {
             let asked = parse_no_live_quads(unset);
             assert_eq!(asked, NoLiveQuads::ByHost);
-            assert!(asked.takes(true, A));
-            assert!(!asked.takes(false, A));
+            assert!(asked.takes(LiveQuadsHost::All, A, true));
+            assert!(asked.takes(LiveQuadsHost::All, A, false));
+            assert!(asked.takes(LiveQuadsHost::DepthOnly, A, true));
+            assert!(!asked.takes(LiveQuadsHost::DepthOnly, A, false));
+            assert!(!asked.takes(LiveQuadsHost::Off, A, true));
+            assert!(!asked.takes(LiveQuadsHost::Off, A, false));
         }
     }
 
     #[test]
-    fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
+    fn off_all_and_depth_only_overrides_work_whatever_the_host() {
+        let hosts = [LiveQuadsHost::Off, LiveQuadsHost::All, LiveQuadsHost::DepthOnly];
         for off in ["0", "off", "none", " OFF ", "false", "No"] {
             let asked = parse_no_live_quads(Some(off));
             assert_eq!(asked, NoLiveQuads::None, "{off:?}");
-            assert!(!asked.takes(true, A) && !asked.takes(false, A));
+            for host in hosts {
+                assert!(!asked.takes(host, A, true) && !asked.takes(host, A, false), "{off:?} {host:?}");
+            }
         }
         for all in ["1", "on", "all", "All", "true", " YES "] {
             let asked = parse_no_live_quads(Some(all));
             assert_eq!(asked, NoLiveQuads::All, "{all:?}");
-            assert!(asked.takes(true, A) && asked.takes(false, A));
+            for host in hosts {
+                assert!(asked.takes(host, A, true) && asked.takes(host, A, false), "{all:?} {host:?}");
+            }
+        }
+        for depth in ["depth_only", "depth", " DEPTH_ONLY ", "Depth"] {
+            let asked = parse_no_live_quads(Some(depth));
+            assert_eq!(asked, NoLiveQuads::DepthOnly, "{depth:?}");
+            for host in hosts {
+                assert!(asked.takes(host, A, true), "{depth:?} {host:?}");
+                assert!(!asked.takes(host, A, false), "{depth:?} {host:?}");
+            }
         }
     }
 
@@ -1540,9 +1610,11 @@ mod no_live_quads_tests {
     fn a_list_takes_the_programs_it_names_only_on_any_host() {
         let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
         assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
-        for amd in [false, true] {
-            assert!(asked.takes(amd, A) && asked.takes(amd, B));
-            assert!(!asked.takes(amd, A + 1));
+        for host in [LiveQuadsHost::Off, LiveQuadsHost::All, LiveQuadsHost::DepthOnly] {
+            for depth_only in [false, true] {
+                assert!(asked.takes(host, A, depth_only) && asked.takes(host, B, depth_only));
+                assert!(!asked.takes(host, A + 1, depth_only));
+            }
         }
     }
 
@@ -1568,7 +1640,9 @@ mod no_live_quads_tests {
         for all in ["all,c10e7d95d8266d2a", "c10e7d95d8266d2a, ALL", "yes,0x43fc2af1f70920f1", "all,xyz"] {
             let asked = parse_no_live_quads(Some(all));
             assert_eq!(asked, NoLiveQuads::All, "{all:?}");
-            assert!(asked.takes(false, A) && asked.takes(true, B));
+            for host in [LiveQuadsHost::Off, LiveQuadsHost::All, LiveQuadsHost::DepthOnly] {
+                assert!(asked.takes(host, A, false) && asked.takes(host, B, true));
+            }
         }
     }
 
@@ -1579,7 +1653,7 @@ mod no_live_quads_tests {
         assert_eq!(read("all,Junk"), ["Junk"]);
         assert_eq!(read("0,c10e7d95d8266d2a"), ["0"]);
         // A word, a list of hashes or nothing leaves nothing unread.
-        for read_all in ["", "0", "true", "all,c10e7d95d8266d2a", "0xc10e7d95d8266d2a,", ","] {
+        for read_all in ["", "0", "true", "depth_only", "depth", "all,c10e7d95d8266d2a", "0xc10e7d95d8266d2a,", ","] {
             assert!(read(read_all).is_empty(), "{read_all:?}");
         }
         assert!(read_no_live_quads(None).1.is_empty());
@@ -1590,105 +1664,170 @@ mod no_live_quads_tests {
     /// one it changes something for is never served the other form's.
     #[test]
     fn the_cache_key_differs_exactly_where_the_translations_do() {
-        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
-        // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
-        assert_eq!(key(None, false), None);
-        assert_eq!(key(Some("0"), false), None);
-        assert_eq!(key(Some("0"), true), None);
-        // An AMD host's default is `all`, and is keyed as `all` asked for is.
-        assert_eq!(key(None, true).as_deref(), Some("all"));
-        assert_eq!(key(Some("ALL"), false), key(None, true));
-        assert_eq!(key(Some("1"), true), key(None, true));
-        assert_eq!(key(Some("yes"), false), key(None, true));
-        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), key(None, true));
+        let key = |value: Option<&str>, host: LiveQuadsHost| parse_no_live_quads(value).key(host);
+        // As before the switch: NVIDIA/Wine with it unset or off, AMD/Intel with it off.
+        assert_eq!(key(None, LiveQuadsHost::Off), None);
+        assert_eq!(key(Some("0"), LiveQuadsHost::Off), None);
+        assert_eq!(key(Some("0"), LiveQuadsHost::All), None);
+        assert_eq!(key(Some("0"), LiveQuadsHost::DepthOnly), None);
+        // An AMD Windows host's default is `all`, and is keyed as `all` asked for is.
+        assert_eq!(key(None, LiveQuadsHost::All).as_deref(), Some("all"));
+        assert_eq!(key(Some("ALL"), LiveQuadsHost::Off), key(None, LiveQuadsHost::All));
+        assert_eq!(key(Some("1"), LiveQuadsHost::All), key(None, LiveQuadsHost::All));
+        assert_eq!(key(Some("yes"), LiveQuadsHost::Off), key(None, LiveQuadsHost::All));
+        assert_eq!(key(Some("all,c10e7d95d8266d2a"), LiveQuadsHost::Off), key(None, LiveQuadsHost::All));
+        // An Intel Windows host's default is `depth_only`, distinct from `all`.
+        assert_eq!(key(None, LiveQuadsHost::DepthOnly).as_deref(), Some("depth_only"));
+        assert_eq!(key(Some("depth_only"), LiveQuadsHost::Off), key(None, LiveQuadsHost::DepthOnly));
+        assert_eq!(key(Some("depth"), LiveQuadsHost::All), key(None, LiveQuadsHost::DepthOnly));
+        assert_ne!(key(None, LiveQuadsHost::DepthOnly), key(Some("all"), LiveQuadsHost::DepthOnly));
         // A list is keyed by its programs, however it is written.
-        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
+        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), LiveQuadsHost::All);
         assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
-        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
-        assert_eq!(key(Some("0x43fc2af1f70920f1,0XC10E7D95D8266D2A"), false), list);
-        assert_ne!(list, key(Some("all"), true));
-        assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
+        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), LiveQuadsHost::Off), list);
+        assert_eq!(key(Some("0x43fc2af1f70920f1,0XC10E7D95D8266D2A"), LiveQuadsHost::Off), list);
+        assert_ne!(list, key(Some("all"), LiveQuadsHost::All));
+        assert_ne!(list, key(Some("depth_only"), LiveQuadsHost::DepthOnly));
+        assert_ne!(key(Some("c10e7d95d8266d2a"), LiveQuadsHost::All), list);
         // What is keyed takes programs, and what is not keyed takes none.
-        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
-            for amd in [false, true] {
+        for value in [None, Some("0"), Some("all"), Some("depth_only"), Some("c10e7d95d8266d2a"), Some("junk")] {
+            for host in [LiveQuadsHost::Off, LiveQuadsHost::All, LiveQuadsHost::DepthOnly] {
                 let asked = parse_no_live_quads(value);
-                let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
-                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
+                let takes_some = asked.takes(host, A, true)
+                    || asked.takes(host, A, false)
+                    || asked.takes(host, B, true)
+                    || asked.takes(host, B, false);
+                assert_eq!(asked.key(host).is_some(), takes_some, "{value:?} host={host:?}");
             }
         }
     }
 
-    /// The default by vendor: AMD and Intel cards under Windows take every such program, any
-    /// other card (NVIDIA: neither flag set) and every card under Wine take none.
+    /// The default by vendor: AMD under Windows takes every such program (`all`), Intel under
+    /// Windows takes depth-only pixel programs (`depth_only`), and any other card (NVIDIA) or
+    /// any card under Wine takes none.
     #[test]
-    fn the_default_takes_programs_on_amd_and_intel_under_windows_only() {
-        // (amd, intel, wine, taken)
+    fn the_default_splits_by_vendor_and_wine() {
+        // (amd, intel, wine, expected_host, takes_depth, takes_color, expected_key)
         let hosts = [
-            (false, false, false, false), // NVIDIA or unknown, Windows
-            (false, false, true, false),  // NVIDIA or unknown, Wine
-            (true, false, false, true),   // AMD, Windows
-            (true, false, true, false),   // AMD, Wine
-            (false, true, false, true),   // Intel, Windows
-            (false, true, true, false),   // Intel, Wine
+            (false, false, false, LiveQuadsHost::Off, false, false, None),             // NVIDIA or unknown, Windows
+            (false, false, true, LiveQuadsHost::Off, false, false, None),              // NVIDIA or unknown, Wine
+            (true, false, false, LiveQuadsHost::All, true, true, Some("all")),         // AMD, Windows
+            (true, false, true, LiveQuadsHost::Off, false, false, None),               // AMD, Wine
+            (false, true, false, LiveQuadsHost::DepthOnly, true, false, Some("depth_only")), // Intel, Windows
+            (false, true, true, LiveQuadsHost::Off, false, false, None),               // Intel, Wine
         ];
-        for (amd, intel, wine, taken) in hosts {
+        for (amd, intel, wine, expected_host, takes_depth, takes_color, expected_key) in hosts {
             let host = live_quads_host_for(amd, intel, wine);
-            assert_eq!(host, taken, "amd={amd} intel={intel} wine={wine}");
+            assert_eq!(host, expected_host, "amd={amd} intel={intel} wine={wine}");
             let unset = parse_no_live_quads(None);
             assert_eq!(unset, NoLiveQuads::ByHost);
-            assert_eq!(unset.takes(host, A), taken, "amd={amd} intel={intel} wine={wine}");
-            assert_eq!(unset.key(host).as_deref(), taken.then_some("all"), "amd={amd} intel={intel} wine={wine}");
+            assert_eq!(unset.takes(host, A, true), takes_depth, "amd={amd} intel={intel} wine={wine}");
+            assert_eq!(unset.takes(host, A, false), takes_color, "amd={amd} intel={intel} wine={wine}");
+            assert_eq!(unset.key(host).as_deref(), expected_key, "amd={amd} intel={intel} wine={wine}");
         }
     }
 
-    /// An explicit value wins over the Intel default, as over the AMD one.
+    /// An explicit value wins over the Intel `depth_only` default, as over the AMD one.
     #[test]
     fn an_explicit_value_wins_on_an_intel_host() {
         let intel = live_quads_host_for(false, true, false);
-        assert!(intel);
+        assert_eq!(intel, LiveQuadsHost::DepthOnly);
         for off in ["0", "off", "none", "false", "no"] {
             let asked = parse_no_live_quads(Some(off));
-            assert!(!asked.takes(intel, A), "{off:?}");
+            assert!(!asked.takes(intel, A, true) && !asked.takes(intel, A, false), "{off:?}");
             assert_eq!(asked.key(intel), None, "{off:?}");
         }
+        let all = parse_no_live_quads(Some("all"));
+        assert!(all.takes(intel, A, true) && all.takes(intel, A, false));
+        assert_eq!(all.key(intel).as_deref(), Some("all"));
+        let depth = parse_no_live_quads(Some("depth_only"));
+        assert!(depth.takes(intel, A, true) && !depth.takes(intel, A, false));
+        assert_eq!(depth.key(intel).as_deref(), Some("depth_only"));
         let named = parse_no_live_quads(Some("c10e7d95d8266d2a"));
-        assert!(named.takes(intel, A) && !named.takes(intel, B));
+        assert!(named.takes(intel, A, false) && !named.takes(intel, B, true));
         assert_eq!(named.key(intel).as_deref(), Some("c10e7d95d8266d2a"));
-        assert_eq!(parse_no_live_quads(Some("all")).key(intel).as_deref(), Some("all"));
     }
 
-    /// What the translation cache is keyed with on a host that is not Intel's does not depend
-    /// on the Intel flag's existence: for every value, an NVIDIA host's and an AMD host's key
-    /// input is what it was when only AMD was asked (`amd && !wine`), and an Intel host's
-    /// default is keyed as an AMD host's is (`all`), so the two share translations.
+    /// Golden byte-identity check against `64ee528d`: for NVIDIA and AMD (both Windows and
+    /// Wine), every non-`depth_only` value produces the exact same `takes()` and `key()`
+    /// output as `64ee528d` (NVIDIA unset = `None`/off, AMD Win unset = `"all"`/all). Intel
+    /// under Windows takes depth-only PS and skips color-output PS.
     #[test]
-    fn the_key_of_a_host_that_is_not_intel_is_unchanged() {
-        let before = |amd: bool, wine: bool| amd && !wine;
+    fn golden_byte_identity_for_nvidia_and_amd_and_intel_split() {
+        let legacy_takes = |value: Option<&str>, amd: bool, wine: bool, hash: u64| -> bool {
+            let legacy_host = amd && !wine;
+            match parse_no_live_quads(value) {
+                NoLiveQuads::ByHost => legacy_host,
+                NoLiveQuads::None => false,
+                NoLiveQuads::All => true,
+                NoLiveQuads::DepthOnly => unreachable!(),
+                NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+            }
+        };
+        let legacy_key = |value: Option<&str>, amd: bool, wine: bool| -> Option<String> {
+            let legacy_host = amd && !wine;
+            match parse_no_live_quads(value) {
+                NoLiveQuads::ByHost => legacy_host.then(|| "all".to_owned()),
+                NoLiveQuads::None => None,
+                NoLiveQuads::All => Some("all".to_owned()),
+                NoLiveQuads::DepthOnly => unreachable!(),
+                NoLiveQuads::Named(named) => {
+                    Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+                }
+            }
+        };
         let values =
             [None, Some("0"), Some("1"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk"), Some("all,junk")];
         for value in values {
             let asked = parse_no_live_quads(value);
             for amd in [false, true] {
                 for wine in [false, true] {
-                    let now = live_quads_host_for(amd, false, wine);
-                    assert_eq!(now, before(amd, wine), "amd={amd} wine={wine}");
-                    assert_eq!(asked.key(now), asked.key(before(amd, wine)), "{value:?} amd={amd} wine={wine}");
+                    let host = live_quads_host_for(amd, false, wine);
+                    assert_eq!(
+                        asked.key(host),
+                        legacy_key(value, amd, wine),
+                        "{value:?} amd={amd} wine={wine}"
+                    );
                     for hash in [A, B] {
-                        assert_eq!(
-                            asked.takes(now, hash),
-                            asked.takes(before(amd, wine), hash),
-                            "{value:?} amd={amd} wine={wine}"
-                        );
+                        for depth_only in [false, true] {
+                            assert_eq!(
+                                asked.takes(host, hash, depth_only),
+                                legacy_takes(value, amd, wine, hash),
+                                "{value:?} amd={amd} wine={wine} depth_only={depth_only}"
+                            );
+                        }
                     }
                 }
             }
         }
-        // NVIDIA, Windows, unset: no key input at all, as before the switch existed.
+        // NVIDIA Windows unset: None; AMD Windows unset: "all"; Intel Windows unset: "depth_only".
         assert_eq!(parse_no_live_quads(None).key(live_quads_host_for(false, false, false)), None);
-        // Intel's default and AMD's are one key.
-        assert_eq!(
-            parse_no_live_quads(None).key(live_quads_host_for(false, true, false)),
-            parse_no_live_quads(None).key(live_quads_host_for(true, false, false)),
-        );
+        assert_eq!(parse_no_live_quads(None).key(live_quads_host_for(true, false, false)).as_deref(), Some("all"));
+        let intel = live_quads_host_for(false, true, false);
+        let unset = parse_no_live_quads(None);
+        assert_eq!(unset.key(intel).as_deref(), Some("depth_only"));
+        assert!(unset.takes(intel, A, true));
+        assert!(!unset.takes(intel, A, false));
+    }
+
+    #[test]
+    fn depth_only_ps_checks_osg1_element_count() {
+        fn make<'a>(parts: Vec<Part<'a>>) -> Container<'a> {
+            Container {
+                digest: [0; 16],
+                version: (1, 0),
+                size: 0,
+                parts,
+                raw: &[],
+            }
+        }
+        let zero = 0u32.to_le_bytes();
+        let one = 1u32.to_le_bytes();
+        // Missing OSG1 or OSG1 with 0 elements (depth-only / UAV-only PS) -> depth_only = true.
+        assert!(is_depth_only_ps(&make(vec![])));
+        assert!(is_depth_only_ps(&make(vec![Part { fourcc: FourCC::OSG1, offset: 0, data: &zero }])));
+        assert!(is_depth_only_ps(&make(vec![Part { fourcc: FourCC::OSG1, offset: 0, data: &[] }])));
+        // OSG1 with >= 1 elements (color output or explicit SV_Depth) -> depth_only = false.
+        assert!(!is_depth_only_ps(&make(vec![Part { fourcc: FourCC::OSG1, offset: 0, data: &one }])));
     }
 }

@@ -485,7 +485,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`host_uses_wave32`), the host's float lowering mode
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
 /// every switch a translation reads
-/// (`larp_shader::SWITCHES`), the forms for an Intel card under Windows where any is on
+/// (`larp_shader::SWITCHES`), `LARP_NO_LIVE_QUADS` as it resolves on this host
+/// (`no_live_quads_key`), the forms for an Intel card under Windows where any is on
 /// (`intel_forms`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
@@ -493,12 +494,15 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    translation_settings_for(
+        larp_shader::emit::host_float_bits(),
+        larp_shader::emit::no_live_quads_key().as_deref(),
+    )
 }
 
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+/// [`translation_settings`], with the host's float bits and resolved `LARP_NO_LIVE_QUADS`
+/// key given so tests can prove they change the identity.
+fn translation_settings_for(float_bits: u32, no_live_quads: Option<&str>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -512,6 +516,13 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    // `LARP_NO_LIVE_QUADS` as it comes out on this host, matching `shader_cache::build`
+    // byte-for-byte: nothing when it takes no program, so NV/Wine keys stay identical.
+    if let Some(value) = no_live_quads {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
     // The Intel forms, as the shader cache's identity takes them: nothing where none is on.
     let intel_forms = larp_shader::emit::intel_forms();
     if intel_forms != 0 {
@@ -634,9 +645,23 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_ne!(translation_settings_for(0, None), translation_settings_for(1, None));
+        assert_ne!(translation_settings_for(1, None), translation_settings_for(0b111, None));
+        assert_eq!(translation_settings_for(0b101, None), translation_settings_for(0b101, None));
+    }
+
+    #[test]
+    fn no_live_quads_key_changes_the_translation_identity() {
+        // `shader_cache::build` hashes `no_live_quads_key()` the same way;
+        // changing between off (`None`), `depth_only`, and `all` must change
+        // the manifest identity so stale blobs are not reused.
+        let off = translation_settings_for(0, None);
+        let depth = translation_settings_for(0, Some("depth_only"));
+        let all = translation_settings_for(0, Some("all"));
+        assert_ne!(off, depth);
+        assert_ne!(depth, all);
+        assert_ne!(off, all);
+        assert_eq!(depth, translation_settings_for(0, Some("depth_only")));
     }
 
     #[test]
