@@ -113,7 +113,8 @@ fn build() -> &'static [u8; 32] {
         let intel_forms = larp_shader::emit::intel_forms();
         if intel_forms != 0 {
             hash.update(b"INTEL_FORMS=");
-            hash.update(&[intel_forms, 0]);
+            hash.update(&intel_forms.to_le_bytes());
+            hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());

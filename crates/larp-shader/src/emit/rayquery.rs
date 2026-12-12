@@ -623,6 +623,9 @@ fn emit_ray_valid(
     origin: [V; 3],
     direction: [V; 3],
 ) -> (V, V) {
+    if super::ray_ordered() {
+        return emit_ray_valid_ordered(s, c, tmin, clamp_tmin, tmax, origin, direction);
+    }
     let (mut valid, clamped_tmin) = if clamp_tmin {
         let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
         let zero_f = s.m.f32(0);
@@ -639,6 +642,54 @@ fn emit_ray_valid(
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);
         valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    (valid, clamped_tmin)
+}
+
+/// Pure-integer IEEE-754 ordering form of [`emit_ray_valid`] for [`super::INTEL_RAY_ORDERED`]:
+/// avoids `fcmp` fast-math folding of `ord` and subnormal FTZ mismatches on Intel Windows IGC.
+fn emit_ray_valid_ordered(
+    s: &mut crate::emit::shader::Shader,
+    c: usize,
+    tmin: V,
+    clamp_tmin: bool,
+    tmax: V,
+    origin: [V; 3],
+    direction: [V; 3],
+) -> (V, V) {
+    let (i32t, f32t) = (s.t.i32, s.t.f32);
+    let abs_mask = s.m.i32(0x7FFF_FFFF);
+    let pos_inf = s.m.i32(0x7F80_0000);
+    let neg_zero = s.m.i32(0x8000_0000);
+    let zero_i = s.m.i32(0);
+
+    let tmin_bits = s.m.cast(c, Cast::Bitcast, tmin, i32t);
+    let tmax_bits = s.m.cast(c, Cast::Bitcast, tmax, i32t);
+    let tmax_is_neg_zero = s.m.cmp(c, pred::EQ, tmax_bits, neg_zero);
+    let tmax_u = s.m.select(c, tmax_is_neg_zero, zero_i, tmax_bits);
+    let tmax_ok = s.m.cmp(c, pred::IULE, tmax_u, pos_inf);
+
+    let (mut valid, clamped_tmin) = if clamp_tmin {
+        let tmin_abs = s.m.bin(c, Bin::And, tmin_bits, abs_mask);
+        let tmin_not_nan = s.m.cmp(c, pred::IULE, tmin_abs, pos_inf);
+        let tmin_pos = s.m.cmp(c, pred::SGT, tmin_bits, zero_i);
+        let clamped_tmin_u = s.m.select(c, tmin_pos, tmin_bits, zero_i);
+        let clamped_tmin = s.m.cast(c, Cast::Bitcast, clamped_tmin_u, f32t);
+        let in_order = s.m.cmp(c, pred::IULE, clamped_tmin_u, tmax_u);
+        let ord_ok = s.m.bin(c, Bin::And, in_order, tmax_ok);
+        (s.m.bin(c, Bin::And, tmin_not_nan, ord_ok), clamped_tmin)
+    } else {
+        let tmin_is_neg_zero = s.m.cmp(c, pred::EQ, tmin_bits, neg_zero);
+        let tmin_u = s.m.select(c, tmin_is_neg_zero, zero_i, tmin_bits);
+        let in_order = s.m.cmp(c, pred::IULE, tmin_u, tmax_u);
+        (s.m.bin(c, Bin::And, in_order, tmax_ok), tmin)
+    };
+
+    for &v in origin.iter().chain(&direction) {
+        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+        let abs = s.m.bin(c, Bin::And, bits, abs_mask);
+        let not_nan = s.m.cmp(c, pred::IULE, abs, pos_inf);
+        valid = s.m.bin(c, Bin::And, valid, not_nan);
     }
     (valid, clamped_tmin)
 }
@@ -723,94 +774,147 @@ mod tests {
         (host, ops)
     }
 
+    struct FormsGuard(Option<u32>);
+    impl FormsGuard {
+        fn set(forms: u32) -> Self {
+            Self(super::super::TEST_INTEL_FORMS.replace(Some(forms)))
+        }
+    }
+    impl Drop for FormsGuard {
+        fn drop(&mut self) {
+            super::super::TEST_INTEL_FORMS.set(self.0);
+        }
+    }
+
+    #[test]
+    fn ray_valid_off_is_byte_identical_to_golden_and_on_differs() {
+        const GOLDEN_CLAMP_TRUE: &str =
+            "7f94dc5d997b310abbbd8089ac82f3589da3d61ab1c971b09e1c63f5dcb8442a";
+        const GOLDEN_CLAMP_FALSE: &str =
+            "f8b458a079a16fed1ba8c836680060c2c6475ae00d5f9a6658754d5e6fccb3b6";
+        let other_bits = super::super::INTEL_COMMITTED_GUARD
+            | super::super::INTEL_TABLE_ATOMICS
+            | super::super::INTEL_LDS_WAVE_FENCE;
+        for forms in [0, other_bits] {
+            let _g = FormsGuard::set(forms);
+            let (s_true, _) = build_ray_valid_shader(true);
+            let (s_false, _) = build_ray_valid_shader(false);
+            assert_eq!(
+                blake3::hash(&s_true.dxil).to_hex().as_str(),
+                GOLDEN_CLAMP_TRUE,
+                "forms={forms:#x} clamp=true must be byte-identical to golden 64ee528d DXIL"
+            );
+            assert_eq!(
+                blake3::hash(&s_false.dxil).to_hex().as_str(),
+                GOLDEN_CLAMP_FALSE,
+                "forms={forms:#x} clamp=false must be byte-identical to golden 64ee528d DXIL"
+            );
+        }
+        {
+            let _g = FormsGuard::set(super::super::INTEL_RAY_ORDERED);
+            let (s_true, _) = build_ray_valid_shader(true);
+            let (s_false, _) = build_ray_valid_shader(false);
+            assert_ne!(blake3::hash(&s_true.dxil).to_hex().as_str(), GOLDEN_CLAMP_TRUE);
+            assert_ne!(blake3::hash(&s_false.dxil).to_hex().as_str(), GOLDEN_CLAMP_FALSE);
+        }
+    }
+
     #[test]
     fn ray_valid_emits_select_clamp_and_validates() {
-        let (mut shader, ops) = build_ray_valid_shader(true);
-        assert!(!ops.iter().any(|op| op == "binary.f32"), "must use ogt+select instead of FMax");
-        #[cfg(windows)]
-        {
-            let explicit = validator::Validator::default_path();
-            if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
-                let mut val = validator::Validator::load(explicit.as_deref())
-                    .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
-                val.validate(&mut shader.dxil)
-                    .expect("dxil.dll should accept ray_valid shader");
+        for forms in [0, super::super::INTEL_RAY_ORDERED] {
+            let _g = FormsGuard::set(forms);
+            for clamp_tmin in [true, false] {
+                let (mut shader, ops) = build_ray_valid_shader(clamp_tmin);
+                assert!(!ops.iter().any(|op| op == "binary.f32"), "must use ogt+select instead of FMax");
+                #[cfg(windows)]
+                {
+                    let explicit = validator::Validator::default_path();
+                    if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
+                        let mut val = validator::Validator::load(explicit.as_deref())
+                            .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
+                        val.validate(&mut shader.dxil)
+                            .unwrap_or_else(|e| panic!("dxil.dll rejected ray_valid (forms={forms:#x}, clamp={clamp_tmin}): {e}"));
+                    }
+                }
+                #[cfg(not(windows))]
+                if let Ok(mut val) = validator::Validator::load(None) {
+                    val.validate(&mut shader.dxil)
+                        .expect("dxil.dll should accept ray_valid shader");
+                }
             }
-        }
-        #[cfg(not(windows))]
-        if let Ok(mut val) = validator::Validator::load(None) {
-            val.validate(&mut shader.dxil)
-                .expect("dxil.dll should accept ray_valid shader");
         }
     }
 
     #[test]
     fn trace_ray_inline_receives_clamped_tmin_only_when_clamped() {
-        for clamp_tmin in [true, false] {
-            RECORDED_TRACE_TMIN.with(|slot| *slot.borrow_mut() = None);
-            let ((tmin, clamped_tmin, mut container), ops) = recording(|| {
-                let mut s = Shader::new(false);
-                s.threads = Some([1, 1, 1]);
-                s.user_data = 8;
-                let b = s.entry;
-                let f32t = s.t.f32;
-                let (i32t, zero, one) = (s.t.i32, s.m.i32(0), s.m.i32(1));
-                let h_ud = s.user_data_handle();
-                let row0 =
-                    s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_ud, zero]);
-                let raw0 = s.m.extract(b, row0, 0);
-                let raw1 = s.m.extract(b, row0, 1);
-                let tmin_raw = s.m.cast(b, Cast::Bitcast, raw0, f32t);
-                let tmin = if clamp_tmin { tmin_raw } else { s.m.f32(0) };
-                let tmax = s.m.cast(b, Cast::Bitcast, raw1, f32t);
-                let origin = [s.m.f32(0); 3];
-                let direction = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0f32.to_bits())];
-                let (valid, clamped_tmin) =
-                    emit_ray_valid(&mut s, b, tmin, clamp_tmin, tmax, origin, direction);
-                let (trace, exit) = (s.m.new_block(), s.m.new_block());
-                s.m.terminate(b, Term::CondBr(valid, trace, exit));
-                let handle = s.rtas_handle(0);
-                let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-                let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-                emit_trace_ray_inline(
-                    &mut s,
-                    trace,
-                    rq,
-                    handle,
-                    flags,
-                    one,
-                    origin,
-                    clamped_tmin,
-                    direction,
-                    tmax,
-                );
-                s.m.terminate(trace, Term::Br(exit));
-                s.m.terminate(exit, Term::Ret);
-                (tmin, clamped_tmin, s.finish())
-            });
+        for forms in [0, super::super::INTEL_RAY_ORDERED] {
+            let _g = FormsGuard::set(forms);
+            for clamp_tmin in [true, false] {
+                RECORDED_TRACE_TMIN.with(|slot| *slot.borrow_mut() = None);
+                let ((tmin, clamped_tmin, mut container), ops) = recording(|| {
+                    let mut s = Shader::new(false);
+                    s.threads = Some([1, 1, 1]);
+                    s.user_data = 8;
+                    let b = s.entry;
+                    let f32t = s.t.f32;
+                    let (i32t, zero, one) = (s.t.i32, s.m.i32(0), s.m.i32(1));
+                    let h_ud = s.user_data_handle();
+                    let row0 =
+                        s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_ud, zero]);
+                    let raw0 = s.m.extract(b, row0, 0);
+                    let raw1 = s.m.extract(b, row0, 1);
+                    let tmin_raw = s.m.cast(b, Cast::Bitcast, raw0, f32t);
+                    let tmin = if clamp_tmin { tmin_raw } else { s.m.f32(0) };
+                    let tmax = s.m.cast(b, Cast::Bitcast, raw1, f32t);
+                    let origin = [s.m.f32(0); 3];
+                    let direction = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0f32.to_bits())];
+                    let (valid, clamped_tmin) =
+                        emit_ray_valid(&mut s, b, tmin, clamp_tmin, tmax, origin, direction);
+                    let (trace, exit) = (s.m.new_block(), s.m.new_block());
+                    s.m.terminate(b, Term::CondBr(valid, trace, exit));
+                    let handle = s.rtas_handle(0);
+                    let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+                    let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+                    emit_trace_ray_inline(
+                        &mut s,
+                        trace,
+                        rq,
+                        handle,
+                        flags,
+                        one,
+                        origin,
+                        clamped_tmin,
+                        direction,
+                        tmax,
+                    );
+                    s.m.terminate(trace, Term::Br(exit));
+                    s.m.terminate(exit, Term::Ret);
+                    (tmin, clamped_tmin, s.finish())
+                });
 
-            let (_, recorded_tmin, trace_args) = RECORDED_TRACE_TMIN
-                .with(|slot| slot.borrow_mut().take())
-                .expect("TraceRayInline args recorded");
-            // Args after opcode: [0]=rq, [1]=handle, [2]=flags, [3]=mask, [4..7]=origin, [7]=TMin, [8..11]=dir, [11]=TMax
-            assert_eq!(trace_args.len(), 12);
-            assert_eq!(trace_args[7], clamped_tmin, "TraceRayInline TMin arg (index 7) must be clamped_tmin");
-            assert_eq!(recorded_tmin, clamped_tmin);
-            if clamp_tmin {
-                assert_ne!(clamped_tmin, tmin, "clamped tmin must differ from raw register tmin");
-            } else {
-                assert_eq!(clamped_tmin, tmin, "non-negative constant tmin stays un-clamped");
-            }
-            assert!(!ops.iter().any(|op| op == "binary.f32"), "must not emit FMax");
-            assert!(!container.is_empty());
-            #[cfg(windows)]
-            {
-                let explicit = validator::Validator::default_path();
-                if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
-                    let mut val = validator::Validator::load(explicit.as_deref())
-                        .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
-                    val.validate(&mut container)
-                        .expect("dxil.dll should validate TraceRayInline shader");
+                let (_, recorded_tmin, trace_args) = RECORDED_TRACE_TMIN
+                    .with(|slot| slot.borrow_mut().take())
+                    .expect("TraceRayInline args recorded");
+                // Args after opcode: [0]=rq, [1]=handle, [2]=flags, [3]=mask, [4..7]=origin, [7]=TMin, [8..11]=dir, [11]=TMax
+                assert_eq!(trace_args.len(), 12);
+                assert_eq!(trace_args[7], clamped_tmin, "TraceRayInline TMin arg (index 7) must be clamped_tmin");
+                assert_eq!(recorded_tmin, clamped_tmin);
+                if clamp_tmin {
+                    assert_ne!(clamped_tmin, tmin, "clamped tmin must differ from raw register tmin");
+                } else {
+                    assert_eq!(clamped_tmin, tmin, "non-negative constant tmin stays un-clamped");
+                }
+                assert!(!ops.iter().any(|op| op == "binary.f32"), "must not emit FMax");
+                assert!(!container.is_empty());
+                #[cfg(windows)]
+                {
+                    let explicit = validator::Validator::default_path();
+                    if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
+                        let mut val = validator::Validator::load(explicit.as_deref())
+                            .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
+                        val.validate(&mut container)
+                            .unwrap_or_else(|e| panic!("dxil.dll rejected TraceRayInline (forms={forms:#x}, clamp={clamp_tmin}): {e}"));
+                    }
                 }
             }
         }
@@ -827,13 +931,14 @@ mod tests {
 
         use crate::emit::host::{GPU_TEST_LOCK, Host};
 
-        fn open_device(warp: bool) -> Result<Host, String> {
+        fn open_device(warp: bool) -> Result<(Host, bool), String> {
             let err = |e: windows::core::Error| e.message().to_string();
             // SAFETY: standard DXGI/D3D12 device initialization with valid out pointers.
             unsafe {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let mut device: Option<ID3D12Device> = None;
+                let mut intel_windows = false;
                 if warp {
                     let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -843,10 +948,13 @@ mod tests {
                         && let Ok(adapter) =
                             factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                         && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0
-                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
                     {
-                        return Err("the default device is the software adapter".to_owned());
+                        if desc.Flags & 2 != 0
+                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+                        {
+                            return Err("the default device is the software adapter".to_owned());
+                        }
+                        intel_windows = desc.VendorId == 0x8086 && !crate::emit::on_wine();
                     }
                 }
                 let device = device.ok_or("no device")?;
@@ -862,7 +970,7 @@ mod tests {
                 if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
                     return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
                 }
-                Ok(Host { device })
+                Ok((Host { device }, intel_windows))
             }
         }
 
@@ -924,7 +1032,18 @@ mod tests {
             }
         }
 
-        let (shader, _) = build_ray_valid_shader(true);
+        let shader_legacy_clamp = {
+            let _g = FormsGuard::set(0);
+            build_ray_valid_shader(true).0
+        };
+        let shader_ordered_clamp = {
+            let _g = FormsGuard::set(super::super::INTEL_RAY_ORDERED);
+            build_ray_valid_shader(true).0
+        };
+        let shader_ordered_noclamp = {
+            let _g = FormsGuard::set(super::super::INTEL_RAY_ORDERED);
+            build_ray_valid_shader(false).0
+        };
         let ray_case = |tmin: f32, tmax: f32, origin: [f32; 3], dir: [f32; 3]| -> [u32; 8] {
             [
                 tmin.to_bits(),
@@ -1092,17 +1211,130 @@ mod tests {
             ),
         ];
 
-        let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ran = 0;
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match open_device(warp) {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                    continue;
-                }
-            };
-            let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+        let ordered_clamp_extra: &[(&str, [u32; 8], Option<u32>, ExpectTmin)] = &[
+            (
+                "positive_denorm_tmin_zero_tmax_strictly_rejected",
+                ray_case(f32::from_bits(0x0000_0001), 0.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0x0000_0001),
+            ),
+            (
+                "neg_denorm_tmax_rejected",
+                ray_case(0.0, f32::from_bits(0x8000_0001), [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "neg_inf_tmax_rejected",
+                ray_case(-1.0, f32::NEG_INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "pos_neg_inf_origin_dir_ordered",
+                ray_case(0.5, 1.0, [f32::INFINITY, f32::NEG_INFINITY, 0.0], [f32::NEG_INFINITY, f32::INFINITY, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "neg_snan_origin_rejected",
+                ray_case(0.5, 1.0, [f32::from_bits(0xFF80_0001), 0.0, 0.0], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+        ];
+        let ordered_noclamp_cases: &[(&str, [u32; 8], Option<u32>, ExpectTmin)] = &[
+            (
+                "noclamp_valid",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "noclamp_zero_zero_valid",
+                ray_case(0.0, 0.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "noclamp_neg_zero_tmin_valid",
+                ray_case(f32::from_bits(0x8000_0000), 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0x8000_0000),
+            ),
+            (
+                "noclamp_neg_zero_tmax_valid",
+                ray_case(0.0, f32::from_bits(0x8000_0000), [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "noclamp_pos_inf_tmax_valid",
+                ray_case(0.5, f32::INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "noclamp_pos_inf_both_valid",
+                ray_case(f32::INFINITY, f32::INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(f32::INFINITY.to_bits()),
+            ),
+            (
+                "noclamp_neg_tmin_rejected",
+                ray_case(-1.0, 10.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact((-1.0f32).to_bits()),
+            ),
+            (
+                "noclamp_neg_denorm_tmin_rejected",
+                ray_case(f32::from_bits(0x8000_0001), 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0x8000_0001),
+            ),
+            (
+                "noclamp_neg_inf_tmin_rejected",
+                ray_case(f32::NEG_INFINITY, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(f32::NEG_INFINITY.to_bits()),
+            ),
+            (
+                "noclamp_pos_denorm_gt_zero_rejected",
+                ray_case(f32::from_bits(0x0000_0001), 0.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0x0000_0001),
+            ),
+            (
+                "noclamp_nan_tmin_rejected",
+                ray_case(f32::NAN, 10.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "noclamp_nan_tmax_rejected",
+                ray_case(0.5, f32::NAN, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "noclamp_tmin_gt_tmax_rejected",
+                ray_case(2.0, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(2.0f32.to_bits()),
+            ),
+            (
+                "noclamp_nan_dir_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, f32::from_bits(0x7F80_0001), 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+        ];
+
+        let run_cases = |host: &Host,
+                         label: &str,
+                         shader: &HostShader,
+                         cases: &[(&str, [u32; 8], Option<u32>, ExpectTmin)]| {
+            let (root, pso) = host.compute_pipeline(shader).expect("compute_pipeline");
             let device = &host.device;
             let got: Vec<[u32; 2]> = unsafe {
                 let queue: ID3D12CommandQueue = device
@@ -1186,6 +1418,24 @@ mod tests {
                     }
                 }
             }
+        };
+
+        let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let (host, intel_windows) = match open_device(warp) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            if !intel_windows {
+                run_cases(&host, &format!("{label}/legacy_clamp"), &shader_legacy_clamp, cases);
+            }
+            run_cases(&host, &format!("{label}/ordered_clamp"), &shader_ordered_clamp, cases);
+            run_cases(&host, &format!("{label}/ordered_clamp_extra"), &shader_ordered_clamp, ordered_clamp_extra);
+            run_cases(&host, &format!("{label}/ordered_noclamp"), &shader_ordered_noclamp, ordered_noclamp_cases);
             ran += 1;
         }
         assert!(ran > 0, "no SM 6.6 device");

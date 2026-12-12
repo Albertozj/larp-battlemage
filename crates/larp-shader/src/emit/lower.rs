@@ -2368,11 +2368,13 @@ pub(super) fn host_is_intel() -> bool {
 /// and its compiler `igc-default64.dll`; #2246), one bit each. Every other host (NVIDIA, AMD,
 /// and Intel under Wine, where the programs go to vkd3d-proton and ANV) has none, and its
 /// translations are what they were without them.
-pub const INTEL_COMMITTED_GUARD: u8 = 1;
+pub const INTEL_COMMITTED_GUARD: u32 = 1;
 /// See [`table_atomics`].
-pub const INTEL_TABLE_ATOMICS: u8 = 2;
+pub const INTEL_TABLE_ATOMICS: u32 = 2;
 /// See [`lds_wave_fence_on`].
-pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
+pub const INTEL_LDS_WAVE_FENCE: u32 = 4;
+/// See [`ray_ordered`].
+pub const INTEL_RAY_ORDERED: u32 = 8;
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -2410,7 +2412,7 @@ pub fn lds_wave_fence_on() -> bool {
 thread_local! {
     /// For tests on this thread: [`intel_forms`] as given, whatever the host and the
     /// environment say.
-    pub(super) static TEST_INTEL_FORMS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_INTEL_FORMS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The Intel forms that are on (`INTEL_*` bits): 0 on any host that is not an Intel card
@@ -2418,27 +2420,39 @@ thread_local! {
 /// where it is not 0 (`larp-gpu` `shader_cache`), so the keys of other hosts do not hold it.
 /// The variables are read once; the host is asked at each call (it is told when the device
 /// is made, before any translation).
-pub fn intel_forms() -> u8 {
+pub fn intel_forms() -> u32 {
     #[cfg(test)]
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return forms;
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 3]> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| {
         [
             intel_form_asked("LARP_COMMITTED_GUARD"),
             intel_form_asked("LARP_TABLE_ATOMICS"),
             intel_form_asked("LARP_LDS_WAVE_FENCE"),
+            intel_form_asked("LARP_RAY_ORDERED"),
         ]
     });
     let (intel, wine) = (host_is_intel(), super::on_wine());
-    let mut forms = 0;
-    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE].into_iter().zip(asked) {
+    let mut forms = 0u32;
+    for (bit, asked) in
+        [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_RAY_ORDERED].into_iter().zip(asked)
+    {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
     }
     forms
+}
+
+/// `LARP_RAY_ORDERED` ([`INTEL_RAY_ORDERED`]): inline ray-query validity checks in
+/// `rayquery.rs` (`emit_ray_valid`) use integer bit ordering (`bitcast` + `icmp`) instead of
+/// floating-point `fcmp ord` / `fcmp ogt` / `fcmp ole`. Intel's Windows IGC compiler can fold
+/// `fcmp ord` away under fast-math or diverge on subnormal FTZ, letting NaN rays reach
+/// `TraceRayInline`.
+pub(super) fn ray_ordered() -> bool {
+    intel_forms() & INTEL_RAY_ORDERED != 0
 }
 
 /// `LARP_COMMITTED_GUARD` ([`INTEL_COMMITTED_GUARD`]): an inline ray query's `Committed*`
@@ -17342,7 +17356,9 @@ mod walked_tests {
 
 #[cfg(test)]
 mod intel_form_tests {
-    use super::{INTEL_COMMITTED_GUARD, TEST_INTEL_FORMS, committed_guard, intel_form_for};
+    use super::{
+        INTEL_COMMITTED_GUARD, INTEL_RAY_ORDERED, TEST_INTEL_FORMS, committed_guard, intel_form_for, ray_ordered,
+    };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
     /// decides on any host.
@@ -17364,6 +17380,17 @@ mod intel_form_tests {
         assert!(!committed_guard());
         TEST_INTEL_FORMS.set(Some(INTEL_COMMITTED_GUARD));
         assert!(committed_guard());
+        TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn ray_ordered_is_its_bit_of_the_forms() {
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!ray_ordered());
+        TEST_INTEL_FORMS.set(Some(INTEL_COMMITTED_GUARD));
+        assert!(!ray_ordered());
+        TEST_INTEL_FORMS.set(Some(INTEL_RAY_ORDERED));
+        assert!(ray_ordered());
         TEST_INTEL_FORMS.set(was);
     }
 }

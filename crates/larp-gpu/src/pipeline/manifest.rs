@@ -516,7 +516,8 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     let intel_forms = larp_shader::emit::intel_forms();
     if intel_forms != 0 {
         hash.update(b"INTEL_FORMS=");
-        hash.update(&[intel_forms, 0]);
+        hash.update(&intel_forms.to_le_bytes());
+        hash.update(&[0]);
     }
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
