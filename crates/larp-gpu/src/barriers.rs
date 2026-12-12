@@ -1370,30 +1370,65 @@ fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
 /// The title's compute program that meters the exposure from the histograms' sums.
 pub(crate) const EXPOSURE_METERS: &str = "e622b718b6d9b057";
 
+/// Whether `hash` is one of the two auto-exposure compute programs that need
+/// serialization ahead of dispatch (`EXPOSURE_SUMS` or `EXPOSURE_METERS`).
+pub(crate) fn is_exposure_shader(hash: &str) -> bool {
+    hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS)
+}
+
 /// The wait ahead of a dispatch of [`EXPOSURE_SUMS`] or [`EXPOSURE_METERS`] on an Intel card
-/// under Windows: everything recorded before is done, and what it stored is seen, before
-/// compute work starts. The title's own barrier there names shader-resource access before
-/// it, which does not wait for the stores through unordered access just made. From
-/// MaxiMaster3557's cnf-larp-arc-b580 (`0b2cc70e`), which records it on every host.
+/// under Windows when Enhanced Barriers are not confirmed (verbatim `64ee528d` fallback):
+/// everything recorded before is done, and what it stored is seen, before compute work starts.
+/// The title's own barrier there names shader-resource access before it, which does not wait
+/// for the stores through unordered access just made. From MaxiMaster3557's
+/// cnf-larp-arc-b580 (`0b2cc70e`), which records it on every host.
 pub(crate) const EXPOSURE_FLUSH: Global =
     Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
-/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_FLUSH`] ahead of it:
-/// the two exposure programs, on an Intel card under Windows (`intel_windows`:
-/// `crate::host::is_intel`) unless `LARP_EXPOSURE_WAIT` (`asked`) says otherwise. The B580
-/// that ran over 40 minutes without losing its device (#2246) had this wait and
-/// [`EXPOSURE_WAIT`] both; under Wine (ANV) [`EXPOSURE_WAIT`] alone is what was measured.
+/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_FLUSH`] ahead of it on
+/// the `64ee528d` fallback path: the two exposure programs, on an Intel card under Windows
+/// (`intel_windows`: `crate::host::is_intel`) unless `LARP_EXPOSURE_WAIT` (`asked`) says
+/// otherwise.
 fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> bool {
-    asked.unwrap_or(intel_windows)
-        && (hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS))
+    asked.unwrap_or(intel_windows) && is_exposure_shader(hash)
 }
 
-/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
-/// [`exposure_flushes`] says so, nothing otherwise.
-fn exposure_flush(list: &HostList, hash: &str) {
-    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel(), hash) {
-        return;
+/// Which host exposure barrier(s) to record ahead of a compute dispatch of `hash`:
+/// - On Intel Windows with confirmed Enhanced Barriers (`intel_windows && enhanced_barriers`):
+///   one scoped compute-stage UAV barrier ([`EXPOSURE_WAIT`]) ahead of [`EXPOSURE_SUMS`] and
+///   [`EXPOSURE_METERS`], avoiding the `SYNC_ALL` / `ACCESS_COMMON` drain of [`EXPOSURE_FLUSH`]
+///   and the redundant back-to-back barrier on [`EXPOSURE_SUMS`].
+/// - On every other host (NVIDIA, AMD, Wine/ANV, or hosts without confirmed Enhanced Barriers):
+///   verbatim `64ee528d` behavior (`EXPOSURE_FLUSH` where [`exposure_flushes`], then
+///   `EXPOSURE_WAIT` where [`exposure_waits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExposurePlan {
+    None,
+    Scoped,
+    Upstream { flush: bool, wait: bool },
+}
+
+fn exposure_plan(
+    asked: Option<bool>,
+    intel_windows: bool,
+    intel_vendor: bool,
+    enhanced_barriers: bool,
+    hash: &str,
+) -> ExposurePlan {
+    if intel_windows && enhanced_barriers {
+        return if asked.unwrap_or(true) && is_exposure_shader(hash) {
+            ExposurePlan::Scoped
+        } else {
+            ExposurePlan::None
+        };
     }
+    let flush = exposure_flushes(asked, intel_windows, hash);
+    let wait = exposure_waits(asked, intel_vendor, hash);
+    if flush || wait { ExposurePlan::Upstream { flush, wait } } else { ExposurePlan::None }
+}
+
+/// Records [`EXPOSURE_FLUSH`] into `list`.
+fn record_exposure_flush(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -1405,9 +1440,25 @@ fn exposure_flush(list: &HostList, hash: &str) {
     record(list.list7(), &[EXPOSURE_FLUSH], &[]);
 }
 
-/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
-/// [`exposure_flushes`] says so, then [`EXPOSURE_WAIT`] where [`exposure_waits`] says so,
-/// nothing otherwise.
+/// Records [`EXPOSURE_WAIT`] into `list`.
+fn record_exposure_wait(list: &HostList) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
+        other_barrier(list);
+    }
+    // (With device-removed data on: the report names this barrier as the layer's.)
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_own("layer: wait before the exposure histograms' sums (LARP_EXPOSURE_WAIT)");
+    record(list.list7(), &[EXPOSURE_WAIT], &[]);
+}
+
+/// Ahead of a dispatch of the compute program `hash` on `list`:
+/// - On Intel Windows with confirmed Enhanced Barriers: a single scoped [`EXPOSURE_WAIT`]
+///   barrier ahead of [`EXPOSURE_SUMS`] and [`EXPOSURE_METERS`] (unless `LARP_EXPOSURE_WAIT=0`).
+/// - Elsewhere: verbatim `64ee528d` behavior ([`EXPOSURE_FLUSH`] where [`exposure_flushes`]
+///   says so, then [`EXPOSURE_WAIT`] where [`exposure_waits`] says so, nothing otherwise).
 ///
 /// The title dispatches [`EXPOSURE_CLEARS`] and then [`EXPOSURE_SUMS`] on the same two
 /// histogram buffers with no barrier and no pipeline sync between them, so the layer
@@ -1421,20 +1472,24 @@ fn exposure_flush(list: &HostList, hash: &str) {
 /// everything ([`FULL`]); this one names the compute stage and unordered access only.
 /// About one barrier a frame. Why the console needs none there is not known.
 pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
-    exposure_flush(list, hash);
-    if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
-        return;
+    match exposure_plan(
+        exposure_wait_asked(),
+        crate::host::is_intel(),
+        crate::host::is_intel_vendor(),
+        crate::host::enhanced_barriers_supported(),
+        hash,
+    ) {
+        ExposurePlan::None => {}
+        ExposurePlan::Scoped => record_exposure_wait(list),
+        ExposurePlan::Upstream { flush, wait } => {
+            if flush {
+                record_exposure_flush(list);
+            }
+            if wait {
+                record_exposure_wait(list);
+            }
+        }
     }
-    list.noted_barrier();
-    #[cfg(feature = "diagnostics")]
-    {
-        list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
-        other_barrier(list);
-    }
-    // (With device-removed data on: the report names this barrier as the layer's.)
-    #[cfg(not(feature = "diagnostics"))]
-    list.note_own("layer: wait before the exposure histograms' sums (LARP_EXPOSURE_WAIT)");
-    record(list.list7(), &[EXPOSURE_WAIT], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -2225,6 +2280,87 @@ mod tests {
             assert!(!exposure_flushes(asked, true, EXPOSURE_CLEARS));
             assert!(!exposure_flushes(asked, true, "0000000000000000"));
         }
+    }
+
+    #[test]
+    fn intel_enhanced_barriers_uses_scoped_exposure_wait_without_sync_all() {
+        // Scoped exposure barrier must never carry SYNC_ALL or ACCESS_COMMON.
+        assert_eq!(EXPOSURE_WAIT.sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(EXPOSURE_WAIT.access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+        assert_eq!(EXPOSURE_WAIT.sync[0] & SYNC_ALL, 0);
+        assert_eq!(EXPOSURE_WAIT.sync[1] & SYNC_ALL, 0);
+        assert_ne!(EXPOSURE_WAIT.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(EXPOSURE_WAIT.global_takes());
+        assert!(EXPOSURE_WAIT.known());
+        assert!(!EXPOSURE_WAIT.orders_indirect());
+
+        // Intel Windows + EnhancedBarriersSupported: single scoped compute UAV barrier
+        // on both exposure hashes, never SYNC_ALL EXPOSURE_FLUSH or double barriers.
+        for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, "214CAE4F6E1EF745", "E622B718B6D9B057"] {
+            assert_eq!(exposure_plan(None, true, true, true, hash), ExposurePlan::Scoped, "{hash}");
+            assert_eq!(exposure_plan(Some(true), true, true, true, hash), ExposurePlan::Scoped, "{hash}");
+            assert_eq!(exposure_plan(Some(false), true, true, true, hash), ExposurePlan::None, "{hash}");
+        }
+        for hash in [EXPOSURE_CLEARS, "6318f669e4f17d65", "", "0000000000000000"] {
+            for asked in [None, Some(true), Some(false)] {
+                assert_eq!(exposure_plan(asked, true, true, true, hash), ExposurePlan::None, "{hash} {asked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_intel_wine_and_unsupported_hosts_keep_verbatim_upstream_exposure_plan() {
+        // Non-Intel (NVIDIA / AMD): never emits anything by default; LARP_EXPOSURE_WAIT=1
+        // keeps verbatim 64ee528d behavior regardless of enhanced_barriers flag.
+        for enhanced in [false, true] {
+            for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, EXPOSURE_CLEARS] {
+                assert_eq!(exposure_plan(None, false, false, enhanced, hash), ExposurePlan::None);
+                assert_eq!(exposure_plan(Some(false), false, false, enhanced, hash), ExposurePlan::None);
+            }
+            assert_eq!(
+                exposure_plan(Some(true), false, false, enhanced, EXPOSURE_SUMS),
+                ExposurePlan::Upstream { flush: true, wait: true }
+            );
+            assert_eq!(
+                exposure_plan(Some(true), false, false, enhanced, EXPOSURE_METERS),
+                ExposurePlan::Upstream { flush: true, wait: false }
+            );
+            assert_eq!(
+                exposure_plan(Some(true), false, false, enhanced, EXPOSURE_CLEARS),
+                ExposurePlan::None
+            );
+        }
+
+        // Intel under Wine/ANV (intel_windows=false, intel_vendor=true): verbatim 64ee528d
+        // (EXPOSURE_WAIT only on EXPOSURE_SUMS when unset; nothing on EXPOSURE_METERS).
+        for enhanced in [false, true] {
+            assert_eq!(
+                exposure_plan(None, false, true, enhanced, EXPOSURE_SUMS),
+                ExposurePlan::Upstream { flush: false, wait: true }
+            );
+            assert_eq!(
+                exposure_plan(None, false, true, enhanced, EXPOSURE_METERS),
+                ExposurePlan::None
+            );
+            assert_eq!(
+                exposure_plan(Some(false), false, true, enhanced, EXPOSURE_SUMS),
+                ExposurePlan::None
+            );
+        }
+
+        // Intel Windows without confirmed EnhancedBarriersSupported: verbatim 64ee528d fallback.
+        assert_eq!(
+            exposure_plan(None, true, true, false, EXPOSURE_SUMS),
+            ExposurePlan::Upstream { flush: true, wait: true }
+        );
+        assert_eq!(
+            exposure_plan(None, true, true, false, EXPOSURE_METERS),
+            ExposurePlan::Upstream { flush: true, wait: false }
+        );
+        assert_eq!(
+            exposure_plan(Some(false), true, true, false, EXPOSURE_SUMS),
+            ExposurePlan::None
+        );
     }
 
     #[test]

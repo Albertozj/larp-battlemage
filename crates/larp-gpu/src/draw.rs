@@ -7399,6 +7399,14 @@ impl State {
             why("mesh_repin failed");
             return false;
         }
+        if kind == DISPATCH
+            && crate::host::is_intel()
+            && crate::host::enhanced_barriers_supported()
+        {
+            for stage in &p.stages {
+                crate::barriers::exposure_wait(list, &stage.shader.hash);
+            }
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
