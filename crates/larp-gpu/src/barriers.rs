@@ -90,6 +90,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT;
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -97,9 +98,12 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 const SYNC_RTAS_POSTBUILD: u32 =
@@ -110,12 +114,16 @@ const SYNC_COPY_RTAS: u32 =
     D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
 const ACCESS_RTAS_READ: u32 =
     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
 const ACCESS_RTAS_WRITE: u32 =
@@ -137,7 +145,61 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DISPLAYED: u32 = 31;
+
+const RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
+const RESOURCE_FLAG_DENY_SHADER_RESOURCE: u32 = 0x8;
+
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(SYNC_NONE == D3D12_BARRIER_SYNC_NONE.0 as u32);
+    assert!(SYNC_ALL == D3D12_BARRIER_SYNC_ALL.0 as u32);
+    assert!(SYNC_PIXEL_SHADING == D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32);
+    assert!(SYNC_DEPTH_STENCIL == D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32);
+    assert!(SYNC_RENDER_TARGET == D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32);
+    assert!(SYNC_COMPUTE_SHADING == D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+    assert!(SYNC_COPY == D3D12_BARRIER_SYNC_COPY.0 as u32);
+    assert!(SYNC_RESOLVE == D3D12_BARRIER_SYNC_RESOLVE.0 as u32);
+    assert!(SYNC_EXECUTE_INDIRECT == D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32);
+    assert!(SYNC_ALL_SHADING == D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32);
+
+    assert!(ACCESS_COMMON == D3D12_BARRIER_ACCESS_COMMON.0 as u32);
+    assert!(ACCESS_RENDER_TARGET == D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32);
+    assert!(ACCESS_UNORDERED_ACCESS == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
+    assert!(ACCESS_DEPTH_STENCIL_WRITE == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32);
+    assert!(ACCESS_SHADER_RESOURCE == D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
+    assert!(ACCESS_INDIRECT_ARGUMENT == D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32);
+    assert!(ACCESS_COPY_DEST == D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32);
+    assert!(ACCESS_COPY_SOURCE == D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32);
+    assert!(ACCESS_RESOLVE_DEST == D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32);
+    assert!(ACCESS_RESOLVE_SOURCE == D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
+    assert!(ACCESS_SHADING_RATE_SOURCE == D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32);
+    assert!(ACCESS_NO_ACCESS == D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32);
+
+    assert!(LAYOUT_UNDEFINED == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32);
+    assert!(LAYOUT_COMMON == D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
+    assert!(LAYOUT_GENERIC_READ == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32);
+    assert!(LAYOUT_RENDER_TARGET == D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32);
+    assert!(LAYOUT_UNORDERED_ACCESS == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32);
+    assert!(LAYOUT_DEPTH_STENCIL_WRITE == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32);
+    assert!(LAYOUT_DEPTH_STENCIL_READ == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32);
+    assert!(LAYOUT_SHADER_RESOURCE == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
+    assert!(LAYOUT_COPY_SOURCE == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
+    assert!(LAYOUT_COPY_DEST == D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
+    assert!(LAYOUT_RESOLVE_SOURCE == D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE.0 as u32);
+    assert!(LAYOUT_RESOLVE_DEST == D3D12_BARRIER_LAYOUT_RESOLVE_DEST.0 as u32);
+    assert!(LAYOUT_SHADING_RATE_SOURCE == D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32);
+    assert!(LAYOUT_DIRECT_GENERIC_READ == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32);
+    assert!(LAYOUT_DIRECT_UNORDERED_ACCESS == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32);
+    assert!(LAYOUT_DIRECT_SHADER_RESOURCE == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32);
+    assert!(LAYOUT_DIRECT_COPY_SOURCE == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32);
+
+    assert!(RESOURCE_FLAG_ALLOW_DEPTH_STENCIL == D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32);
+    assert!(RESOURCE_FLAG_DENY_SHADER_RESOURCE == D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32);
+};
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
 /// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
@@ -349,18 +411,146 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
+    around_raw(texture.as_raw(), sub, layout, access)
+}
+
+fn around_raw(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
-    let resource = texture.as_raw();
     // (UNDEFINED holds no access, and is left and entered with no sync.)
     let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
     ]
+}
+
+/// Optional layout/skip counters accumulated by [`bracket_copy_dest`] when
+/// `LARP_CARD_TIMES` diagnostics are active.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyDestStats {
+    pub(crate) holds_skipped: u64,
+    pub(crate) generic_read: u64,
+    pub(crate) srv: u64,
+    pub(crate) rt: u64,
+    pub(crate) uav: u64,
+    pub(crate) copy_src: u64,
+    pub(crate) resolve: u64,
+    pub(crate) undef: u64,
+    pub(crate) other: u64,
+}
+
+impl CopyDestStats {
+    fn record_layout(&mut self, layout: u32) {
+        match layout {
+            LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => self.generic_read += 1,
+            LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => self.srv += 1,
+            LAYOUT_RENDER_TARGET => self.rt += 1,
+            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => self.uav += 1,
+            LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE => self.copy_src += 1,
+            LAYOUT_RESOLVE_SOURCE | LAYOUT_RESOLVE_DEST => self.resolve += 1,
+            LAYOUT_UNDEFINED => self.undef += 1,
+            _ => self.other += 1,
+        }
+    }
+}
+
+/// Exact `(Sync, Access)` compatible with `layout` for `object_send` copy-dest
+/// bracketing; falls back to `(SYNC_ALL, ACCESS_COMMON)` for depth/stencil,
+/// VRS/MSAA `GENERIC_READ`, or unknown layouts.
+fn copy_dest_layout_sync_access(layout: u32, generic_read_fallback: bool) -> (u32, u32) {
+    match layout {
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+            if generic_read_fallback {
+                (SYNC_ALL, ACCESS_COMMON)
+            } else {
+                (SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE)
+            }
+        }
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        LAYOUT_RENDER_TARGET => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+        LAYOUT_RESOLVE_SOURCE => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+        LAYOUT_RESOLVE_DEST => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        LAYOUT_SHADING_RATE_SOURCE => (SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE),
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
+fn generic_read_needs_fallback(texture: &crate::resource::HostTexture) -> bool {
+    if texture.flags() & (RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 {
+        return true;
+    }
+    // SAFETY: plain GetDesc query on a live host ID3D12Resource.
+    let desc = unsafe { texture.texture.GetDesc() };
+    desc.SampleDesc.Count > 1 || desc.Format == DXGI_FORMAT_R8_UINT
+}
+
+fn around_copy_dest_raw(
+    resource: *mut core::ffi::c_void,
+    sub: [u32; 6],
+    layout: u32,
+    generic_read_fallback: bool,
+) -> [Texture; 2] {
+    let (sync, held) = copy_dest_layout_sync_access(layout, generic_read_fallback);
+    [
+        Texture {
+            sync: [sync, SYNC_COPY],
+            access: [held, ACCESS_COPY_DEST],
+            layout: [layout, LAYOUT_COPY_DEST],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COPY, sync],
+            access: [ACCESS_COPY_DEST, held],
+            layout: [LAYOUT_COPY_DEST, layout],
+            resource,
+            sub,
+            flags: 0,
+        },
+    ]
+}
+
+/// Narrow copy-dest bracketing for `Host::object_send`, deriving `Sync` and
+/// `Access` from each subresource's tracked layout instead of `(SYNC_ALL,
+/// ACCESS_COMMON)`.
+pub(crate) fn bracket_copy_dest(
+    texture: &crate::resource::HostTexture,
+    mut stats: Option<&mut CopyDestStats>,
+) -> (Vec<Texture>, Vec<Texture>) {
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    let mut fallback = None;
+    let resource = texture.texture.as_raw();
+    for (sub, layout) in texture.layouts() {
+        if holds(layout, ACCESS_COPY_DEST) {
+            if let Some(s) = stats.as_deref_mut() {
+                s.holds_skipped += 1;
+            }
+            continue;
+        }
+        if let Some(s) = stats.as_deref_mut() {
+            s.record_layout(layout);
+        }
+        let fb = if matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
+            *fallback.get_or_insert_with(|| generic_read_needs_fallback(texture))
+        } else {
+            false
+        };
+        let [to, from] = around_copy_dest_raw(resource, sub, layout, fb);
+        there.push(to);
+        back.push(from);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
 }
 
 /// Diagnostics (the pass recorder's and the capture's copies inside a
@@ -2082,5 +2272,254 @@ mod tests {
         for w in all {
             assert!(w.global().global_takes(), "global_takes failed for a Wait variant");
         }
+    }
+
+    #[test]
+    fn copy_dest_layout_sync_access_maps_every_layout() {
+        let generic = (SYNC_ALL_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_GENERIC_READ, false), generic);
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_DIRECT_GENERIC_READ, false), generic);
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_GENERIC_READ, true), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_DIRECT_GENERIC_READ, true), (SYNC_ALL, ACCESS_COMMON));
+
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_SHADER_RESOURCE, false), (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(
+            copy_dest_layout_sync_access(LAYOUT_DIRECT_SHADER_RESOURCE, false),
+            (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE)
+        );
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_COPY_SOURCE, false), (SYNC_COPY, ACCESS_COPY_SOURCE));
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_DIRECT_COPY_SOURCE, false), (SYNC_COPY, ACCESS_COPY_SOURCE));
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_RENDER_TARGET, false), (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET));
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_UNORDERED_ACCESS, false), (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS));
+        assert_eq!(
+            copy_dest_layout_sync_access(LAYOUT_DIRECT_UNORDERED_ACCESS, false),
+            (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS)
+        );
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_RESOLVE_SOURCE, false), (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE));
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_RESOLVE_DEST, false), (SYNC_RESOLVE, ACCESS_RESOLVE_DEST));
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_SHADING_RATE_SOURCE, false), (SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE));
+        assert_eq!(copy_dest_layout_sync_access(LAYOUT_UNDEFINED, false), (SYNC_NONE, ACCESS_NO_ACCESS));
+
+        for fallback in [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DISPLAYED, 99] {
+            assert_eq!(copy_dest_layout_sync_access(fallback, false), (SYNC_ALL, ACCESS_COMMON));
+            assert_eq!(copy_dest_layout_sync_access(fallback, true), (SYNC_ALL, ACCESS_COMMON));
+        }
+    }
+
+    #[test]
+    fn around_copy_dest_raw_is_symmetric_and_narrow() {
+        let sub = [2, 1, 0, 1, 0, 1];
+        let cases = [
+            (LAYOUT_GENERIC_READ, false),
+            (LAYOUT_DIRECT_GENERIC_READ, false),
+            (LAYOUT_GENERIC_READ, true),
+            (LAYOUT_SHADER_RESOURCE, false),
+            (LAYOUT_DIRECT_SHADER_RESOURCE, false),
+            (LAYOUT_COPY_SOURCE, false),
+            (LAYOUT_DIRECT_COPY_SOURCE, false),
+            (LAYOUT_RENDER_TARGET, false),
+            (LAYOUT_UNORDERED_ACCESS, false),
+            (LAYOUT_DIRECT_UNORDERED_ACCESS, false),
+            (LAYOUT_RESOLVE_SOURCE, false),
+            (LAYOUT_RESOLVE_DEST, false),
+            (LAYOUT_SHADING_RATE_SOURCE, false),
+            (LAYOUT_UNDEFINED, false),
+            (LAYOUT_DEPTH_STENCIL_WRITE, false),
+            (LAYOUT_DEPTH_STENCIL_READ, false),
+        ];
+        for (layout, depth_or_vrs) in cases {
+            let (s, a) = copy_dest_layout_sync_access(layout, depth_or_vrs);
+            let [to_copy, back] = around_copy_dest_raw(core::ptr::null_mut(), sub, layout, depth_or_vrs);
+            assert_eq!(to_copy.sync, [s, SYNC_COPY]);
+            assert_eq!(to_copy.access, [a, ACCESS_COPY_DEST]);
+            assert_eq!(to_copy.layout, [layout, LAYOUT_COPY_DEST]);
+            assert_eq!(to_copy.sub, sub);
+            assert_eq!(to_copy.flags, 0);
+
+            assert_eq!(back.sync, [SYNC_COPY, s]);
+            assert_eq!(back.access, [ACCESS_COPY_DEST, a]);
+            assert_eq!(back.layout, [LAYOUT_COPY_DEST, layout]);
+            assert_eq!(back.sub, sub);
+            assert_eq!(back.flags, 0);
+
+            if layout != LAYOUT_UNDEFINED {
+                assert_ne!(to_copy.sync[0], SYNC_NONE);
+                assert_ne!(to_copy.access[0], ACCESS_NO_ACCESS);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_dest_holds_and_stats_buckets() {
+        for skipped in [0, 8, 18, 23] {
+            assert!(holds(skipped, ACCESS_COPY_DEST));
+        }
+        for transitioned in [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 19, 20, 21, 22, LAYOUT_UNDEFINED] {
+            assert!(!holds(transitioned, ACCESS_COPY_DEST));
+        }
+
+        let mut stats = CopyDestStats::default();
+        for l in [
+            LAYOUT_GENERIC_READ,
+            LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_DIRECT_SHADER_RESOURCE,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_DIRECT_COPY_SOURCE,
+            LAYOUT_RESOLVE_SOURCE,
+            LAYOUT_RESOLVE_DEST,
+            LAYOUT_UNDEFINED,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_SHADING_RATE_SOURCE,
+        ] {
+            stats.record_layout(l);
+        }
+        assert_eq!(
+            stats,
+            CopyDestStats {
+                holds_skipped: 0,
+                generic_read: 2,
+                srv: 2,
+                rt: 1,
+                uav: 2,
+                copy_src: 2,
+                resolve: 2,
+                undef: 1,
+                other: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn shared_around_remains_unchanged() {
+        let live_layouts = [
+            LAYOUT_GENERIC_READ,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_RESOLVE_SOURCE,
+        ];
+        for layout in live_layouts {
+            for (access, expected_to, expected_sync) in [
+                (ACCESS_COPY_DEST, LAYOUT_COPY_DEST, SYNC_COPY),
+                (ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE, SYNC_COPY),
+                (ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+            ] {
+                let [to, back] = around_raw(core::ptr::null_mut(), WHOLE, layout, access);
+                assert_eq!(to.sync, [SYNC_ALL, expected_sync]);
+                assert_eq!(to.access, [ACCESS_COMMON, access]);
+                assert_eq!(to.layout, [layout, expected_to]);
+                assert_eq!(back.sync, [expected_sync, SYNC_ALL]);
+                assert_eq!(back.access, [access, ACCESS_COMMON]);
+                assert_eq!(back.layout, [expected_to, layout]);
+            }
+        }
+        let [to_undef, back_undef] = around_raw(core::ptr::null_mut(), WHOLE, LAYOUT_UNDEFINED, ACCESS_COPY_DEST);
+        assert_eq!(to_undef.sync, [SYNC_NONE, SYNC_COPY]);
+        assert_eq!(to_undef.access, [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]);
+        assert_eq!(to_undef.layout, [LAYOUT_UNDEFINED, LAYOUT_COPY_DEST]);
+        assert_eq!(back_undef.sync, [SYNC_COPY, SYNC_NONE]);
+        assert_eq!(back_undef.access, [ACCESS_COPY_DEST, ACCESS_NO_ACCESS]);
+        assert_eq!(back_undef.layout, [LAYOUT_COPY_DEST, LAYOUT_UNDEFINED]);
+    }
+
+    #[test]
+    fn d3d12_copy_dest_barrier_smoke() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else {
+            return;
+        };
+        let alloc: ID3D12CommandAllocator = match unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) } {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        let list: ID3D12GraphicsCommandList =
+            match unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) } {
+                Ok(l) => l,
+                Err(_) => return,
+            };
+        if list.cast::<ID3D12GraphicsCommandList7>().is_err() {
+            return;
+        }
+
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+                .expect("CreateCommittedResource tex");
+        }
+        let tex = tex.expect("tex");
+        let raw = tex.as_raw();
+
+        let layouts = [
+            LAYOUT_GENERIC_READ,
+            LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_DIRECT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_DIRECT_COPY_SOURCE,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+        ];
+        for layout in layouts {
+            let (s, a) = copy_dest_layout_sync_access(layout, false);
+            let enter = Texture {
+                sync: [SYNC_ALL, s],
+                access: [ACCESS_COMMON, a],
+                layout: [LAYOUT_COMMON, layout],
+                resource: raw,
+                sub: WHOLE,
+                flags: 0,
+            };
+            let [to_copy, back] = around_copy_dest_raw(raw, WHOLE, layout, false);
+            let leave = Texture {
+                sync: [s, SYNC_ALL],
+                access: [a, ACCESS_COMMON],
+                layout: [layout, LAYOUT_COMMON],
+                resource: raw,
+                sub: WHOLE,
+                flags: 0,
+            };
+            record_textures(&list, &[enter]);
+            record_textures(&list, &[to_copy]);
+            record_textures(&list, &[back]);
+            record_textures(&list, &[leave]);
+        }
+
+        let [to_undef, back_undef] = around_copy_dest_raw(raw, WHOLE, LAYOUT_UNDEFINED, false);
+        record_textures(&list, &[to_undef]);
+        record_textures(&list, &[back_undef]);
+
+        unsafe { list.Close() }.expect("D3D12 list.Close() failed after narrow copy_dest barriers");
     }
 }

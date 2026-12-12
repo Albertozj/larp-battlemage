@@ -2748,6 +2748,26 @@ pub fn video_skipped(why: VideoSkip) {
     );
 }
 
+/// Producer that queued an [`ObjectUpload`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadSource {
+    Unmap,
+    Lock,
+    Video,
+    Made,
+}
+
+impl UploadSource {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Unmap => 0,
+            Self::Lock => 1,
+            Self::Video => 2,
+            Self::Made => 3,
+        }
+    }
+}
+
 /// An upload into a title texture object's host copy, which the lists'
 /// state tracking moves ([`take_objects`]).
 pub(crate) struct ObjectUpload {
@@ -2756,6 +2776,7 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    pub(crate) source: UploadSource,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -3057,7 +3078,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             host: crate::resource::host_copy_made(resource),
         }]
     };
-    if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
+    if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0, UploadSource::Unmap) == 0 {
         add(UNMAP_NO_HOST, 1);
     }
 }
@@ -3163,7 +3184,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         return;
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
-    feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+    feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0, UploadSource::Lock);
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
@@ -3192,7 +3213,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         desc,
         host: Some(host.clone()),
     };
-    feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
+    feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from, UploadSource::Made);
 }
 
 /// Where one class of event counts its uploads: textures uploaded, their
@@ -3233,9 +3254,16 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// recorded and with no lock of the objects' held: its making fills it from
 /// the statement ([`object_made`]) and notes it made, so the next submission
 /// makes those slots and then sends the fill, both ahead of its lists.
-fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
+fn feed(
+    address: u64,
+    found: Vec<crate::resource::AtAddress>,
+    fill: Fill,
+    counts: &Counts,
+    from: u32,
+    source: UploadSource,
+) -> usize {
     let mut unmade = Vec::new();
-    let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
+    let uploaded = feed_made(address, found, fill, counts, from, source, &mut unmade);
     for resource in unmade {
         if crate::resource::host_copy_stated(resource) {
             #[cfg(feature = "diagnostics")]
@@ -3253,6 +3281,7 @@ fn feed_made(
     fill: Fill,
     counts: &Counts,
     from: u32,
+    source: UploadSource,
     unmade: &mut Vec<crate::object::This>,
 ) -> usize {
     let mut jobs = Vec::with_capacity(found.len());
@@ -3356,7 +3385,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies, source }));
             fed.push((resource, host));
         }
     });
@@ -3474,7 +3503,7 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
         }
         return;
     }
-    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
+    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0, UploadSource::Video) > 0 {
         add(VIDEO_PLANES, 1);
     }
 }

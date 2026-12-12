@@ -9273,14 +9273,242 @@ impl Host {
     /// `crate::texevents` into title texture objects' host copies (the
     /// video planes). One list takes each texture from the layouts the
     /// lists submitted so far left it in to the copy destination layout
-    /// where those do not hold a copy's write (`crate::barriers::bracket`),
-    /// copies every upload in event order, and takes it back.
+    /// where those do not hold a copy's write (`crate::barriers::bracket`,
+    /// or `crate::barriers::bracket_copy_dest` on Intel with confirmed
+    /// Enhanced Barriers support), copies every upload in event order
+    /// (reverse-coalesced on Intel), and takes it back.
     fn object_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
             return;
         }
+        let mode = object_send_mode();
+        if !mode.coalesce && !mode.narrow_barriers {
+            self.object_send_default(number, uploads);
+            return;
+        }
+        let keep = coalesce_object_uploads(
+            &uploads,
+            |u| std::sync::Arc::as_ptr(&u.host) as usize,
+            |u| u.copies.len(),
+            |u, ci| u.copies[ci].0,
+        );
+        if !keep.iter().any(|u_keep| u_keep.iter().any(|&k| k)) {
+            return;
+        }
+        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
+            uploads
+                .iter()
+                .zip(&keep)
+                .any(|(u, u_keep)| u_keep.iter().any(|&k| k) && t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
+        });
+        let diag_on = crate::cardzones::times();
+        let mut diag_stats = diag_on.then(crate::barriers::CopyDestStats::default);
+        // Each texture is taken once to the copy layout and once out of it.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut to_copy = Vec::new();
+        let mut back = Vec::new();
+        for (u, u_keep) in uploads.iter().zip(&keep) {
+            if !u_keep.iter().any(|&k| k) {
+                continue;
+            }
+            if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
+                continue;
+            }
+            let (there, from) = if mode.narrow_barriers {
+                crate::barriers::bracket_copy_dest(&u.host, diag_stats.as_mut())
+            } else {
+                crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST)
+            };
+            to_copy.extend(there);
+            back.extend(from);
+        }
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for the texture events' uploads into texture objects"));
+        };
+        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        // SAFETY: the list's last submission finished; live textures and
+        // upload buffers (retired below, held until then), footprints
+        // inside them.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                crate::barriers::record_textures(&list, &to_copy);
+                for (u, u_keep) in uploads.iter().zip(&keep) {
+                    for (&(subresource, footprint), &kept) in u.copies.iter().zip(u_keep) {
+                        if !kept {
+                            continue;
+                        }
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&u.host.texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&u.buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                }
+                crate::barriers::record_textures(&list, &back);
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
+        }
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        if let Some(stats) = diag_stats {
+            struct ObjectSendDiag {
+                last_log: std::time::Instant,
+                stretches: u64,
+                uploads: u64,
+                copies: u64,
+                bytes: u64,
+                dropped_copies: u64,
+                dropped_bytes: u64,
+                source_uploads: [u64; 4],
+                source_bytes: [u64; 4],
+                to_copy: u64,
+                barriers: crate::barriers::CopyDestStats,
+            }
+            static DIAG: std::sync::Mutex<Option<ObjectSendDiag>> = std::sync::Mutex::new(None);
+            let mut surviving_uploads = 0u64;
+            let mut copies = 0u64;
+            let mut bytes = 0u64;
+            let mut dropped_copies = 0u64;
+            let mut dropped_bytes = 0u64;
+            let mut source_uploads = [0u64; 4];
+            let mut source_bytes = [0u64; 4];
+            for (u, u_keep) in uploads.iter().zip(&keep) {
+                let mut u_copies = 0u64;
+                let mut u_bytes = 0u64;
+                for (&(_, footprint), &kept) in u.copies.iter().zip(u_keep) {
+                    let fp = footprint.Footprint;
+                    let block = crate::resource::element(fp.Format.0 as u32).map_or(1, |(_, b)| b);
+                    let rows = u64::from(fp.Height).div_ceil(block);
+                    let b = u64::from(fp.RowPitch) * rows * u64::from(fp.Depth.max(1));
+                    if kept {
+                        u_copies += 1;
+                        u_bytes += b;
+                    } else {
+                        dropped_copies += 1;
+                        dropped_bytes += b;
+                    }
+                }
+                if u_copies > 0 {
+                    surviving_uploads += 1;
+                    copies += u_copies;
+                    bytes += u_bytes;
+                    let idx = u.source.index();
+                    source_uploads[idx] += 1;
+                    source_bytes[idx] += u_bytes;
+                }
+            }
+            let mut guard = DIAG.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let d = guard.get_or_insert_with(|| ObjectSendDiag {
+                last_log: now,
+                stretches: 0,
+                uploads: 0,
+                copies: 0,
+                bytes: 0,
+                dropped_copies: 0,
+                dropped_bytes: 0,
+                source_uploads: [0; 4],
+                source_bytes: [0; 4],
+                to_copy: 0,
+                barriers: crate::barriers::CopyDestStats::default(),
+            });
+            d.stretches += 1;
+            d.uploads += surviving_uploads;
+            d.copies += copies;
+            d.bytes += bytes;
+            d.dropped_copies += dropped_copies;
+            d.dropped_bytes += dropped_bytes;
+            for i in 0..4 {
+                d.source_uploads[i] += source_uploads[i];
+                d.source_bytes[i] += source_bytes[i];
+            }
+            d.to_copy += to_copy.len() as u64;
+            d.barriers.holds_skipped += stats.holds_skipped;
+            d.barriers.generic_read += stats.generic_read;
+            d.barriers.srv += stats.srv;
+            d.barriers.rt += stats.rt;
+            d.barriers.uav += stats.uav;
+            d.barriers.copy_src += stats.copy_src;
+            d.barriers.resolve += stats.resolve;
+            d.barriers.undef += stats.undef;
+            d.barriers.other += stats.other;
+            if now.duration_since(d.last_log) >= std::time::Duration::from_secs(5) {
+                let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+                tracing::info!(
+                    stretches = d.stretches,
+                    uploads = d.uploads,
+                    copies = d.copies,
+                    bytes = d.bytes,
+                    dropped_copies = d.dropped_copies,
+                    dropped_mib = format_args!("{:.2}", mib(d.dropped_bytes)),
+                    unmap_uploads = d.source_uploads[crate::texevents::UploadSource::Unmap.index()],
+                    unmap_mib = format_args!("{:.2}", mib(d.source_bytes[crate::texevents::UploadSource::Unmap.index()])),
+                    lock_uploads = d.source_uploads[crate::texevents::UploadSource::Lock.index()],
+                    lock_mib = format_args!("{:.2}", mib(d.source_bytes[crate::texevents::UploadSource::Lock.index()])),
+                    video_uploads = d.source_uploads[crate::texevents::UploadSource::Video.index()],
+                    video_mib = format_args!("{:.2}", mib(d.source_bytes[crate::texevents::UploadSource::Video.index()])),
+                    made_uploads = d.source_uploads[crate::texevents::UploadSource::Made.index()],
+                    made_mib = format_args!("{:.2}", mib(d.source_bytes[crate::texevents::UploadSource::Made.index()])),
+                    to_copy = d.to_copy,
+                    holds_skipped = d.barriers.holds_skipped,
+                    generic_read = d.barriers.generic_read,
+                    srv = d.barriers.srv,
+                    rt = d.barriers.rt,
+                    uav = d.barriers.uav,
+                    copy_src = d.barriers.copy_src,
+                    resolve = d.barriers.resolve,
+                    undef = d.barriers.undef,
+                    other = d.barriers.other,
+                    "object_send (uploads->tex) 5s summary"
+                );
+                d.last_log = now;
+                d.stretches = 0;
+                d.uploads = 0;
+                d.copies = 0;
+                d.bytes = 0;
+                d.dropped_copies = 0;
+                d.dropped_bytes = 0;
+                d.source_uploads = [0; 4];
+                d.source_bytes = [0; 4];
+                d.to_copy = 0;
+                d.barriers = crate::barriers::CopyDestStats::default();
+            }
+        }
+        // Until this submission has finished (it is counted started).
+        // Shadowed uploads (zero surviving copies) are never referenced by the
+        // command list, so their upload buffers drop immediately; each surviving
+        // texture is retired once.
+        let mut retired_hosts = std::collections::HashSet::new();
+        for (u, u_keep) in uploads.into_iter().zip(&keep) {
+            if u_keep.iter().any(|&k| k) {
+                retire(u.buffer);
+                if retired_hosts.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
+                    retire(u.host);
+                }
+            }
+        }
+    }
+
+    /// Unchanged non-Intel (`64ee528d`) `object_send` path: no reverse
+    /// coalescing and standard `crate::barriers::bracket`.
+    fn object_send_default(&self, number: u64, uploads: Vec<crate::texevents::ObjectUpload>) {
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
@@ -20627,5 +20855,148 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+/// Gate for `Host::object_send` optimizations:
+/// - `coalesce`: enabled only on native Windows Intel (`is_intel()`).
+/// - `narrow_barriers`: enabled only on native Windows Intel when D3D12
+///   `EnhancedBarriersSupported` / `ID3D12GraphicsCommandList7` is confirmed;
+///   otherwise falls back to `barriers::bracket`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ObjectSendMode {
+    coalesce: bool,
+    narrow_barriers: bool,
+}
+
+#[inline]
+const fn object_send_mode_for(is_intel: bool, enhanced_barriers_supported: bool) -> ObjectSendMode {
+    ObjectSendMode {
+        coalesce: is_intel,
+        narrow_barriers: is_intel && enhanced_barriers_supported,
+    }
+}
+
+#[inline]
+fn object_send_mode() -> ObjectSendMode {
+    object_send_mode_for(is_intel(), enhanced_barriers_supported())
+}
+
+/// Marks surviving copies across a stretch of texture uploads.
+///
+/// Every `CopyTextureRegion` in `Host::object_send` writes the entire destination
+/// subresource (`DstX/Y/Z = 0, pSrcBox = None`), so scanning uploads and their
+/// copies in reverse keeps only the final write to each `(host_ptr, subresource)`
+/// while preserving original forward order. Returns `keep[upload_idx][copy_idx]`.
+fn coalesce_object_uploads<T>(
+    uploads: &[T],
+    host_ptr: impl Fn(&T) -> usize,
+    copy_len: impl Fn(&T) -> usize,
+    copy_subresource: impl Fn(&T, usize) -> u32,
+) -> Vec<Vec<bool>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut keep: Vec<Vec<bool>> = uploads.iter().map(|u| vec![false; copy_len(u)]).collect();
+    for (ui, u) in uploads.iter().enumerate().rev() {
+        let ptr = host_ptr(u);
+        for ci in (0..copy_len(u)).rev() {
+            if seen.insert((ptr, copy_subresource(u, ci))) {
+                keep[ui][ci] = true;
+            }
+        }
+    }
+    keep
+}
+
+#[cfg(test)]
+mod object_send_coalesce_tests {
+    use super::{ObjectSendMode, coalesce_object_uploads, object_send_mode_for};
+
+    fn run_coalesce(uploads: &[(usize, Vec<u32>)]) -> Vec<Vec<bool>> {
+        coalesce_object_uploads(uploads, |u| u.0, |u| u.1.len(), |u, ci| u.1[ci])
+    }
+
+    fn surviving_sequence(uploads: &[(usize, Vec<u32>)], keep: &[Vec<bool>]) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        for (u, u_keep) in uploads.iter().zip(keep) {
+            for (&sub, &kept) in u.1.iter().zip(u_keep) {
+                if kept {
+                    out.push((u.0, sub));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn object_send_mode_gates_non_intel_and_missing_enhanced_barriers() {
+        // Non-Intel (NVIDIA / AMD / Wine) always takes the exact unchanged 64ee528d path.
+        assert_eq!(
+            object_send_mode_for(false, false),
+            ObjectSendMode { coalesce: false, narrow_barriers: false }
+        );
+        assert_eq!(
+            object_send_mode_for(false, true),
+            ObjectSendMode { coalesce: false, narrow_barriers: false }
+        );
+        // Intel without confirmed enhanced_barriers_supported() keeps coalescing and falls
+        // back cleanly to barriers::bracket (no narrowed barrier path).
+        assert_eq!(
+            object_send_mode_for(true, false),
+            ObjectSendMode { coalesce: true, narrow_barriers: false }
+        );
+        // Intel with confirmed enhanced_barriers_supported() enables both.
+        assert_eq!(
+            object_send_mode_for(true, true),
+            ObjectSendMode { coalesce: true, narrow_barriers: true }
+        );
+    }
+
+    #[test]
+    fn duplicate_full_texture_uploads_drop_earlier_keep_latest() {
+        let uploads = vec![
+            (0x1000, vec![0, 1, 2]),
+            (0x1000, vec![0, 1, 2]),
+            (0x1000, vec![0, 1, 2]),
+        ];
+        let keep = run_coalesce(&uploads);
+        assert_eq!(keep, vec![vec![false, false, false], vec![false, false, false], vec![true, true, true]]);
+        assert_eq!(surviving_sequence(&uploads, &keep), vec![(0x1000, 0), (0x1000, 1), (0x1000, 2)]);
+    }
+
+    #[test]
+    fn partial_mip_overwrite_keeps_non_overwritten_and_preserves_order() {
+        let uploads = vec![
+            (0x1000, vec![0, 1, 2, 3]),
+            (0x2000, vec![0]),
+            (0x1000, vec![1, 3]),
+        ];
+        let keep = run_coalesce(&uploads);
+        assert_eq!(keep, vec![vec![true, false, true, false], vec![true], vec![true, true]]);
+        assert_eq!(
+            surviving_sequence(&uploads, &keep),
+            vec![(0x1000, 0), (0x1000, 2), (0x2000, 0), (0x1000, 1), (0x1000, 3)]
+        );
+    }
+
+    #[test]
+    fn distinct_textures_untouched() {
+        let uploads = vec![
+            (0x1000, vec![0, 1]),
+            (0x2000, vec![0, 1]),
+            (0x3000, vec![0, 1]),
+        ];
+        let keep = run_coalesce(&uploads);
+        assert_eq!(keep, vec![vec![true, true], vec![true, true], vec![true, true]]);
+    }
+
+    #[test]
+    fn intra_upload_duplicate_subresources_and_empty_inputs() {
+        let empty: Vec<(usize, Vec<u32>)> = Vec::new();
+        assert!(run_coalesce(&empty).is_empty());
+
+        let uploads = vec![(0x1000, vec![0, 1, 0]), (0x2000, vec![])];
+        let keep = run_coalesce(&uploads);
+        assert_eq!(keep, vec![vec![false, true, true], vec![]]);
+        assert_eq!(surviving_sequence(&uploads, &keep), vec![(0x1000, 1), (0x1000, 0)]);
     }
 }
