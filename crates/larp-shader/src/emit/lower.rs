@@ -635,8 +635,15 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
-    /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
-    /// ([`lds_wave_fence_on`]).
+    /// Unsplit compute shaders with unbarriered intra-wave LDS RW paths emit coalesced
+    /// `GroupMemoryBarrier()` (`dx.op.barrier` mode 8) fences ([`INTEL_LDS_WAVE_FENCE_COALESCED`]).
+    intra_wave_lds: bool,
+    /// Opt-in blind fallback (`LARP_LDS_WAVE_FENCE=blind|all`, [`INTEL_LDS_WAVE_FENCE`] without
+    /// [`INTEL_LDS_WAVE_FENCE_COALESCED`]): fence before every non-swizzle/permute LDS access.
+    blind_lds_fence: bool,
+    /// Per-block LDS fence state for [`Self::intra_wave_lds`].
+    lds_fence: LdsFenceState,
+    /// Shared-memory fences emitted via [`Self::tgsm_fence`] ([`lds_wave_fence_on`]).
     lds_fences: u32,
     /// Total threads in the compute threadgroup (`x * y * z`), or 0 for non-compute stages.
     cs_group_size: u32,
@@ -2135,6 +2142,93 @@ fn lds_use(inst: &Inst) -> LdsUse {
     }
 }
 
+/// Per-block LDS fence state for [`Lower::intra_wave_lds`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsFenceState {
+    Entry,
+    Fenced,
+    AfterRead,
+    AfterWrite,
+}
+
+/// Real LDS memory instruction (excluding `ds_swizzle`, `ds_(b)permute`, and `ds_nop`):
+/// `(reads, writes)`. Sub-dword writes (`ds_write_b8*`, `ds_write_b16*`) lower to atomic
+/// And/Or RMW on the containing dword and are classified as `(true, true)`.
+fn lds_mem_access(i: &Inst) -> Option<(bool, bool)> {
+    let n = i.name();
+    if !matches!(i.fields, Fields::Ds { .. })
+        || n.starts_with("ds_swizzle")
+        || n.contains("permute")
+        || n == "ds_nop"
+    {
+        return None;
+    }
+    if n.starts_with("ds_read") || n.starts_with("ds_load") {
+        Some((true, false))
+    } else if (n.starts_with("ds_write") || n.starts_with("ds_store"))
+        && !(n.starts_with("ds_write_b8") || n.starts_with("ds_write_b16"))
+    {
+        Some((false, true))
+    } else {
+        Some((true, true))
+    }
+}
+
+/// Whether any CFG path has an unbarriered LDS RW interaction (write/atomic -> read/atomic,
+/// read/atomic -> write/atomic, or non-empty state reaching an indirect exit) without passing
+/// through an emitted `s_barrier` (excluding blocks in `no_barrier`).
+fn has_unbarriered_lds_rw(p: &Program, st: &Structured, no_barrier: &HashSet<usize>) -> bool {
+    const WROTE: u8 = 1;
+    const READ: u8 = 2;
+    let n = st.exits.len().min(p.blocks.len());
+    let mut state_in = vec![0u8; n];
+    let mut work: Vec<usize> = (0..n).collect();
+    let mut queued = vec![true; n];
+    while let Some(b) = work.pop() {
+        queued[b] = false;
+        let mut state = state_in[b];
+        for inst in &p.blocks[b].insts {
+            if inst.name() == "s_barrier" && !no_barrier.contains(&b) {
+                state = 0;
+            } else if let Some((reads, writes)) = lds_mem_access(inst) {
+                if (reads && (state & WROTE) != 0) || (writes && (state & READ) != 0) {
+                    return true;
+                }
+                if writes {
+                    state |= WROTE;
+                }
+                if reads {
+                    state |= READ;
+                }
+            }
+        }
+        if state != 0 {
+            let mut push = |t: usize| {
+                if t < n {
+                    let next = state_in[t] | state;
+                    if next != state_in[t] {
+                        state_in[t] = next;
+                        if !queued[t] {
+                            queued[t] = true;
+                            work.push(t);
+                        }
+                    }
+                }
+            };
+            match st.exits[b] {
+                LaneExit::Jump(t) => push(t),
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    push(taken);
+                    push(not_taken);
+                }
+                LaneExit::End => {}
+                LaneExit::Indirect => return true,
+            }
+        }
+    }
+    false
+}
+
 /// The LDS meetings of a split program left out:
 /// a meeting not before a write, where no LDS write lies after the last meeting kept on any way
 /// from the program's entry. The two host waves met there, or since the entry neither wrote; no
@@ -2375,6 +2469,18 @@ pub const INTEL_TABLE_ATOMICS: u32 = 2;
 pub const INTEL_LDS_WAVE_FENCE: u32 = 4;
 /// See [`ray_ordered`].
 pub const INTEL_RAY_ORDERED: u32 = 8;
+/// Coalesced intra-wave LDS shared-memory fence modifier for [`INTEL_LDS_WAVE_FENCE`]:
+/// only valid when [`INTEL_LDS_WAVE_FENCE`] is also set (cleared by [`normalize_intel_forms`]
+/// otherwise so cache keys never diverge on identical DXIL).
+pub const INTEL_LDS_WAVE_FENCE_COALESCED: u32 = 16;
+
+/// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LdsWaveFenceMode {
+    Off,
+    Blind,
+    Coalesced,
+}
 
 /// What is asked of an Intel form by its variable: `1` on whatever the host, `0` off, unset
 /// by the host (an Intel card, not under Wine).
@@ -2391,27 +2497,73 @@ fn intel_form_for(asked: Option<bool>, intel: bool, wine: bool) -> bool {
     asked.unwrap_or(intel && !wine)
 }
 
-/// `LARP_LDS_WAVE_FENCE` ([`INTEL_LDS_WAVE_FENCE`]): a shared-memory fence (`dx.op.barrier`
-/// mode 8, group memory with no wait for the group's threads) before every LDS access of a
-/// compute program whose console wave is not split across host waves (`!split_lds`, a group
-/// of 32 threads or fewer included), unless the program has `by_hash::Rule::NoLdsFence`.
+/// Parse `LARP_LDS_WAVE_FENCE`:
+/// - `0` / `off` / `false` -> [`LdsWaveFenceMode::Off`]
+/// - `blind` / `all` -> [`LdsWaveFenceMode::Blind`] (`INTEL_LDS_WAVE_FENCE` only; opt-in)
+/// - `1` / `coalesced` -> [`LdsWaveFenceMode::Coalesced`] (`INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED`)
+fn parse_lds_wave_fence(raw: Option<&str>) -> Option<LdsWaveFenceMode> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Some(LdsWaveFenceMode::Off),
+        "blind" | "all" => Some(LdsWaveFenceMode::Blind),
+        "1" | "coalesced" => Some(LdsWaveFenceMode::Coalesced),
+        _ => None,
+    }
+}
+
+/// Effective `LARP_LDS_WAVE_FENCE` mode for the given host: `Coalesced` by default on Windows
+/// Intel (`intel && !wine`), `Off` on NVIDIA, AMD, and Wine unless explicitly requested.
+fn lds_wave_fence_for(asked: Option<LdsWaveFenceMode>, intel: bool, wine: bool) -> LdsWaveFenceMode {
+    asked.unwrap_or(if intel && !wine {
+        LdsWaveFenceMode::Coalesced
+    } else {
+        LdsWaveFenceMode::Off
+    })
+}
+
+/// Canonicalize `INTEL_*` form bits: clear [`INTEL_LDS_WAVE_FENCE_COALESCED`] whenever
+/// [`INTEL_LDS_WAVE_FENCE`] is not set so cache keys never split on identical DXIL.
+fn normalize_intel_forms(mut forms: u32) -> u32 {
+    if forms & INTEL_LDS_WAVE_FENCE == 0 {
+        forms &= !INTEL_LDS_WAVE_FENCE_COALESCED;
+    }
+    forms
+}
+
+/// Effective unsplit-wave compute LDS fence mode from [`intel_forms`].
+pub(super) fn lds_wave_fence_mode() -> LdsWaveFenceMode {
+    let forms = intel_forms();
+    if forms & INTEL_LDS_WAVE_FENCE == 0 {
+        LdsWaveFenceMode::Off
+    } else if forms & INTEL_LDS_WAVE_FENCE_COALESCED != 0 {
+        LdsWaveFenceMode::Coalesced
+    } else {
+        LdsWaveFenceMode::Blind
+    }
+}
+
+/// `LARP_LDS_WAVE_FENCE` ([`INTEL_LDS_WAVE_FENCE`], [`INTEL_LDS_WAVE_FENCE_COALESCED`]): a
+/// shared-memory fence (`dx.op.barrier` mode 8, group memory with no wait for the group's
+/// threads) for LDS accesses of a compute program whose console wave is not split across host
+/// waves (`!split_lds`, a group of 32 threads or fewer included), unless the program has
+/// `by_hash::Rule::NoLdsFence`.
 ///
 /// A console wave executes its LDS accesses in lockstep, so one lane's `ds_write` is seen
 /// by another lane's later `ds_read` without an `s_barrier`
 /// (`CS_GenerateShadowMasks_Checkerboard_NoHair` hands each 4x8 group's atlas slot to its
 /// lanes that way). In D3D12 that is a data race, which Intel's compiler may reorder across
 /// the SIMD16 halves of a wave of 32: random 8x8 lit and dark shadow tiles, in interiors
-/// and at night, on an Arc B580 (#2246). From MaxiMaster3557's cnf-larp-arc-b580
-/// (`0fbca5ac`, after Darner `d5c0c45` / `40e1af8`), where it follows any Intel adapter;
-/// here it is one of [`intel_forms`]: an Intel card under Windows, or as the variable asks.
+/// and at night, on an Arc B580 (#2246). Default on Windows Intel (`intel && !wine`) is
+/// coalesced (`INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED`), which only fences
+/// programs with unbarriered LDS RW paths and coalesces consecutive same-direction ops;
+/// `LARP_LDS_WAVE_FENCE=blind|all` selects the legacy per-access blind fence (`4` only).
 pub fn lds_wave_fence_on() -> bool {
-    intel_forms() & INTEL_LDS_WAVE_FENCE != 0
+    lds_wave_fence_mode() != LdsWaveFenceMode::Off
 }
 
 #[cfg(test)]
 thread_local! {
-    /// For tests on this thread: [`intel_forms`] as given, whatever the host and the
-    /// environment say.
+    /// For tests on this thread: [`intel_forms`] as given (normalized by
+    /// [`normalize_intel_forms`]), whatever the host and the environment say.
     pub(super) static TEST_INTEL_FORMS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2423,27 +2575,36 @@ thread_local! {
 pub fn intel_forms() -> u32 {
     #[cfg(test)]
     if let Some(forms) = TEST_INTEL_FORMS.get() {
-        return forms;
+        return normalize_intel_forms(forms);
     }
-    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
-    let asked = ASKED.get_or_init(|| {
-        [
-            intel_form_asked("LARP_COMMITTED_GUARD"),
-            intel_form_asked("LARP_TABLE_ATOMICS"),
-            intel_form_asked("LARP_LDS_WAVE_FENCE"),
-            intel_form_asked("LARP_RAY_ORDERED"),
-        ]
+    static ASKED: std::sync::OnceLock<([Option<bool>; 3], Option<LdsWaveFenceMode>)> =
+        std::sync::OnceLock::new();
+    let (asked, lds_asked) = ASKED.get_or_init(|| {
+        (
+            [
+                intel_form_asked("LARP_COMMITTED_GUARD"),
+                intel_form_asked("LARP_TABLE_ATOMICS"),
+                intel_form_asked("LARP_RAY_ORDERED"),
+            ],
+            parse_lds_wave_fence(std::env::var("LARP_LDS_WAVE_FENCE").ok().as_deref()),
+        )
     });
     let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0u32;
-    for (bit, asked) in
-        [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, INTEL_RAY_ORDERED].into_iter().zip(asked)
+    for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_RAY_ORDERED]
+        .into_iter()
+        .zip(asked)
     {
         if intel_form_for(*asked, intel, wine) {
             forms |= bit;
         }
     }
-    forms
+    match lds_wave_fence_for(*lds_asked, intel, wine) {
+        LdsWaveFenceMode::Off => {}
+        LdsWaveFenceMode::Blind => forms |= INTEL_LDS_WAVE_FENCE,
+        LdsWaveFenceMode::Coalesced => forms |= INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED,
+    }
+    normalize_intel_forms(forms)
 }
 
 /// `LARP_RAY_ORDERED` ([`INTEL_RAY_ORDERED`]): inline ray-query validity checks in
@@ -3378,6 +3539,19 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let eligible_lds_fence = x.native.stage == HwStage::Cs
+            && !split_lds
+            && s.threads.is_some()
+            && s.lds_dwords > 0
+            && !super::by_hash::current_no_lds_fence();
+        let lds_mode = if eligible_lds_fence {
+            lds_wave_fence_mode()
+        } else {
+            LdsWaveFenceMode::Off
+        };
+        let intra_wave_lds = lds_mode == LdsWaveFenceMode::Coalesced
+            && has_unbarriered_lds_rw(p, x.st, &no_barrier);
+        let blind_lds_fence = lds_mode == LdsWaveFenceMode::Blind;
         Lower {
             s,
             x,
@@ -3426,6 +3600,9 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            intra_wave_lds,
+            blind_lds_fence,
+            lds_fence: LdsFenceState::Entry,
             lds_fences: 0,
             cs_group_size: match &x.native.io {
                 StageIo::Cs(cs) => cs.threads[0]
@@ -4195,6 +4372,11 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.lds_fence = if p.blocks[b].preds.is_empty() {
+                LdsFenceState::Fenced
+            } else {
+                LdsFenceState::Entry
+            };
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -8033,14 +8215,21 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        let lds_wave_fence = !self.split_lds
-            && self.x.native.stage == HwStage::Cs
-            && self.s.threads.is_some()
-            && self.s.lds_dwords > 0
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && lds_wave_fence_on()
-            && !super::by_hash::current_no_lds_fence();
+        let lds_access = if self.intra_wave_lds {
+            lds_mem_access(inst)
+        } else {
+            None
+        };
+        let lds_wave_fence = if self.blind_lds_fence {
+            lds_mem_access(inst).is_some()
+        } else {
+            match lds_access {
+                Some((true, false)) => !matches!(self.lds_fence, LdsFenceState::Fenced | LdsFenceState::AfterRead),
+                Some((false, true)) => !matches!(self.lds_fence, LdsFenceState::Fenced | LdsFenceState::AfterWrite),
+                Some(_) => self.lds_fence != LdsFenceState::Fenced,
+                None => false,
+            }
+        };
         if live.is_none() || lds_barrier || lds_wave_fence {
             self.close_span();
         }
@@ -8053,9 +8242,8 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         } else if lds_wave_fence {
             // (see [`lds_wave_fence_on`]: the order a console wave keeps between its lanes)
-            let (fence, void) = (self.s.m.i32(8), self.s.t.void);
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-            self.lds_fences += 1;
+            self.tgsm_fence();
+            self.lds_fence = LdsFenceState::Fenced;
         }
         if let Some(live) = live {
             // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
@@ -8083,6 +8271,8 @@ impl<'a> Lower<'a> {
                     self.vals.insert(v, Val::Missing(why));
                     self.floats.remove(&v);
                 }
+            } else {
+                self.after_lds_access(b, i, lds_access);
             }
             return Ok(());
         }
@@ -8117,6 +8307,7 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.lds_fence = LdsFenceState::Fenced;
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -8141,7 +8332,10 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } => Err("flat memory"),
         };
         match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.after_lds_access(b, i, lds_access);
+                Ok(())
+            }
             Err(why) if effect => Err(unsupported(offset, why)),
             Err(why) => {
                 for &(_, v) in &inst.writes {
@@ -8149,6 +8343,44 @@ impl<'a> Lower<'a> {
                     self.floats.remove(&v);
                 }
                 Ok(())
+            }
+        }
+    }
+
+    /// Thread-group shared-memory fence without thread-group execution sync (`GroupMemoryBarrier`).
+    /// Safe in divergent branches and multi-wave workgroups; blocks LLVM/IGC `LoadPRE` across
+    /// lane branches and flushes Intel async SLM stores before subsequent lane reads.
+    fn tgsm_fence(&mut self) {
+        let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        self.lds_fences += 1;
+    }
+
+    /// Update [`Self::lds_fence`] and emit a post-write [`Self::tgsm_fence`] when needed.
+    fn after_lds_access(&mut self, b: usize, i: usize, lds_access: Option<(bool, bool)>) {
+        if let Some((reads, writes)) = lds_access {
+            if writes {
+                let next = self.x.p.blocks[b].insts[i + 1..].iter().find_map(|ni| {
+                    if ni.name() == "s_barrier" && !self.no_barrier.contains(&b) {
+                        Some(Ok(()))
+                    } else {
+                        lds_mem_access(ni).map(Err)
+                    }
+                });
+                match next {
+                    Some(Ok(())) => {
+                        self.lds_fence = LdsFenceState::AfterWrite;
+                    }
+                    Some(Err((false, true))) if !reads => {
+                        self.lds_fence = LdsFenceState::AfterWrite;
+                    }
+                    _ => {
+                        self.tgsm_fence();
+                        self.lds_fence = LdsFenceState::Fenced;
+                    }
+                }
+            } else if reads {
+                self.lds_fence = LdsFenceState::AfterRead;
             }
         }
     }
@@ -17357,7 +17589,9 @@ mod walked_tests {
 #[cfg(test)]
 mod intel_form_tests {
     use super::{
-        INTEL_COMMITTED_GUARD, INTEL_RAY_ORDERED, TEST_INTEL_FORMS, committed_guard, intel_form_for, ray_ordered,
+        INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_RAY_ORDERED,
+        LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard, intel_form_for, intel_forms, lds_wave_fence_for,
+        lds_wave_fence_mode, lds_wave_fence_on, normalize_intel_forms, parse_lds_wave_fence, ray_ordered,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -17393,32 +17627,102 @@ mod intel_form_tests {
         assert!(ray_ordered());
         TEST_INTEL_FORMS.set(was);
     }
+
+    #[test]
+    fn lds_wave_fence_env_parsing_host_matrix_and_canonical_bits() {
+        assert_eq!(parse_lds_wave_fence(Some("0")), Some(LdsWaveFenceMode::Off));
+        assert_eq!(parse_lds_wave_fence(Some(" off ")), Some(LdsWaveFenceMode::Off));
+        assert_eq!(parse_lds_wave_fence(Some("FALSE")), Some(LdsWaveFenceMode::Off));
+        assert_eq!(parse_lds_wave_fence(Some("blind")), Some(LdsWaveFenceMode::Blind));
+        assert_eq!(parse_lds_wave_fence(Some("ALL")), Some(LdsWaveFenceMode::Blind));
+        assert_eq!(parse_lds_wave_fence(Some("1")), Some(LdsWaveFenceMode::Coalesced));
+        assert_eq!(parse_lds_wave_fence(Some("coalesced")), Some(LdsWaveFenceMode::Coalesced));
+        assert_eq!(parse_lds_wave_fence(Some("COALESCED")), Some(LdsWaveFenceMode::Coalesced));
+        assert_eq!(parse_lds_wave_fence(Some("")), None);
+        assert_eq!(parse_lds_wave_fence(None), None);
+
+        // Unset host defaults: Windows Intel -> Coalesced (4|16), NV/AMD/Wine -> Off (0).
+        assert_eq!(lds_wave_fence_for(None, true, false), LdsWaveFenceMode::Coalesced);
+        assert_eq!(lds_wave_fence_for(None, true, true), LdsWaveFenceMode::Off);
+        assert_eq!(lds_wave_fence_for(None, false, false), LdsWaveFenceMode::Off);
+        assert_eq!(lds_wave_fence_for(None, false, true), LdsWaveFenceMode::Off);
+        for (intel, wine) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(lds_wave_fence_for(Some(LdsWaveFenceMode::Off), intel, wine), LdsWaveFenceMode::Off);
+            assert_eq!(lds_wave_fence_for(Some(LdsWaveFenceMode::Blind), intel, wine), LdsWaveFenceMode::Blind);
+            assert_eq!(
+                lds_wave_fence_for(Some(LdsWaveFenceMode::Coalesced), intel, wine),
+                LdsWaveFenceMode::Coalesced
+            );
+        }
+
+        // Canonical bit normalization: bit 16 without bit 4 is cleared.
+        assert_eq!(normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED), 0);
+        assert_eq!(
+            normalize_intel_forms(INTEL_COMMITTED_GUARD | INTEL_LDS_WAVE_FENCE_COALESCED),
+            INTEL_COMMITTED_GUARD
+        );
+        assert_eq!(
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED),
+            INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED
+        );
+
+        let was = TEST_INTEL_FORMS.replace(Some(INTEL_LDS_WAVE_FENCE_COALESCED));
+        assert_eq!(intel_forms(), 0, "bit 16 without bit 4 must normalize to 0");
+        assert_eq!(lds_wave_fence_mode(), LdsWaveFenceMode::Off);
+        assert!(!lds_wave_fence_on());
+        TEST_INTEL_FORMS.set(Some(INTEL_LDS_WAVE_FENCE));
+        assert_eq!(intel_forms(), INTEL_LDS_WAVE_FENCE);
+        assert_eq!(lds_wave_fence_mode(), LdsWaveFenceMode::Blind);
+        assert!(lds_wave_fence_on());
+        TEST_INTEL_FORMS.set(Some(INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED));
+        assert_eq!(intel_forms(), INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED);
+        assert_eq!(lds_wave_fence_mode(), LdsWaveFenceMode::Coalesced);
+        assert!(lds_wave_fence_on());
+        TEST_INTEL_FORMS.set(was);
+    }
 }
 
 #[cfg(test)]
 mod lds_fence_tests {
-    use super::{INTEL_LDS_WAVE_FENCE, Parts, TEST_HOST_WAVE32, TEST_INTEL_FORMS, lower};
+    use super::{
+        INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, Lowered, Parts, TEST_HOST_WAVE32, TEST_INTEL_FORMS,
+        has_unbarriered_lds_rw, lower,
+    };
+    use crate::emit::validator;
     use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_BARRIER: u32 = 0xBF8A_0000;
 
-    /// A native 32-lane program in a 4x8 group (one console wave, as
-    /// `CS_GenerateShadowMasks_Checkerboard_NoHair`) that writes LDS and reads it back with no
-    /// `s_barrier`: with the LDS wave fence on, each access gets a shared-memory fence
-    /// (`dx.op.barrier` mode 8), so Intel IGC keeps the read after other lanes' writes; off
-    /// or suppressed by `Rule::NoLdsFence`, none.
-    #[test]
-    fn an_unsplit_wave_fences_its_lds_accesses() {
-        let words = [
-            0x7E02_0280,             // v_mov_b32 v1, 0
-            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
-            1 << 8 | 1,
-            0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
-            2 << 24 | 1,
-            S_ENDPGM,
-        ];
-        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    /// Golden BLAKE3 DXIL hashes recorded on unmodified `64ee528d` lowering for the 4x8
+    /// `ds_write_b32` -> `ds_read_b32` compute shader.
+    const GOLDEN_UNBARRIERED_OFF: &str =
+        "52bac24e212a247cfaa746898e6b1162fef16273704ab8a3624d9703ccf7a918";
+    const GOLDEN_UNBARRIERED_BLIND: &str =
+        "da0e933e1597c3f8b425aa461ae27adaa9a669d15eae01e61c4aa25a26a3d183";
+
+    fn validate_dxil(dxil: &[u8], label: &str) {
+        let mut copy = dxil.to_vec();
+        #[cfg(windows)]
+        {
+            let explicit = validator::Validator::default_path();
+            if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
+                let mut val = validator::Validator::load(explicit.as_deref())
+                    .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
+                val.validate(&mut copy)
+                    .unwrap_or_else(|e| panic!("dxil.dll rejected {label}: {e}"));
+            }
+        }
+        #[cfg(not(windows))]
+        if let Ok(mut val) = validator::Validator::load(None) {
+            val.validate(&mut copy)
+                .unwrap_or_else(|e| panic!("dxil.dll rejected {label}: {e}"));
+        }
+    }
+
+    fn lower_cs_lds(words: &[u32], forms: u32, suppressed: bool) -> (bool, Lowered) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
@@ -17440,32 +17744,198 @@ mod lds_fence_tests {
         };
         let p = ir::build(&native.code, false, 16).unwrap();
         let st = structure::structure(&p).unwrap();
+        let unbarriered = has_unbarriered_lds_rw(&p, &st, &std::collections::HashSet::new());
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        let run = |on: bool, suppressed: bool| {
-            let wave = TEST_HOST_WAVE32.replace(Some(true));
-            let fence = TEST_INTEL_FORMS.replace(Some(if on { INTEL_LDS_WAVE_FENCE } else { 0 }));
-            let no_fence = super::super::by_hash::TEST_NO_LDS_FENCE.replace(suppressed);
-            let lowered = lower(&Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: vec![],
-                outputs: vec![],
-                prims: vec![],
-                mesh_stride: 0,
-            });
-            super::super::by_hash::TEST_NO_LDS_FENCE.set(no_fence);
-            TEST_INTEL_FORMS.set(fence);
-            TEST_HOST_WAVE32.set(wave);
-            lowered.expect("a 32-lane LDS program lowers")
-        };
-        let fenced = run(true, false);
-        assert_eq!(fenced.lds_fences, 2, "the write and the read each take a fence");
-        assert_eq!(fenced.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
-        assert_eq!(run(false, false).lds_fences, 0, "no fence with the switch off");
-        assert_eq!(run(true, true).lds_fences, 0, "no fence when Rule::NoLdsFence suppresses it");
+        let wave = TEST_HOST_WAVE32.replace(Some(true));
+        let fence = TEST_INTEL_FORMS.replace(Some(forms));
+        let no_fence = super::super::by_hash::TEST_NO_LDS_FENCE.replace(suppressed);
+        let lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        });
+        super::super::by_hash::TEST_NO_LDS_FENCE.set(no_fence);
+        TEST_INTEL_FORMS.set(fence);
+        TEST_HOST_WAVE32.set(wave);
+        (unbarriered, lowered.expect("a 32-lane LDS program lowers"))
+    }
+
+    /// A native 32-lane program in a 4x8 group (one console wave, as
+    /// `CS_GenerateShadowMasks_Checkerboard_NoHair`) that writes LDS and reads it back with no
+    /// `s_barrier`:
+    /// - `forms == 0` (and orphaned bit 16 normalized to 0): 0 fences, byte-identical to golden `64ee528d` DXIL
+    /// - `forms == 4` (blind): 2 fences (before both write and read), byte-identical to golden `64ee528d` blind DXIL
+    /// - `forms == 4 | 16` (coalesced): 1 fence between write and read, 0 when barriered or `Rule::NoLdsFence`
+    #[test]
+    fn an_unsplit_wave_fences_its_lds_accesses() {
+        let words = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+            2 << 24 | 1,
+            S_ENDPGM,
+        ];
+        let (unbar_off, off) = lower_cs_lds(&words, 0, false);
+        let (_, orphan_coal) = lower_cs_lds(&words, INTEL_LDS_WAVE_FENCE_COALESCED, false);
+        let (_, blind) = lower_cs_lds(&words, INTEL_LDS_WAVE_FENCE, false);
+        let (_, coalesced) = lower_cs_lds(&words, INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED, false);
+        let (_, suppressed) = lower_cs_lds(&words, INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED, true);
+
+        assert!(unbar_off, "ds_write -> ds_read without s_barrier must be flagged");
+        assert_eq!(off.lds_fences, 0, "off mode emits 0 fences");
+        assert_eq!(
+            blake3::hash(&off.dxil).to_hex().as_str(),
+            GOLDEN_UNBARRIERED_OFF,
+            "forms == 0 must be byte-identical to golden 64ee528d DXIL"
+        );
+        assert_eq!(orphan_coal.lds_fences, 0, "bit 16 without bit 4 normalizes to Off");
+        assert_eq!(
+            blake3::hash(&orphan_coal.dxil).to_hex().as_str(),
+            GOLDEN_UNBARRIERED_OFF,
+            "normalized bit 16 without bit 4 must match golden forms == 0 DXIL"
+        );
+        assert_eq!(blind.lds_fences, 2, "blind mode fences before both write and read");
+        assert_eq!(
+            blake3::hash(&blind.dxil).to_hex().as_str(),
+            GOLDEN_UNBARRIERED_BLIND,
+            "blind mode must be byte-identical to golden 64ee528d blind DXIL"
+        );
+        assert_eq!(blind.cs_group_size, 32, "4x8 threadgroup reports 32 threads");
+        assert_eq!(coalesced.lds_fences, 1, "coalesced mode emits 1 fence between write and read");
+        assert_eq!(suppressed.lds_fences, 0, "Rule::NoLdsFence suppresses coalesced fences");
+        assert_eq!(
+            lower_cs_lds(&words, INTEL_LDS_WAVE_FENCE, true).1.lds_fences,
+            0,
+            "Rule::NoLdsFence suppresses blind fences"
+        );
+
+        // Barriered write -> s_barrier -> read: coalesced emits 0 extra fences.
+        let barriered_words = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v1
+            1 << 8 | 1,
+            S_BARRIER,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+            2 << 24 | 1,
+            S_ENDPGM,
+        ];
+        let (bar_unbar, bar_coal) = lower_cs_lds(
+            &barriered_words,
+            INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED,
+            false,
+        );
+        assert!(!bar_unbar, "ds_write -> s_barrier -> ds_read must not be flagged");
+        assert_eq!(bar_coal.lds_fences, 0, "barriered LDS CS needs no extra TGSM fence");
+
+        validate_dxil(&off.dxil, "lds off");
+        validate_dxil(&blind.dxil, "lds blind");
+        validate_dxil(&coalesced.dxil, "lds coalesced");
+        validate_dxil(&bar_coal.dxil, "lds barriered coalesced");
+    }
+
+    #[test]
+    fn coalescer_handles_loop_backedge_atomics_wave_ops_and_swizzles() {
+        let coal = INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED;
+
+        // 1. Loop back-edge: read at loop start, write at loop end without s_barrier.
+        let loop_words = [
+            0xBE80_0382,             // s_mov_b32 s0, 2
+            0x7E02_0280,             // v_mov_b32 v1, 0  (loop header)
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v2, v1
+            2 << 24 | 1,
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v2
+            2 << 8 | 1,
+            0x8080_8100,             // s_sub_u32 s0, s0, 1
+            0xBF0A_8000,             // s_cmp_lt_u32 s0, 0
+            0xBF84_0000 | 0xFFF9,    // s_cbranch_scc0 back to loop header
+            S_ENDPGM,
+        ];
+        let (loop_unbar, loop_coal) = lower_cs_lds(&loop_words, coal, false);
+        assert!(loop_unbar, "loop read->write back-edge must be detected");
+        assert!(
+            loop_coal.lds_fences >= 2,
+            "loop back-edge needs pre/post fences across iterations, got {}",
+            loop_coal.lds_fences
+        );
+        validate_dxil(&loop_coal.dxil, "lds loop back-edge coalesced");
+
+        // 2. LDS atomic RMW: write -> ds_add_u32 -> read must flush dirty write before atomic
+        //    and flush atomic write before read.
+        let atomic_rw_words = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x7E04_0281,             // v_mov_b32 v2, 1
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v2
+            2 << 8 | 1,
+            0x36 << 26 | 0x00 << 18, // ds_add_u32 v1, v2
+            2 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v3, v1
+            3 << 24 | 1,
+            S_ENDPGM,
+        ];
+        let (atomic_unbar, atomic_coal) = lower_cs_lds(&atomic_rw_words, coal, false);
+        assert!(atomic_unbar, "write -> ds_add_u32 -> read must be detected");
+        assert_eq!(atomic_coal.lds_fences, 2, "must fence before atomic and after atomic");
+        validate_dxil(&atomic_coal.dxil, "lds write->atomic->read coalesced");
+
+        // 3. Sub-dword write (ds_write_b8 lowers to atomic And/Or RMW): write_b32 -> write_b8 -> read_b32
+        //    must flush before write_b8 and before read_b32.
+        let subdword_words = [
+            0x7E02_0280,             // v_mov_b32 v1, 0
+            0x7E04_0281,             // v_mov_b32 v2, 1
+            0x36 << 26 | 0x0D << 18, // ds_write_b32 v1, v2
+            2 << 8 | 1,
+            0x36 << 26 | 0x1E << 18, // ds_write_b8 v1, v2
+            2 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32 v3, v1
+            3 << 24 | 1,
+            S_ENDPGM,
+        ];
+        let (sub_unbar, sub_coal) = lower_cs_lds(&subdword_words, coal, false);
+        assert!(sub_unbar, "ds_write_b32 -> ds_write_b8 -> ds_read_b32 must be detected");
+        assert_eq!(sub_coal.lds_fences, 2, "sub-dword RMW write must fence before and after");
+        validate_dxil(&sub_coal.dxil, "lds sub-dword write coalesced");
+
+        // 4. Wave intrinsic (v_readlane_b32) between ds_read and ds_write must NOT clear dirty state.
+        let wave_between_words = [
+            0x7E02_0280,                              // v_mov_b32 v1, 0
+            0x36 << 26 | 0x36 << 18,                  // ds_read_b32 v2, v1
+            2 << 24 | 1,
+            0xD400_0000 | (0x360 << 16) | 2,          // v_readlane_b32 s2, v2, 0
+            (256 + 2) | (128 << 9),
+            0x36 << 26 | 0x0D << 18,                  // ds_write_b32 v1, v2
+            2 << 8 | 1,
+            S_ENDPGM,
+        ];
+        let (wave_unbar, wave_coal) = lower_cs_lds(&wave_between_words, coal, false);
+        assert!(wave_unbar, "ds_read -> v_readlane -> ds_write must still be flagged");
+        assert_eq!(
+            wave_coal.lds_fences, 2,
+            "v_readlane must not clear AfterRead: need pre-write WAR fence + post-write flush"
+        );
+        validate_dxil(&wave_coal.dxil, "lds wave intrinsic between read and write");
+
+        // 5. ds_swizzle_b32 and ds_bpermute_b32 do not touch LDS memory: 0 fences in all modes.
+        let swizzle_only_words = [
+            0x7E02_0280,                         // v_mov_b32 v1, 0
+            0x36 << 26 | 0x35 << 18 | 0x801F,    // ds_swizzle_b32 v2, v1 offset:0x801F
+            2 << 24 | 1,
+            0x36 << 26 | 0xB3 << 18,             // ds_bpermute_b32 v3, v1, v2
+            3 << 24 | 2 << 8 | 1,
+            S_ENDPGM,
+        ];
+        let (swiz_unbar, swiz_coal) = lower_cs_lds(&swizzle_only_words, coal, false);
+        let (_, swiz_blind) = lower_cs_lds(&swizzle_only_words, INTEL_LDS_WAVE_FENCE, false);
+        assert!(!swiz_unbar, "ds_swizzle / ds_bpermute must not be flagged as LDS RW");
+        assert_eq!(swiz_coal.lds_fences, 0, "coalesced mode emits 0 fences for swizzle/bpermute");
+        assert_eq!(swiz_blind.lds_fences, 0, "blind mode emits 0 fences for swizzle/bpermute");
+        validate_dxil(&swiz_coal.dxil, "lds swizzle/bpermute coalesced");
     }
 }
