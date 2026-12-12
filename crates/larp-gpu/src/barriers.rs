@@ -81,7 +81,13 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0,
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+    D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -96,6 +102,12 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_RTAS_POSTBUILD: u32 =
+    D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32;
+const SYNC_BUILD_RTAS: u32 =
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+const SYNC_COPY_RTAS: u32 =
+    D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -104,6 +116,10 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RTAS_READ: u32 =
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+const ACCESS_RTAS_WRITE: u32 =
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -919,6 +935,16 @@ pub(crate) enum Wait {
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
+    /// Before host ray-tracing builds and their position-copy passes.
+    RtBeforeBuild,
+    /// Between host BLAS/TLAS builds or overlapping intra-batch builds.
+    RtBlasToTlas,
+    /// Before host ray-tracing acceleration-structure copy/compaction and its position-copy dispatch.
+    RtBeforeAsCopy,
+    /// Before host ray-tracing instance/position-array compute pass.
+    RtBeforePositionPass,
+    /// After host ray-tracing builds, copies, or post-build/instance-rewrite passes.
+    RtAfter,
 }
 
 impl Wait {
@@ -946,6 +972,55 @@ impl Wait {
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::RtBeforeBuild => Global {
+                sync: [
+                    SYNC_ALL_SHADING | SYNC_COPY | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD,
+                    SYNC_BUILD_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COMPUTE_SHADING,
+                ],
+                access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_SHADER_RESOURCE | ACCESS_RTAS_WRITE | ACCESS_RTAS_READ,
+                    ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_RTAS_READ,
+                ],
+            },
+            Wait::RtBlasToTlas => Global {
+                sync: [SYNC_BUILD_RTAS, SYNC_BUILD_RTAS],
+                access: [
+                    ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+                    ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+                ],
+            },
+            Wait::RtBeforeAsCopy => Global {
+                sync: [
+                    SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_ALL_SHADING,
+                    SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING,
+                ],
+                access: [
+                    ACCESS_RTAS_WRITE | ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
+                    ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+                ],
+            },
+            Wait::RtBeforePositionPass => Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_SHADER_RESOURCE,
+                    ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
+                ],
+            },
+            Wait::RtAfter => Global {
+                sync: [
+                    SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COMPUTE_SHADING | SYNC_COPY,
+                    SYNC_ALL,
+                ],
+                access: [
+                    ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                    ACCESS_RTAS_READ
+                        | ACCESS_RTAS_WRITE
+                        | ACCESS_SHADER_RESOURCE
+                        | ACCESS_UNORDERED_ACCESS
+                        | ACCESS_COPY_SOURCE
+                        | ACCESS_COPY_DEST,
+                ],
+            },
         }
     }
 
@@ -957,6 +1032,11 @@ impl Wait {
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
+            Wait::RtBeforeBuild => "before host ray-tracing builds",
+            Wait::RtBlasToTlas => "between host BLAS and TLAS builds",
+            Wait::RtBeforeAsCopy => "before host ray-tracing structure copy",
+            Wait::RtBeforePositionPass => "before host ray-tracing position/instance pass",
+            Wait::RtAfter => "after host ray-tracing work",
         }
     }
 
@@ -968,6 +1048,10 @@ impl Wait {
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
+            Wait::RtBeforeBuild | Wait::RtBlasToTlas | Wait::RtBeforeAsCopy | Wait::RtBeforePositionPass => {
+                stats::SITE_RT_BEFORE
+            }
+            Wait::RtAfter => stats::SITE_RT_AFTER,
         }
     }
 }
@@ -1565,7 +1649,9 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_RT_BEFORE: usize = 34;
+    pub(crate) const SITE_RT_AFTER: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1733,7 +1819,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} before and {:.1} after host RT; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -1743,6 +1829,8 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_RT_BEFORE],
+            c[SITE_RT_AFTER],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -1873,5 +1961,126 @@ mod tests {
             },
         ];
         assert_eq!(group_barrier_count(2, malformed.as_ptr().cast()), 5);
+    }
+
+    #[test]
+    fn rt_wait_barriers_cover_rtas_and_all_shading() {
+        assert_eq!(
+            Wait::RtBeforeBuild.global(),
+            Global {
+                sync: [
+                    SYNC_ALL_SHADING | SYNC_COPY | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD,
+                    SYNC_BUILD_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COMPUTE_SHADING,
+                ],
+                access: [
+                    ACCESS_UNORDERED_ACCESS
+                        | ACCESS_COPY_DEST
+                        | ACCESS_SHADER_RESOURCE
+                        | ACCESS_RTAS_WRITE
+                        | ACCESS_RTAS_READ,
+                    ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_RTAS_READ,
+                ],
+            }
+        );
+        assert_eq!(
+            Wait::RtBlasToTlas.global(),
+            Global {
+                sync: [SYNC_BUILD_RTAS, SYNC_BUILD_RTAS],
+                access: [
+                    ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+                    ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+                ],
+            }
+        );
+        assert_eq!(
+            Wait::RtBeforeAsCopy.global(),
+            Global {
+                sync: [
+                    SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_ALL_SHADING,
+                    SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING,
+                ],
+                access: [
+                    ACCESS_RTAS_WRITE | ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
+                    ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+                ],
+            }
+        );
+        assert_eq!(
+            Wait::RtBeforePositionPass.global(),
+            Global {
+                sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST | ACCESS_SHADER_RESOURCE,
+                    ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
+                ],
+            }
+        );
+        assert_eq!(
+            Wait::RtAfter.global(),
+            Global {
+                sync: [
+                    SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COMPUTE_SHADING | SYNC_COPY,
+                    SYNC_ALL,
+                ],
+                access: [
+                    ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                    ACCESS_RTAS_READ
+                        | ACCESS_RTAS_WRITE
+                        | ACCESS_SHADER_RESOURCE
+                        | ACCESS_UNORDERED_ACCESS
+                        | ACCESS_COPY_SOURCE
+                        | ACCESS_COPY_DEST,
+                ],
+            }
+        );
+
+        let rt_waits = [
+            Wait::RtBeforeBuild,
+            Wait::RtBlasToTlas,
+            Wait::RtBeforeAsCopy,
+            Wait::RtBeforePositionPass,
+            Wait::RtAfter,
+        ];
+        for w in rt_waits {
+            let g = w.global();
+            for i in 0..2 {
+                assert_ne!(g.sync[i], SYNC_NONE, "sync[{i}] must not be SYNC_NONE");
+                if g.sync[i] & SYNC_ALL != 0 {
+                    assert_eq!(g.sync[i], SYNC_ALL, "SYNC_ALL must not be combined with other sync bits");
+                }
+                assert_eq!(g.access[i] & ACCESS_NO_ACCESS, 0, "access[{i}] must not include ACCESS_NO_ACCESS");
+                if g.access[i] & ACCESS_RTAS_WRITE != 0 {
+                    assert_ne!(
+                        g.sync[i] & (SYNC_ALL | SYNC_BUILD_RTAS | SYNC_COPY_RTAS),
+                        0,
+                        "ACCESS_RTAS_WRITE requires compatible RTAS sync"
+                    );
+                }
+                if g.access[i] & ACCESS_COPY_DEST != 0 {
+                    assert_ne!(
+                        g.sync[i] & (SYNC_ALL | SYNC_COPY),
+                        0,
+                        "ACCESS_COPY_DEST requires SYNC_COPY or SYNC_ALL"
+                    );
+                }
+            }
+        }
+
+        let all = [
+            Wait::ClampAfter,
+            Wait::CopyBefore,
+            Wait::CopyBetween,
+            Wait::CopyAfter,
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump,
+            Wait::RtBeforeBuild,
+            Wait::RtBlasToTlas,
+            Wait::RtBeforeAsCopy,
+            Wait::RtBeforePositionPass,
+            Wait::RtAfter,
+        ];
+        for w in all {
+            assert!(w.global().global_takes(), "global_takes failed for a Wait variant");
+        }
     }
 }

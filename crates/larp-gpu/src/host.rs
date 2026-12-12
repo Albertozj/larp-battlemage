@@ -34,6 +34,11 @@ pub(crate) const INTEL: u32 = 0x8086;
 /// could not be asked): stored once when the device is made ([`record_host_vendor`]).
 static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the selected host device reported `D3D12_OPTIONS12.EnhancedBarriersSupported`
+/// and `ID3D12GraphicsCommandList7` support (`enhanced_barriers`).
+static ENHANCED_BARRIERS_SUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Stores the host adapter's vendor id. A vendor of 0 (not known) leaves what is stored.
 fn record_host_vendor(vendor: u32) {
     if vendor != 0 {
@@ -45,6 +50,12 @@ fn record_host_vendor(vendor: u32) {
 /// no device: what asks is a pipeline or a command, which has one.
 pub(crate) fn host_vendor() -> u32 {
     HOST_VENDOR.load(Ordering::Relaxed)
+}
+
+/// Whether the host device confirmed `D3D12_OPTIONS12.EnhancedBarriersSupported` and
+/// `ID3D12GraphicsCommandList7` support when created.
+pub(crate) fn enhanced_barriers_supported() -> bool {
+    ENHANCED_BARRIERS_SUPPORTED.load(Ordering::Relaxed)
 }
 
 /// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
@@ -3740,7 +3751,9 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
                 "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
                  which the layer requires",
             )
-        })
+        })?;
+    ENHANCED_BARRIERS_SUPPORTED.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Places of a list's `held_lately`.
