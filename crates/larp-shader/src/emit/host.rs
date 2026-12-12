@@ -125,6 +125,22 @@ impl Host {
         }
     }
 
+    /// Whether this device reports `D3D12_OPTIONS4::Native16BitShaderOpsSupported`.
+    pub fn native_16bit(&self) -> bool {
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        // SAFETY: plain CheckFeatureSupport query into a valid output struct.
+        unsafe {
+            self.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut o4).cast(),
+                    size_of_val(&o4) as u32,
+                )
+                .is_ok()
+                && o4.Native16BitShaderOpsSupported.as_bool()
+        }
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.

@@ -49,77 +49,78 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let limit = larp_shader::emit::loop_limit();
-        if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::info!(
-                limit,
-                "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
+    BUILD.get_or_init(|| build_for(larp_shader::emit::intel_forms()))
+}
+
+fn build_for(intel_forms: u32) -> [u8; 32] {
+    let limit = larp_shader::emit::loop_limit();
+    if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
+        tracing::info!(
+            limit,
+            "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
+        );
+    }
+    let mut hash = blake3::Hasher::new();
+    for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(&limit.to_le_bytes());
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    // And whether the host runs waves of 32 (wave64 programs are made
+    // for them then), whether AMD BVH atomic fences are active, and the
+    // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
+    // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
+    // the environment says. And the NVIDIA float forms (`LARP_HOST_FLOAT`),
+    // which are 0 on any other host.
+    hash.update(&[
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        u8::from(larp_shader::emit::coherent_views_enabled()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
+    ]);
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+    // And whether the host is NVIDIA's, whose graphics stages read user
+    // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // So are the switches a translation reads: without them here a
+    // run with a translator switch set is served the translations an
+    // earlier run of the same executable cached with the switch unset.
+    for name in larp_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether AMD BVH atomic fences are active, and the
-        // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
-        // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
-        // the environment says. And the NVIDIA float forms (`LARP_HOST_FLOAT`),
-        // which are 0 on any other host.
-        hash.update(&[
-            u8::from(larp_shader::emit::host_uses_wave32()),
-            u8::from(larp_shader::emit::bvh_fences_enabled()),
-            u8::from(larp_shader::emit::heap_first_lane_enabled()),
-            u8::from(larp_shader::emit::coherent_views_enabled()),
-            u8::from(larp_shader::emit::loop_exit()),
-            u8::from(larp_shader::emit::join_edges()),
-        ]);
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
-        // included (the host device is made by now, as for the fences above): nothing when
-        // it takes no program, so the keys of other hosts stay as they were.
-        if let Some(value) = larp_shader::emit::no_live_quads_key() {
-            hash.update(b"LARP_NO_LIVE_QUADS=");
-            hash.update(value.as_bytes());
-            hash.update(&[0]);
-        }
-        // And the forms for an Intel card under Windows (`larp_shader::emit::intel_forms`:
-        // the host's default and what their variables ask), as `LARP_NO_LIVE_QUADS` above:
-        // nothing where none is on, so the keys of other hosts stay as they were.
-        let intel_forms = larp_shader::emit::intel_forms();
-        if intel_forms != 0 {
-            hash.update(b"INTEL_FORMS=");
-            hash.update(&intel_forms.to_le_bytes());
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
-    })
+        hash.update(&[0]);
+    }
+    // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+    // included (the host device is made by now, as for the fences above): nothing when
+    // it takes no program, so the keys of other hosts stay as they were.
+    if let Some(value) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    // And the forms for an Intel card under Windows (`larp_shader::emit::intel_forms`:
+    // the host's default and what their variables ask), as `LARP_NO_LIVE_QUADS` above:
+    // nothing where none is on, so the keys of other hosts stay as they were.
+    if intel_forms != 0 {
+        hash.update(b"INTEL_FORMS=");
+        hash.update(&intel_forms.to_le_bytes());
+        hash.update(&[0]);
+    }
+    // And which clean-up passes ran over the translated code.
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The translation of a console shader container, from the cache when
@@ -566,4 +567,29 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+#[test]
+fn intel_forms_native_f16_toggles_build_key_while_zero_stays_unchanged() {
+    use larp_shader::emit::{
+        INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16,
+        INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
+    };
+    let zero_a = build_for(0);
+    let zero_b = build_for(0);
+    assert_eq!(zero_a, zero_b);
+
+    let only_f16 = build_for(INTEL_NATIVE_F16);
+    assert_ne!(zero_a, only_f16, "setting bit 32 must change shader_cache build key");
+
+    let base = INTEL_COMMITTED_GUARD
+        | INTEL_TABLE_ATOMICS
+        | INTEL_LDS_WAVE_FENCE
+        | INTEL_RAY_ORDERED
+        | INTEL_LDS_WAVE_FENCE_COALESCED;
+    let base_key = build_for(base);
+    let base_with_f16 = build_for(base | INTEL_NATIVE_F16);
+    assert_ne!(zero_a, base_key);
+    assert_ne!(base_key, base_with_f16, "toggling bit 32 on Intel forms must change shader_cache build key");
 }

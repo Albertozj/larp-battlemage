@@ -497,12 +497,13 @@ fn translation_settings() -> [u8; 32] {
     translation_settings_for(
         larp_shader::emit::host_float_bits(),
         larp_shader::emit::no_live_quads_key().as_deref(),
+        larp_shader::emit::intel_forms(),
     )
 }
 
-/// [`translation_settings`], with the host's float bits and resolved `LARP_NO_LIVE_QUADS`
-/// key given so tests can prove they change the identity.
-fn translation_settings_for(float_bits: u32, no_live_quads: Option<&str>) -> [u8; 32] {
+/// [`translation_settings`], with the host's float bits, resolved `LARP_NO_LIVE_QUADS`
+/// key, and `intel_forms` given so tests can prove they change the identity.
+fn translation_settings_for(float_bits: u32, no_live_quads: Option<&str>, intel_forms: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -524,7 +525,6 @@ fn translation_settings_for(float_bits: u32, no_live_quads: Option<&str>) -> [u8
         hash.update(&[0]);
     }
     // The Intel forms, as the shader cache's identity takes them: nothing where none is on.
-    let intel_forms = larp_shader::emit::intel_forms();
     if intel_forms != 0 {
         hash.update(b"INTEL_FORMS=");
         hash.update(&intel_forms.to_le_bytes());
@@ -645,9 +645,9 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0, None), translation_settings_for(1, None));
-        assert_ne!(translation_settings_for(1, None), translation_settings_for(0b111, None));
-        assert_eq!(translation_settings_for(0b101, None), translation_settings_for(0b101, None));
+        assert_ne!(translation_settings_for(0, None, 0), translation_settings_for(1, None, 0));
+        assert_ne!(translation_settings_for(1, None, 0), translation_settings_for(0b111, None, 0));
+        assert_eq!(translation_settings_for(0b101, None, 0), translation_settings_for(0b101, None, 0));
     }
 
     #[test]
@@ -655,13 +655,35 @@ mod tests {
         // `shader_cache::build` hashes `no_live_quads_key()` the same way;
         // changing between off (`None`), `depth_only`, and `all` must change
         // the manifest identity so stale blobs are not reused.
-        let off = translation_settings_for(0, None);
-        let depth = translation_settings_for(0, Some("depth_only"));
-        let all = translation_settings_for(0, Some("all"));
+        let off = translation_settings_for(0, None, 0);
+        let depth = translation_settings_for(0, Some("depth_only"), 0);
+        let all = translation_settings_for(0, Some("all"), 0);
         assert_ne!(off, depth);
         assert_ne!(depth, all);
         assert_ne!(off, all);
-        assert_eq!(depth, translation_settings_for(0, Some("depth_only")));
+        assert_eq!(depth, translation_settings_for(0, Some("depth_only"), 0));
+    }
+
+    #[test]
+    fn intel_forms_native_f16_changes_the_translation_identity() {
+        use larp_shader::emit::{
+            INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16,
+            INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
+        };
+        let zero = translation_settings_for(0, None, 0);
+        assert_eq!(zero, translation_settings_for(0, None, 0));
+        let only_f16 = translation_settings_for(0, None, INTEL_NATIVE_F16);
+        assert_ne!(zero, only_f16, "setting bit 32 must change manifest translation identity");
+
+        let base = INTEL_COMMITTED_GUARD
+            | INTEL_TABLE_ATOMICS
+            | INTEL_LDS_WAVE_FENCE
+            | INTEL_RAY_ORDERED
+            | INTEL_LDS_WAVE_FENCE_COALESCED;
+        let base_id = translation_settings_for(0, None, base);
+        let base_with_f16 = translation_settings_for(0, None, base | INTEL_NATIVE_F16);
+        assert_ne!(zero, base_id);
+        assert_ne!(base_id, base_with_f16, "toggling bit 32 must change manifest translation identity");
     }
 
     #[test]
