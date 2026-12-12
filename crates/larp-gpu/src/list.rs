@@ -235,7 +235,6 @@ pub(crate) fn tables_done(lists: &[This]) {
 /// host knows them by: its earlier parts, then the one it records in.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn host_parts(this: This) -> Vec<usize> {
-    use windows::core::Interface;
     if this.is_null() {
         return Vec::new();
     }
@@ -243,7 +242,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     // into it.
     let list = unsafe { &*this.cast::<List>() };
     (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
-        .map(|h| h.list.as_raw() as usize)
+        .map(|h| h.list_raw() as usize)
         .collect()
 }
 
@@ -407,7 +406,8 @@ fn list_cut() -> u32 {
                 units,
                 eff,
                 mesh = list_cut_mesh(),
-                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, 1 a title call), so that none runs past the first piece of its command memory (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH: a mesh dispatch's units)"
+                kept = crate::mesh_rest::kept_units(),
+                "title lists are cut into host lists of this many units (4 a draw, `mesh` a mesh dispatch, `kept` a kept mesh draw, 1 a title call), so that none runs past the first piece of its command memory (LARP_LIST_CUT=0: not; LARP_LIST_CUT_MESH / LARP_LIST_CUT_MESH_KEPT)"
             );
         }
         units
@@ -463,6 +463,15 @@ fn decide_cut(current_units: u32, add_units: u32, limit: u32, is_intel: bool) ->
         CutDecision::Cut {
             next_units: replay_overhead_units(is_intel).saturating_add(add_units),
         }
+    }
+}
+
+fn decide_cut_before_mesh(current_units: u32, mesh_units: u32, limit: u32, is_intel: bool) -> Option<u32> {
+    let eff = effective_cut_limit(limit, is_intel);
+    if eff > 0 && current_units.saturating_add(mesh_units) >= eff {
+        Some(replay_overhead_units(is_intel))
+    } else {
+        None
     }
 }
 
@@ -675,6 +684,41 @@ fn maybe_cut(this: This, units: u32) {
         CutDecision::Keep(next) => list.cut_units = next,
         CutDecision::Cut { .. } => cut_long_list(list, units),
     }
+}
+
+/// Before a mesh dispatch or indirect mesh draw: cuts onto a fresh host list if the
+/// upcoming draw would reach [`list_cut`] (with Intel safety margin). Probes with full
+/// `list_cut_mesh()` so a pipeline switch never overshoots `effective_cut_limit` past the
+/// first command-memory page. Actual units are charged after the draw via [`maybe_cut_mesh`].
+fn maybe_cut_before_mesh(this: This) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; single-threaded recording.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let mesh_units = list_cut_mesh();
+    if decide_cut_before_mesh(list.cut_units, mesh_units, limit, crate::host::is_intel()).is_some() {
+        cut_long_list(list, 0);
+    }
+}
+
+/// Charges a recorded mesh draw toward [`list_cut`]: `kept_units()` when the
+/// draw kept the pipeline bound before it (`LARP_MESH_RUN`), else `list_cut_mesh()`.
+fn maybe_cut_mesh(this: This, kept: bool) {
+    let limit = list_cut();
+    if limit == 0 || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; single-threaded recording.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let mesh_units = list_cut_mesh();
+    let units = if kept {
+        crate::mesh_rest::kept_units().min(mesh_units)
+    } else {
+        mesh_units
+    };
+    list.cut_units = list.cut_units.saturating_add(units);
 }
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
@@ -1509,7 +1553,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.list().ResourceBarrier(host) };
         }
     }
     0
@@ -1617,17 +1661,18 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            let l = list.list();
+            l.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            l.ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            l.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            list.list().CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -1699,7 +1744,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        unsafe { list.list().CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1859,7 +1904,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
-        list.list.CopyTextureRegion(
+        list.list().CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
             y,
@@ -1903,8 +1948,9 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        let l = list.list();
+        l.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        l.ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1985,7 +2031,7 @@ fn read_back(
         // footprint lies in the copy (checked above); the box is the
         // title's.
         unsafe {
-            list.list
+            list.list()
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -2014,7 +2060,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
+        list.list()
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
@@ -2059,7 +2105,7 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
-        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     list.keep(buffer);
     true
@@ -2116,10 +2162,10 @@ extern "system" fn resolve(
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+            let l = list.list();
             if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+                l.ResolveSubresource(to, dst_sub, from, src_sub, format);
+            } else if let Ok(list1) = l.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -2195,7 +2241,7 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        list.list().ClearRenderTargetView(rtv, color, rects);
     }
 }
 
@@ -2249,7 +2295,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
+        list.list()
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };
 }
@@ -2763,8 +2809,16 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        super::maybe_cut(this, super::list_cut_mesh());
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::maybe_cut_before_mesh(this);
+        let mut drawn: Option<bool> = None;
+        with_state(this, |list, s| {
+            if s.dispatch_mesh(list, x) {
+                drawn = Some(s.take_mesh_draw_kept());
+            }
+        });
+        if let Some(kept) = drawn {
+            super::maybe_cut_mesh(this, kept);
+        }
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2783,8 +2837,16 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        super::maybe_cut(this, super::list_cut_mesh());
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::maybe_cut_before_mesh(this);
+        let mut drawn: Option<bool> = None;
+        with_state(this, |list, s| {
+            if s.dispatch_mesh(list, x) {
+                drawn = Some(s.take_mesh_draw_kept());
+            }
+        });
+        if let Some(kept) = drawn {
+            super::maybe_cut_mesh(this, kept);
+        }
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2843,13 +2905,24 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        maybe_cut(this, if kind == MESH { list_cut_mesh() } else { 4 });
+        if kind == MESH {
+            maybe_cut_before_mesh(this);
+        } else {
+            maybe_cut(this, 4);
+        }
+        let mut mesh_kept = false;
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if ran && kind == MESH {
+                mesh_kept = s.take_mesh_draw_kept();
+            }
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
+        if ran && kind == MESH {
+            maybe_cut_mesh(this, mesh_kept);
+        }
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -3782,5 +3855,31 @@ mod list_cut_tests {
         assert_eq!(histogram_bucket(169), 6);
         assert_eq!(histogram_bucket(192), 6);
         assert_eq!(histogram_bucket(193), 7);
+    }
+
+    #[test]
+    fn mesh_pre_cut_and_kept_budget_never_exceed_intel_eff_168() {
+        // Boundary checks for eff = 168 (limit = 192, is_intel = true, mesh_units = 16).
+        assert_eq!(decide_cut_before_mesh(151, 16, 192, true), None);
+        assert_eq!(decide_cut_before_mesh(152, 16, 192, true), Some(8));
+        assert_eq!(decide_cut_before_mesh(160, 16, 192, true), Some(8));
+        // Non-Intel disabled (limit = 0): never cuts before mesh.
+        assert_eq!(decide_cut_before_mesh(160, 16, 0, false), None);
+
+        // Simulate a long mixed stream of kept (+4) and unkept (+16) mesh draws on Intel.
+        let mut units = 0u32;
+        let mut cuts = 0u32;
+        for step in 0..200usize {
+            let kept = step % 5 != 0;
+            if let Some(after_replay) = decide_cut_before_mesh(units, 16, 192, true) {
+                assert!(units < 168);
+                cuts += 1;
+                units = after_replay;
+            }
+            let charge = if kept { 4 } else { 16 };
+            units = units.saturating_add(charge);
+            assert!(units < 168, "step {step} exceeded eff=168: {units}");
+        }
+        assert!(cuts >= 5);
     }
 }

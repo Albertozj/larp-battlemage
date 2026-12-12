@@ -989,7 +989,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(list.list7(), &[wait.global()], &[]);
 }
 
 /// The title's compute program that sums the auto-exposure histograms: 15 groups adding
@@ -1062,7 +1062,7 @@ fn exposure_flush(list: &HostList, hash: &str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: wait before an exposure dispatch (LARP_EXPOSURE_WAIT)");
-    record(&list.list7, &[EXPOSURE_FLUSH], &[]);
+    record(list.list7(), &[EXPOSURE_FLUSH], &[]);
 }
 
 /// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
@@ -1094,7 +1094,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     // (With device-removed data on: the report names this barrier as the layer's.)
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: wait before the exposure histograms' sums (LARP_EXPOSURE_WAIT)");
-    record(&list.list7, &[EXPOSURE_WAIT], &[]);
+    record(list.list7(), &[EXPOSURE_WAIT], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1194,7 +1194,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record(list.list7(), &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1235,7 +1235,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(list.list7(), &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

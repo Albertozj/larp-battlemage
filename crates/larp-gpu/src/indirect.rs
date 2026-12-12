@@ -643,7 +643,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
     unsafe {
-        let l = &list.list;
+        let l = list.list();
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(4, budget);
@@ -683,7 +683,7 @@ fn clamp_into_at(
 ) -> bool {
     // (Before the clamp's one dispatch: nothing is recorded if it is not.)
     list.note_own("layer: indirect record clamp (compute)");
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+    let recorded = record_clamp_at(c, list.list(), (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
@@ -1185,7 +1185,7 @@ mod tests {
         // is in the common state again.
         let copy = host.new_list().unwrap();
         // SAFETY: an open list; both buffers live and hold `BYTES` there.
-        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, BYTES) };
+        unsafe { copy.list().CopyBufferRegion(&back, 0, &dst, at, BYTES) };
         copy.close();
         host.execute(&[&copy]);
         let mut records = [[0u32; 3]; SPLIT as usize];

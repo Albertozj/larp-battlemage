@@ -3749,10 +3749,10 @@ const HELD_LATELY: usize = 8;
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    cmd: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
+    cmd7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -3805,8 +3805,19 @@ pub(crate) struct HostList {
     pass_state: std::sync::atomic::AtomicBool,
     /// A mesh pipeline is currently bound on this host list (`crate::mesh_rest`).
     mesh_bound: std::sync::atomic::AtomicBool,
+    /// The mesh pipeline (`ID3D12PipelineState` raw pointer) currently bound.
+    mesh_pipeline: std::sync::atomic::AtomicUsize,
+    /// The graphics root signature (`ID3D12RootSignature` raw pointer) bound with the mesh pipeline.
+    mesh_root: std::sync::atomic::AtomicUsize,
+    /// Whether the currently bound mesh pipeline has recorded at least one draw.
+    mesh_drawn: std::sync::atomic::AtomicBool,
+    /// True while a mesh draw of a `LARP_MESH_RUN` run is being prepared: a guard rest
+    /// taken meanwhile preserves the graphics root signature.
+    mesh_keeping: std::sync::atomic::AtomicBool,
     /// Number of times `crate::mesh_rest` replaced a mesh pipeline on this list.
     mesh_rests: std::sync::atomic::AtomicU64,
+    /// Number of those rests that also replaced the graphics root signature.
+    mesh_root_rests: std::sync::atomic::AtomicU64,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -8319,8 +8330,8 @@ impl Host {
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             let notes = notes_of(&list);
             Ok(HostList {
-                list,
-                list7,
+                cmd: list,
+                cmd7: list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -8334,7 +8345,12 @@ impl Host {
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_pipeline: std::sync::atomic::AtomicUsize::new(0),
+                mesh_root: std::sync::atomic::AtomicUsize::new(0),
+                mesh_drawn: std::sync::atomic::AtomicBool::new(false),
+                mesh_keeping: std::sync::atomic::AtomicBool::new(false),
                 mesh_rests: std::sync::atomic::AtomicU64::new(0),
+                mesh_root_rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -11195,7 +11211,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.cmd.cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -11544,7 +11560,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(list.cmd.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -12062,7 +12078,7 @@ impl Host {
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let index = runs.iter().position(|r| Some(r.cmd.as_raw()) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -12089,7 +12105,7 @@ impl Host {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let run = runs.iter().find(|r| Some(r.cmd.as_raw()) == list);
                     if done == 0 && run.is_none() {
                         // Behind the list the card stood in: said as a count.
                         waiting += 1;
@@ -12358,19 +12374,19 @@ impl HostList {
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
             // SAFETY: an open host list; balances open BeginEvent calls before Close.
-            unsafe { self.list.EndEvent() };
+            unsafe { self.cmd.EndEvent() };
         }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+                self.cmd.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+                self.cmd.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.cmd.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -12398,7 +12414,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
-        if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+        if let Err(e) = self.open_side(LEASE_LIST, &self.cmd) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
     }
@@ -12467,6 +12483,10 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
+        self.mesh_drawn.store(false, Ordering::Relaxed);
+        self.mesh_keeping.store(false, Ordering::Relaxed);
+        self.mesh_pipeline.store(0, Ordering::Relaxed);
+        self.mesh_root.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -12645,7 +12665,7 @@ impl HostList {
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { self.list().ResourceBarrier(&[barrier]) };
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -12664,7 +12684,7 @@ impl HostList {
             .collect();
         if !barriers.is_empty() {
             // SAFETY: an open list and live textures (`away`).
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { self.cmd.ResourceBarrier(&barriers) };
         }
     }
 
@@ -12710,7 +12730,7 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
+        record_twin_copy(self.list(), depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         true
     }
@@ -12755,11 +12775,11 @@ impl HostList {
         self.leave_mesh();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
+            crate::barriers::record_textures(self.list(), &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(self.list(), &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            crate::barriers::record_textures(self.list(), &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }
@@ -12772,12 +12792,103 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    /// Guards non-draw-state commands recorded behind a mesh pipeline that drew.
+    #[inline]
+    pub(crate) fn guard(&self) {
+        if self.mesh_drawn.load(Ordering::Relaxed)
+            && self.mesh_bound.load(Ordering::Relaxed)
+            && crate::mesh_rest::guard_on()
+        {
+            self.guard_rest();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn guard_rest(&self) {
+        crate::mesh_rest::note_guarded();
+        self.leave_mesh();
+    }
+
+    /// The host command list for any non-draw-state recording: rests first if a
+    /// mesh pipeline that drew is currently bound ([`HostList::guard`]).
+    #[inline]
+    pub(crate) fn list(&self) -> &ID3D12GraphicsCommandList {
+        self.guard();
+        &self.cmd
+    }
+
+    /// The host enhanced-barrier command list (`ID3D12GraphicsCommandList7`),
+    /// guarded against recording behind a mesh pipeline that drew.
+    #[inline]
+    pub(crate) fn list7(&self) -> &ID3D12GraphicsCommandList7 {
+        self.guard();
+        &self.cmd7
+    }
+
+    /// The host command list for pure draw state (root arguments, IA, OM, RS,
+    /// pipeline bind) and the mesh draw itself: does NOT trigger [`HostList::guard`].
+    #[inline]
+    pub(crate) fn list_state(&self) -> &ID3D12GraphicsCommandList {
+        &self.cmd
+    }
+
+    /// The host enhanced-barrier command list for pure draw state (e.g.
+    /// `OMSetDepthBounds`): does NOT trigger [`HostList::guard`].
+    #[inline]
+    pub(crate) fn list7_state(&self) -> &ID3D12GraphicsCommandList7 {
+        &self.cmd7
+    }
+
+    /// Raw COM pointer for non-recording diagnostics / identity lookups.
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    pub(crate) fn list_raw(&self) -> *mut std::ffi::c_void {
+        self.cmd.as_raw()
+    }
+
     /// A mesh pipeline was just bound on this list (`crate::mesh_rest`).
-    pub(crate) fn mesh_bound(&self) {
+    /// Re-binding the same pipeline preserves `mesh_drawn`.
+    pub(crate) fn mesh_bound(&self, pso: usize, root: usize) {
         crate::mesh_rest::note_mesh_bind();
         if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+            let again = self.mesh_bound.load(Ordering::Relaxed)
+                && self.mesh_pipeline.load(Ordering::Relaxed) == pso;
+            if !again {
+                self.mesh_drawn.store(false, Ordering::Relaxed);
+            }
+            self.mesh_pipeline.store(pso, Ordering::Relaxed);
+            self.mesh_root.store(root, Ordering::Relaxed);
             self.mesh_bound.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// A mesh dispatch or indirect mesh draw was just recorded with the bound
+    /// mesh pipeline: from here on, non-draw-state work triggers [`HostList::guard`].
+    pub(crate) fn mesh_drew(&self) {
+        if self.mesh_bound.load(Ordering::Relaxed) {
+            self.mesh_drawn.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The bound mesh pipeline's raw pointer, or `0` if none is bound.
+    pub(crate) fn mesh_pipeline(&self) -> usize {
+        if self.mesh_bound.load(Ordering::Relaxed) {
+            self.mesh_pipeline.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// Whether a mesh pipeline is bound and has recorded at least one draw.
+    pub(crate) fn mesh_drawn(&self) -> bool {
+        self.mesh_bound.load(Ordering::Relaxed) && self.mesh_drawn.load(Ordering::Relaxed)
+    }
+
+    /// Marks that a `LARP_MESH_RUN` mesh draw is currently being prepared so any
+    /// guard rest taken during preparation preserves the graphics root signature.
+    pub(crate) fn set_mesh_keeping(&self, on: bool) {
+        self.mesh_keeping.store(on, Ordering::Relaxed);
     }
 
     /// If a mesh pipeline is bound, replaces it with the plain vertex rest
@@ -12786,15 +12897,26 @@ impl HostList {
         if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
             return;
         }
-        if crate::mesh_rest::record(&self.list) {
+        self.mesh_drawn.store(false, Ordering::Relaxed);
+        let root = self.mesh_root.load(Ordering::Relaxed);
+        let keeping = self.mesh_keeping.load(Ordering::Relaxed);
+        if let Some(root_replaced) = crate::mesh_rest::record(&self.cmd, root, keeping) {
             self.mesh_rests.fetch_add(1, Ordering::Relaxed);
+            if root_replaced {
+                self.mesh_root_rests.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::mesh_rest::fence(&self.cmd);
         }
-        crate::mesh_rest::fence(&self.list);
     }
 
     /// How many times `crate::mesh_rest` replaced a mesh pipeline on this list.
     pub(crate) fn rests(&self) -> u64 {
         self.mesh_rests.load(Ordering::Relaxed)
+    }
+
+    /// How many of [`HostList::rests`] also replaced the graphics root signature.
+    pub(crate) fn root_rests(&self) -> u64 {
+        self.mesh_root_rests.load(Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
@@ -12877,7 +12999,9 @@ impl HostList {
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
-                unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+                // Use `list_state()` so diagnostic timestamps do not trigger
+                // `HostList::guard()` / `leave_mesh()` and break `LARP_MESH_RUN`.
+                unsafe { self.list_state().EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
@@ -12919,8 +13043,10 @@ impl HostList {
         let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
         const UNICODE: u32 = 0;
         // SAFETY: an open list; the marker is copied when recorded.
+        // Use `list_state()` so `dred_on()` (`gpu_debug = on`) markers never
+        // trigger `HostList::guard()` / `leave_mesh()` and break `LARP_MESH_RUN`.
         unsafe {
-            self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+            self.list_state().SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
         self.notes
             .lock()
@@ -12939,7 +13065,7 @@ impl HostList {
                 let at = _notes.len() as u32;
                 if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                     // SAFETY: an open list and our query heap.
-                    unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+                    unsafe { self.list_state().EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
                 }
             }
             std::borrow::Cow::Owned(format!("pix: {name}"))
@@ -12949,7 +13075,7 @@ impl HostList {
         crate::pix::with_utf16_nul(&text, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list.SetMarker(
+                self.list_state().SetMarker(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
@@ -12966,7 +13092,7 @@ impl HostList {
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
-                self.list.BeginEvent(
+                self.list_state().BeginEvent(
                     crate::pix::METADATA_UNICODE,
                     Some(wide.as_ptr().cast()),
                     (wide.len() * 2) as u32,
@@ -12984,7 +13110,7 @@ impl HostList {
             .is_ok()
         {
             // SAFETY: an open host list with a matching open BeginEvent on this list.
-            unsafe { self.list.EndEvent() };
+            unsafe { self.list_state().EndEvent() };
         }
     }
 
@@ -13155,16 +13281,17 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
+            let l = self.list();
             if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                l.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            l.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            l.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -13551,7 +13678,7 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.cmd.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -13561,7 +13688,8 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let l = self.list();
+        let Ok(list2) = l.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
         // SAFETY: a live buffer.
@@ -13573,13 +13701,13 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            l.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            l.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -13602,14 +13730,14 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.cmd.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
+            self.cmd.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.cmd.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -17764,7 +17892,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
-            let list = &copy.list;
+            let list = copy.list();
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
@@ -19076,7 +19204,7 @@ mod removal_report_tests {
     #[test]
     fn notes_are_found_by_list_address_only_with_the_data_on() {
         let (list, _log) = super::pix_test_support::mock_host_list();
-        let at = list.list.as_raw() as usize;
+        let at = list.list_state().as_raw() as usize;
         // The mock is not made through `notes_of`: registered here as a
         // made list is with the data on.
         NOTED.lock().unwrap().push((at, std::sync::Arc::downgrade(&list.notes)));
@@ -20208,8 +20336,8 @@ pub(crate) mod pix_test_support {
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
         let host_list = HostList {
-            list,
-            list7,
+            cmd: list,
+            cmd7: list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
@@ -20223,7 +20351,12 @@ pub(crate) mod pix_test_support {
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             mesh_bound: std::sync::atomic::AtomicBool::new(false),
+            mesh_pipeline: std::sync::atomic::AtomicUsize::new(0),
+            mesh_root: std::sync::atomic::AtomicUsize::new(0),
+            mesh_drawn: std::sync::atomic::AtomicBool::new(false),
+            mesh_keeping: std::sync::atomic::AtomicBool::new(false),
             mesh_rests: std::sync::atomic::AtomicU64::new(0),
+            mesh_root_rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
