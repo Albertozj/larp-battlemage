@@ -137,6 +137,9 @@ Texture2DArray<float4> heap_tex2darr(uint i) { Texture2DArray<float4> r = Resour
 
 // The console's v_max_f32 of 0 and x as the translation gives it: +0 for +-0 and a NaN, x above 0.
 float max_zero(float x) { return x > 0.0f ? x : 0.0f; }
+#ifdef LARP_COMMITTED_GUARD
+float safe_log2(float x) { float r = (x > 0.0f && isfinite(x)) ? log2(x) : -126.0f; return isfinite(r) ? r : -126.0f; }
+#endif
 
 static float4 gl_FragCoord;
 static float4 TEXCOORD;
@@ -970,13 +973,26 @@ void frag_main()
             _3087 = _2821;
             _3088 = _2822;
         }
+#ifdef LARP_COMMITTED_GUARD
+        float _c3087 = asfloat(_3087); _c3087 = isfinite(_c3087) ? _c3087 : 0.0f;
+        float _c3088 = asfloat(_3088); _c3088 = isfinite(_c3088) ? _c3088 : 0.0f;
+        float _c3086 = asfloat(_3086); _c3086 = isfinite(_c3086) ? _c3086 : 0.0f;
+        precise float _201 = 0.00310505204834043979644775390625f + _c3087;
+        precise float _202 = 0.00310505204834043979644775390625f + _c3088;
+        precise float _203 = 0.00310505204834043979644775390625f + _c3086;
+#else
         precise float _201 = 0.00310505204834043979644775390625f + asfloat(_3087);
         precise float _202 = 0.00310505204834043979644775390625f + asfloat(_3088);
         precise float _203 = 0.00310505204834043979644775390625f + asfloat(_3086);
+#endif
         uint _3095 = (((_499 + 96u) >> 5u) << 2u);
         uint _3100 = _9.Load(_3095);
         uint _3101 = min(_3100, NULL_SLOT);
+#ifdef LARP_COMMITTED_GUARD
+        float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), NULL_SLOT)).SampleLevel(_13, float3(mad(0.069264076650142669677734375f, safe_log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, safe_log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, safe_log2(_202), 0.5922052860260009765625f)), 0.0f);
+#else
         float4 _3131 = heap_tex3d(min(_9.Load(((_499 + 576u) >> 5u) << 2u), NULL_SLOT)).SampleLevel(_13, float3(mad(0.069264076650142669677734375f, log2(_201), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_203), 0.5922052860260009765625f), mad(0.069264076650142669677734375f, log2(_202), 0.5922052860260009765625f)), 0.0f);
+#endif
         float _3132 = _3131.x;
         float _3134 = _3131.y;
         float _3136 = _3131.z;
