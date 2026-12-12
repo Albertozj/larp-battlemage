@@ -494,7 +494,13 @@ mod gpu {
     /// shifts (t253) and every other root view the translation declares
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
-    fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
+    fn run(
+        host: &Host,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        read_offset: u64,
+    ) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         let n = cases.len() as u64;
@@ -631,7 +637,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.CopyBufferRegion(&back, 4 * i as u64, &target, read_offset, 4);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -671,6 +677,16 @@ mod gpu {
         shader: &HostShader,
         cases: &[[u32; 4]],
         typed: Option<Typed>,
+        check: impl FnMut(&str, [u32; 4], u32),
+    ) {
+        run_cases_at(shader, cases, typed, 0, check);
+    }
+
+    fn run_cases_at(
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        typed: Option<Typed>,
+        read_offset: u64,
         mut check: impl FnMut(&str, [u32; 4], u32),
     ) {
         let _one = super::super::host::GPU_TEST_LOCK
@@ -685,7 +701,7 @@ mod gpu {
                     continue;
                 }
             };
-            let got = run(&host, shader, cases, typed).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let got = run(&host, shader, cases, typed, read_offset).unwrap_or_else(|e| panic!("{label}: {e}"));
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
             }
@@ -791,17 +807,16 @@ mod gpu {
         use super::super::{VIEW_INTEGER, VIEW_SIGNED};
         // s7 = 0, the heap address's high half; v_mov_b32 v5, 0: element 0;
         // s[12:15] the descriptor at byte s3 of the view heap.
-        let program = |access: [u32; 2], out: [u32; 2]| {
+        let program = |access: [u32; 2], out: &[u32]| {
             let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
             body.extend(s_load_dwordx4_at(12, 6, 3));
             body.extend(access);
-            body.extend(out);
+            body.extend_from_slice(out);
             build_cs(&body, true)
         };
-        // buffer_store_format_d16_xyzw v[1:2], v5, s[12:15] idxen, then
-        // buffer_load_dword v0, off, s[8:11] offset:64 / 68.
+        // buffer_store_format_d16_xyzw v[1:2], v5, s[12:15] idxen (writes at byte 64);
+        // readback reads target after the UAV->COPY_SOURCE barrier at byte 64 / 68.
         let store = mubuf(0x87, 1, 5, 12, true, 0);
-        let stores = [mubuf(0x0C, 0, 0, 8, false, 64), mubuf(0x0C, 0, 0, 8, false, 68)];
         // buffer_load_format_d16_xyzw v[6:7], v5, s[12:15] idxen, then
         // v_mov_b32 v0, v6 / v7 (and once more, for two words).
         let load = mubuf(0x83, 6, 5, 12, true, 0);
@@ -813,25 +828,33 @@ mod gpu {
             (DXGI_FORMAT_R16G16B16A16_FLOAT, 8, [0x4000_3C00, 0x3555_C200]),
         ];
         let mut wrong = Vec::new();
+        let mut passed_hw = 0usize;
+        let mut passed_warp = 0usize;
         for (format, stride, data) in views {
             for k in 0..2 {
-                for (what, slot, access, out, read) in [
-                    ("stored", 1u32, store, stores[k], None),
-                    ("loaded", 2, load, loads[k], Some(data)),
-                ] {
+                let stored_cases: [(&str, u32, [u32; 2], &[u32], Option<[u32; 2]>, u64); 2] = [
+                    ("stored", 1u32, store, &[], None, 64 + 4 * k as u64),
+                    ("loaded", 2, load, &loads[k], Some(data), 0),
+                ];
+                for (what, slot, access, out, read, read_offset) in stored_cases {
                     let typed = Typed { slot, format, stride, read };
                     let case = [data[0], data[1], 0, 32 * slot];
-                    run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
+                    run_cases_at(&program(access, out), &[case], Some(typed), read_offset, |backend, _, got| {
                         let want = data[k];
                         if got != want {
                             wrong.push(format!(
                                 "{backend}: {format:?} ({stride:#x}), dword {k} {what}: {got:#010x}, want {want:#010x}"
                             ));
+                        } else if backend == "hardware" {
+                            passed_hw += 1;
+                        } else {
+                            passed_warp += 1;
                         }
                     });
                 }
             }
         }
+        eprintln!("d16_data_of_integer_views: hardware {passed_hw}/12 passed, warp {passed_warp}/12 passed");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -2305,7 +2328,7 @@ mod gpu {
         .into_iter()
         .map(|b| [b, 0, 0, 0])
         .collect();
-        let spot_out = run(&host, &lowered_cs, &spot_cases, None).expect("lowered GFX10 native f16 run");
+        let spot_out = run(&host, &lowered_cs, &spot_cases, None, 0).expect("lowered GFX10 native f16 run");
         for (case, got) in spot_cases.iter().zip(spot_out) {
             let want_rtne = u32::from(f32_to_f16_rtne(case[0]));
             let want_rtz = u32::from(f32_to_f16_rtz(case[0]));
