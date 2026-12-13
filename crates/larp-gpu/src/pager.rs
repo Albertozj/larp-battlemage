@@ -256,7 +256,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scaled(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -272,6 +272,21 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// Categories of 64 MiB or less keep the title's budget: on Series S categories 5..8 are
+/// 16, 8, 16 and 1 MiB, and on Series X categories 5..8 are 64, 8, 64 and 1 MiB (while the
+/// five world categories are 80..1855 MiB on both). Lowered with the pool, they starved what
+/// the map and the interface stream, causing a map that never finished loading, for very little
+/// memory saved.
+const SMALL_CATEGORY: u64 = 64 << 20;
+
+/// Category budget `c` in the pool's ratio `to / own`; a small one ([`SMALL_CATEGORY`]) as it is.
+fn scaled(c: u64, to: u64, own: u64) -> u64 {
+    if c <= SMALL_CATEGORY || own == 0 {
+        return c;
+    }
+    ((u128::from(c) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1483,5 +1498,55 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn small_categories_stay_unchanged_when_pool_budget_lowers() {
+        let own = 6236 << 20;
+        let to = 2600 << 20;
+        // Series X categories 5..8: 64, 8, 64, 1 MiB.
+        for mb in [64u64, 8, 64, 1] {
+            let c = mb << 20;
+            assert_eq!(scaled(c, to, own), c, "Series X {mb} MiB");
+        }
+        // Series S categories 5..8: 16, 8, 16, 1 MiB.
+        for mb in [16u64, 8, 16, 1] {
+            let c = mb << 20;
+            assert_eq!(scaled(c, to, own), c, "Series S {mb} MiB");
+        }
+    }
+
+    #[test]
+    fn large_categories_scale_proportionally_and_align_to_64k() {
+        let own = 6236 << 20;
+        let to = 2600 << 20;
+        for mb in [80u64, 200, 512, 1024, 1855] {
+            let c = mb << 20;
+            let got = scaled(c, to, own);
+            let expected = ((u128::from(c) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF;
+            assert_eq!(got, expected, "{mb} MiB");
+            assert_eq!(got & 0xFFFF, 0, "{mb} MiB must align down to 64 KiB");
+            assert!(got > 0 && got < c, "{mb} MiB must scale down");
+        }
+        // Exact spot check: 80 MiB * 2600 / 6236 = 533.675 * 64 KiB -> 533 * 64 KiB.
+        assert_eq!(scaled(80 << 20, to, own), 533 << 16);
+    }
+
+    #[test]
+    fn scaled_boundary_and_zero_own_guard() {
+        let own = 6236 << 20;
+        let to = 2600 << 20;
+        // Exact 64 MiB boundary stays unchanged; 64 MiB + 64 KiB scales down.
+        assert_eq!(scaled(SMALL_CATEGORY, to, own), SMALL_CATEGORY);
+        let just_above = SMALL_CATEGORY + (64 << 10);
+        let expected = ((u128::from(just_above) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF;
+        let got = scaled(just_above, to, own);
+        assert_eq!(got, expected);
+        assert_eq!(got & 0xFFFF, 0);
+        assert!(got < just_above);
+        // own == 0 returns c without dividing by zero.
+        assert_eq!(scaled(1855 << 20, to, 0), 1855 << 20);
+        assert_eq!(scaled(SMALL_CATEGORY, to, 0), SMALL_CATEGORY);
+        assert_eq!(scaled(0, to, 0), 0);
     }
 }
