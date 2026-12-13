@@ -1,0 +1,10 @@
+{
+  "name": "larp-launcher",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "echo placeholder-dev",
+    "build": "echo placeholder-build"
+  }
+}
