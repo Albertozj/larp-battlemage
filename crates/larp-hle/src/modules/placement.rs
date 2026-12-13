@@ -364,6 +364,36 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
+/// Opts the process out of Windows 11 EcoQoS / Efficiency Mode power
+/// throttling (`ProcessPowerThrottling`) so background scheduling heuristics
+/// do not park title or streaming threads onto low-power states.
+pub fn opt_out_ecoqos() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: standard Win32 `SetProcessInformation(ProcessPowerThrottling)`
+    // call with the current process pseudo-handle; `state` outlives the call.
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        ) != 0
+    };
+    if ok {
+        tracing::info!("power throttling: EcoQoS disabled for process");
+    }
+    ok
+}
+
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
@@ -665,5 +695,12 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
+    }
+
+    #[test]
+    fn opt_out_ecoqos_runs_without_panicking() {
+        // Succeeds on Windows 11 / recent Windows 10 and cleanly returns false
+        // if unsupported; must never panic.
+        let _ = super::opt_out_ecoqos();
     }
 }

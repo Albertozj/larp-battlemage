@@ -33,7 +33,9 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-const IDLE_MS: u64 = 5_000;
+/// Idle retention window for spare upload arenas (60 s, avoiding churn during
+/// brief pauses).
+const IDLE_MS: u64 = 60_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -300,6 +302,15 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    fn spare_arena_idle_window_is_sixty_seconds() {
+        assert_eq!(IDLE_MS, 60_000);
+        let mut usage = Usage { waiting: 0, sent_in: 1, idle_since: None };
+        assert!(!usage.expired(1, 100));
+        assert!(!usage.expired(1, 100 + 59_999));
+        assert!(usage.expired(1, 100 + 60_000));
     }
 
     #[test]

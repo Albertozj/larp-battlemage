@@ -7933,8 +7933,21 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// back twice. No one waits for the list to drain: the count of lists in
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
+/// Raises the calling relay/lander thread to `THREAD_PRIORITY_ABOVE_NORMAL` so
+/// title worker bursts do not preempt flight landing and command-list recycling.
+fn raise_relay_priority() {
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
+}
+
 fn lander() {
     frame_thread();
+    raise_relay_priority();
     loop {
         let landed = {
             let mut line = line();
@@ -8045,6 +8058,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    raise_relay_priority();
     let Some(host) = host() else {
         return;
     };

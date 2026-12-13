@@ -242,9 +242,21 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Machine-adaptive staging floor (bytes) so area-load decode bursts are not
+/// throttled to the console's 32 MiB limit on PCs with sufficient RAM.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 20 => 128 << 20,
+        Some(gb) if gb >= 14 => 64 << 20,
+        Some(_) => STAGING,
+        None => 64 << 20,
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let floor = staging_floor(total_ram_gib());
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(floor));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -551,32 +563,37 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
+/// Physical-RAM worker tiers for default DirectStorage decompression workers.
 ///
-/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
-/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
-/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
-/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM and CPU time with concurrent
+/// host D3D12 pipeline compilation, render/lander threads, and DirectStorage
+/// staging. Bounding default decompression workers to `memory_cap(ram_gib)`
+/// (4 at <=16 GiB, 6 at <=24 GiB, 8 above or if unknown; `GlobalMemoryStatusEx`
+/// rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB hosts typically report
+/// 15/23/31/63 GiB) avoids 12/16/24-worker contention on high-core-count PCs.
+/// Explicit `LARP_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` stays uncapped
+/// by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(_) => 8,
         None => 8,
     }
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
-    parallelism.max(1).min(memory_cap(ram_gib))
+    // 8 workers on 12+ logical threads (avoiding 12/16/24-worker contention
+    // with render/lander threads), scaled down on smaller CPUs and capped by
+    // installed RAM (`memory_cap`).
+    let cpu_cap = if parallelism >= 12 {
+        8
+    } else if parallelism >= 8 {
+        (parallelism / 2).max(4)
+    } else {
+        parallelism.max(1)
+    };
+    cpu_cap.min(memory_cap(ram_gib))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -593,7 +610,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
@@ -654,23 +671,77 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Queue depth threshold that triggers worker priority boost during area loads.
+const BURST_BOOST_PENDING: usize = 4;
+
+/// Decides whether a worker should stay boosted (`THREAD_PRIORITY_NORMAL`) or
+/// run at steady-state (`THREAD_PRIORITY_BELOW_NORMAL`) with hysteresis:
+/// boosts at `>= BURST_BOOST_PENDING` queued reads, keeps the boost while
+/// queued reads remain (`1..BURST_BOOST_PENDING`), and drops boost when the
+/// queue drains (`pending == 0`).
+fn next_worker_boost(boosted: bool, pending: usize) -> bool {
+    if pending >= BURST_BOOST_PENDING {
+        true
+    } else if pending == 0 {
+        false
+    } else {
+        boosted
+    }
+}
+
+/// Applies worker thread priority changes. Must be called without holding
+/// `scheduler.lock()`.
+fn set_worker_boost(boosted: &mut bool, want: bool) {
+    if *boosted == want {
+        return;
+    }
+    *boosted = want;
+    #[cfg(windows)]
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        let prio = if want {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+        } else {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+        };
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            prio,
+        );
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread; keep steady-state
+    // decompression below title threads, boosting to NORMAL when area-load
+    // bursts back up.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    let mut boosted = false;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            if boosted {
+                // Drop the scheduler lock before invoking Win32 priority
+                // syscalls, then re-lock and re-check so no wakeup is missed.
+                drop(lanes);
+                set_worker_boost(&mut boosted, false);
+                lanes = scheduler.lock();
+                continue;
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
         drop(lanes);
+        let want_boost = next_worker_boost(boosted, pending);
+        set_worker_boost(&mut boosted, want_boost);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -1790,17 +1861,50 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
-        assert_eq!(dstorage_workers_for(Some(128), 32), 24);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 8);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 8);
+        assert_eq!(dstorage_workers_for(Some(128), 48), 8);
+        assert_eq!(dstorage_workers_for(None, 16), 8);
         assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 10), 5);
+        assert_eq!(dstorage_workers_for(Some(32), 8), 4);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn staging_floor_adapts_to_installed_memory() {
+        assert_eq!(staging_floor(Some(8)), 32 << 20);
+        assert_eq!(staging_floor(Some(13)), 32 << 20);
+        assert_eq!(staging_floor(Some(14)), 64 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(19)), 64 << 20);
+        assert_eq!(staging_floor(Some(20)), 128 << 20);
+        assert_eq!(staging_floor(Some(31)), 128 << 20);
+        assert_eq!(staging_floor(Some(32)), 128 << 20);
+        assert_eq!(staging_floor(None), 64 << 20);
+    }
+
+    #[test]
+    fn burst_boost_threshold_applies_hysteresis() {
+        // Below threshold from steady state: stays unboosted.
+        assert!(!next_worker_boost(false, 0));
+        assert!(!next_worker_boost(false, 1));
+        assert!(!next_worker_boost(false, BURST_BOOST_PENDING - 1));
+        // At or above threshold: boosts.
+        assert!(next_worker_boost(false, BURST_BOOST_PENDING));
+        assert!(next_worker_boost(false, BURST_BOOST_PENDING + 8));
+        // While boosted with remaining queued reads: holds boost.
+        assert!(next_worker_boost(true, BURST_BOOST_PENDING));
+        assert!(next_worker_boost(true, BURST_BOOST_PENDING - 1));
+        assert!(next_worker_boost(true, 1));
+        // Queue drained: drops boost.
+        assert!(!next_worker_boost(true, 0));
     }
 
     fn test_lanes(staging: u64) -> Lanes {

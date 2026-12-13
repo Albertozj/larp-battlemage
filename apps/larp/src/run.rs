@@ -18,6 +18,8 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Opt out of Windows 11 EcoQoS power throttling for the process.
+    larp_hle::modules::placement::opt_out_ecoqos();
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;

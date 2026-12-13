@@ -1010,28 +1010,125 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+fn texevent_threads_for(logical: usize) -> usize {
+    if logical >= 8 {
+        4
+    } else if logical >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+struct WorkerPoolState<T> {
+    queue: std::collections::VecDeque<T>,
+    closed: bool,
+}
+
+struct WorkerPoolShared<T> {
+    state: Mutex<WorkerPoolState<T>>,
+    more: std::sync::Condvar,
+}
+
+struct WorkerPool<T> {
+    shared: Arc<WorkerPoolShared<T>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> WorkerPool<T> {
+    fn start(
+        count: usize,
+        name_prefix: &str,
+        on_start: impl Fn() + Send + Sync + 'static,
+        handle: impl Fn(T) + Send + Sync + 'static,
+    ) -> Result<Self, std::io::Error> {
+        let shared = Arc::new(WorkerPoolShared {
+            state: Mutex::new(WorkerPoolState {
+                queue: std::collections::VecDeque::new(),
+                closed: false,
+            }),
+            more: std::sync::Condvar::new(),
+        });
+        let on_start = Arc::new(on_start);
+        let handle = Arc::new(handle);
+        let mut workers = Vec::with_capacity(count);
+        for i in 0..count {
+            let s = shared.clone();
+            let init = on_start.clone();
+            let run = handle.clone();
+            let work = move || {
+                init();
+                loop {
+                    let next = {
+                        let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = st.queue.pop_front() {
+                                break Some(item);
+                            }
+                            if st.closed {
+                                break None;
+                            }
+                            st = s.more.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(item) = next else { break };
+                    run(item);
+                }
+            };
+            match std::thread::Builder::new().name(format!("{name_prefix}-{i}")).spawn(work) {
+                Ok(h) => workers.push(h),
+                Err(e) if workers.is_empty() => return Err(e),
+                Err(_) => break,
             }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
+        }
+        Ok(Self { shared, workers })
+    }
+
+    fn push(&self, item: T) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.queue.push_back(item);
+        }
+        self.shared.more.notify_one();
+    }
+}
+
+impl<T> Drop for WorkerPool<T> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+        }
+        self.shared.more.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Hands `late` to a small pool of texture worker threads (started on first
+/// use) so streamed textures detile across cores ahead of submissions.
+/// Without the pool the drain reads them.
+fn send_late(late: &Arc<Late>) {
+    static POOL: OnceLock<Option<WorkerPool<Arc<Late>>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let count = texevent_threads_for(logical);
+        match WorkerPool::start(count, "larp-textures", crate::host::frame_thread, |next: Arc<Late>| {
+            read_late(&next, false);
+        }) {
+            Ok(pool) => {
+                tracing::info!(workers = pool.workers.len(), "texture events: texture worker pool started");
+                Some(pool)
+            }
             Err(e) => {
                 tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
                 None
             }
         }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        pool.push(late.clone());
     }
 }
 
@@ -5037,5 +5134,55 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod worker_pool_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{WorkerPool, texevent_threads_for};
+
+    #[test]
+    fn texevent_threads_scale_with_logical_cores() {
+        assert_eq!(texevent_threads_for(0), 1);
+        assert_eq!(texevent_threads_for(1), 1);
+        assert_eq!(texevent_threads_for(3), 1);
+        assert_eq!(texevent_threads_for(4), 2);
+        assert_eq!(texevent_threads_for(7), 2);
+        assert_eq!(texevent_threads_for(8), 4);
+        assert_eq!(texevent_threads_for(16), 4);
+        assert_eq!(texevent_threads_for(32), 4);
+    }
+
+    #[test]
+    fn worker_pool_dispatches_all_items_and_drains_cleanly_on_drop() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+        {
+            let started_init = started.clone();
+            let seen_run = seen.clone();
+            let pool = WorkerPool::start(
+                4,
+                "larp-textures-test",
+                move || {
+                    started_init.fetch_add(1, Ordering::Relaxed);
+                },
+                move |item: usize| {
+                    seen_run.lock().unwrap().push(item);
+                },
+            )
+            .expect("test worker pool should start");
+            assert_eq!(pool.workers.len(), 4);
+            for i in 0..64 {
+                pool.push(i);
+            }
+            // Drop closes the queue, drains all queued items, and joins all 4 workers.
+        }
+        assert_eq!(started.load(Ordering::Relaxed), 4);
+        let mut got = seen.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, (0..64).collect::<Vec<_>>());
     }
 }
