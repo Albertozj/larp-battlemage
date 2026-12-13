@@ -85,7 +85,14 @@ pub(crate) fn is_intel_vendor() -> bool {
 
 /// [`is_intel`] and [`is_intel_vendor`] of an adapter's vendor id, under Wine or not.
 fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
-    (vendor == INTEL && !wine, vendor == INTEL)
+    (intel_host_features_enabled(vendor, !wine), vendor == INTEL)
+}
+
+/// Whether native Windows Intel host features (translator Intel forms and D3D12
+/// background shader work disable) should be enabled: native Windows Intel only,
+/// never Linux/Wine/vkd3d-proton, NVIDIA, or AMD.
+fn intel_host_features_enabled(vendor: u32, native: bool) -> bool {
+    vendor == INTEL && native
 }
 
 /// A driver package version as Windows shows it (`32.0.101.9175`), from the value
@@ -114,6 +121,18 @@ fn intel_host_is_vendor_8086_and_windows_only_for_the_driver_flag() {
             assert_eq!(intel_for(vendor, wine), (false, false), "{vendor:#06x} wine={wine}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn intel_host_features_enabled_only_on_native_windows_intel() {
+    assert!(intel_host_features_enabled(INTEL, true));
+    assert!(!intel_host_features_enabled(INTEL, false));
+    assert!(!intel_host_features_enabled(0x10de, true));
+    assert!(!intel_host_features_enabled(0x1002, true));
+    assert!(!intel_host_features_enabled(0x10de, false));
+    assert!(!intel_host_features_enabled(0x1002, false));
+    assert!(!intel_host_features_enabled(0, true));
 }
 
 /// Resource states without the console's own bits (compression hints from
@@ -3475,7 +3494,7 @@ fn create() -> windows::core::Result<Host> {
         let vendor = host_vendor();
         // Before the translator is asked for anything (`no_live_quads_key` below, the
         // translation cache's key later): its default for an Intel card under Windows.
-        larp_shader::emit::set_host_intel(vendor == INTEL);
+        larp_shader::emit::set_host_intel(is_intel());
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
         let native_16bit = device
             .CheckFeatureSupport(
@@ -3502,11 +3521,23 @@ fn create() -> windows::core::Result<Host> {
             "host device: adapter vendor"
         );
         if is_intel() {
+            let background_work_disabled = if let Ok(dev6) = device.cast::<ID3D12Device6>() {
+                dev6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                    None,
+                    None,
+                )
+                .is_ok()
+            } else {
+                false
+            };
             tracing::info!(
                 intel_forms = larp_shader::emit::intel_forms(),
+                background_work_disabled,
                 "host device: Intel GPU on Windows detected (Intel Arc workarounds active: LARP_NO_LIVE_QUADS \
-                 default, no-op blend on targets with write mask 0, the translator's Intel forms; NVIDIA and \
-                 AMD unaffected)"
+                 default, no-op blend on targets with write mask 0, the translator's Intel forms, background \
+                 shader work disabled; NVIDIA and AMD unaffected)"
             );
         }
         let is_amd = adapter
