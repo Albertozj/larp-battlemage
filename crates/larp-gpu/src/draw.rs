@@ -7370,7 +7370,7 @@ impl State {
     /// interface is copied in front of the title's interface composite.
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// Only copies and barriers are recorded; the target is moved back to
-    /// a render target by the draw's own preparation.
+    /// its current layout in place so the prepared draw state stays intact.
     fn before_shown_target(&self, list: &HostList, triangle: bool) {
         if self.depth != 0 {
             return;
@@ -7403,9 +7403,6 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, vertices == 3 && instances == 1);
-        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -7438,6 +7435,9 @@ impl State {
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
+            }
+            if crate::hudless::wanted() {
+                self.before_shown_target(list, vertices == 3 && instances == 1);
             }
             // SAFETY: an open list with everything set.
             unsafe {
@@ -7720,9 +7720,6 @@ impl State {
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
-        if crate::hudless::wanted() {
-            self.before_shown_target(list, false);
-        }
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -7741,6 +7738,9 @@ impl State {
             if let Some(viewport) = hud {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
+            }
+            if crate::hudless::wanted() {
+                self.before_shown_target(list, false);
             }
             // SAFETY: an open list with everything set.
             unsafe {

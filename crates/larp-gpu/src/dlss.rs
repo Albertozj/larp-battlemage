@@ -163,16 +163,45 @@ fn default_upscaler_for(is_intel: bool, is_ready: impl Fn(u32) -> bool) -> u32 {
     default_preference(is_intel).iter().copied().find(|&u| is_ready(u)).unwrap_or(OWN)
 }
 
+/// Resolves `asked` against `is_ready` and vendor preference (`is_intel`):
+/// - `DEFAULT` picks [`default_upscaler_for`];
+/// - explicit `OWN` stays `OWN` (never overridden);
+/// - any explicit upscaler that is ready stays exact;
+/// - an unavailable explicit upscaler (e.g. `DLSS` on Intel/AMD or `XESS`
+///   without `libxess.dll`) falls back to [`default_upscaler_for`], returning
+///   `(chosen, Some(asked))` when a ready fallback exists (or `(OWN, None)`
+///   when none is ready).
+fn resolve_upscaler(asked: u32, is_intel: bool, is_ready: impl Fn(u32) -> bool) -> (u32, Option<u32>) {
+    match asked {
+        DEFAULT => (default_upscaler_for(is_intel, is_ready), None),
+        OWN => (OWN, None),
+        u if is_ready(u) => (u, None),
+        u => {
+            let chosen = default_upscaler_for(is_intel, is_ready);
+            (chosen, (chosen != OWN).then_some(u))
+        }
+    }
+}
+
 /// The upscaler asked for, as it can answer: the default uses
 /// [`default_preference`] (Intel: XeSS -> FSR -> DLSS; non-Intel: DLSS -> FSR),
-/// else the title's own; one asked that is not ready leaves the title's own
-/// ([`status`] says why).
+/// else the title's own; an unavailable explicit upscaler falls back to
+/// [`default_upscaler_for`] (while explicit `OWN` stays `OWN`).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => default_upscaler_for(crate::host::is_intel(), ready),
-        u if ready(u) => u,
-        _ => OWN,
+    let (chosen, fell_back_from) = resolve_upscaler(ASKED_UPSCALER.load(Relaxed), crate::host::is_intel(), ready);
+    if let Some(asked) = fell_back_from {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::info!(
+                asked = name(asked),
+                chosen = name(chosen),
+                "{} unavailable on this GPU; falling back to {}",
+                name(asked),
+                name(chosen),
+            );
+        }
     }
+    chosen
 }
 
 fn asked_for() -> u64 {
@@ -2018,6 +2047,40 @@ mod tests {
         assert_eq!(default_upscaler_for(false, |u| matches!(u, XESS | FSR | DLSS)), DLSS);
         assert_eq!(default_upscaler_for(false, |u| matches!(u, XESS | FSR)), FSR);
         assert_eq!(default_upscaler_for(false, |u| u == XESS), OWN);
+    }
+
+    #[test]
+    fn resolve_upscaler_falls_back_when_explicit_unavailable_and_preserves_own() {
+        use super::{DEFAULT, DITTO, DLSS, FSR, OWN, XESS, resolve_upscaler};
+
+        // DLSS unavailable on Intel -> XeSS (or FSR when XeSS is missing).
+        assert_eq!(resolve_upscaler(DLSS, true, |u| matches!(u, XESS | FSR)), (XESS, Some(DLSS)));
+        assert_eq!(resolve_upscaler(DLSS, true, |u| u == FSR), (FSR, Some(DLSS)));
+
+        // DLSS unavailable on AMD/non-Intel -> FSR.
+        assert_eq!(resolve_upscaler(DLSS, false, |u| u == FSR), (FSR, Some(DLSS)));
+
+        // XeSS unavailable -> FSR on both Intel and non-Intel.
+        assert_eq!(resolve_upscaler(XESS, true, |u| u == FSR), (FSR, Some(XESS)));
+        assert_eq!(resolve_upscaler(XESS, false, |u| u == FSR), (FSR, Some(XESS)));
+
+        // Unavailable explicit upscaler with no ready fallback -> (OWN, None).
+        assert_eq!(resolve_upscaler(DLSS, true, |_| false), (OWN, None));
+        assert_eq!(resolve_upscaler(DITTO, false, |_| false), (OWN, None));
+
+        // Explicit OWN is never overridden, even when upscalers are ready.
+        assert_eq!(resolve_upscaler(OWN, true, |u| matches!(u, XESS | FSR | DLSS)), (OWN, None));
+        assert_eq!(resolve_upscaler(OWN, false, |u| matches!(u, XESS | FSR | DLSS)), (OWN, None));
+
+        // Explicit ready upscaler stays exact with no fallback reported.
+        assert_eq!(resolve_upscaler(FSR, true, |u| matches!(u, XESS | FSR)), (FSR, None));
+        assert_eq!(resolve_upscaler(XESS, false, |u| matches!(u, XESS | FSR)), (XESS, None));
+        assert_eq!(resolve_upscaler(DLSS, false, |u| matches!(u, DLSS | FSR)), (DLSS, None));
+        assert_eq!(resolve_upscaler(DITTO, true, |u| matches!(u, DITTO | XESS)), (DITTO, None));
+
+        // DEFAULT follows vendor preference with no fallback reported.
+        assert_eq!(resolve_upscaler(DEFAULT, true, |u| matches!(u, XESS | FSR)), (XESS, None));
+        assert_eq!(resolve_upscaler(DEFAULT, false, |u| matches!(u, DLSS | FSR)), (DLSS, None));
     }
 
     #[test]

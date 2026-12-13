@@ -4346,6 +4346,12 @@ pub(crate) struct HostList {
     barrier_marks: Mutex<crate::barriers::Marks>,
 }
 
+impl Drop for HostList {
+    fn drop(&mut self) {
+        crate::hudless::discard(self.take_hudless());
+    }
+}
+
 /// An allocator and a closed list of their own (the card copies' lists,
 /// [`Host::own_pair`]).
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
@@ -11944,11 +11950,24 @@ impl Host {
 
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
-    /// it so far, and signals `fence` with `value` behind it. The list
+    /// it so far, and signals `fence` with `value` behind it. Serialized under
+    /// `self.submitted` so graphics queue submissions never interleave; when
+    /// `wait_copies` is true, orders the graphics queue behind pending copy
+    /// queue work ([`Host::behind_copies`]) before executing `list`. The list
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    pub(crate) fn run_own(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        wait_copies: bool,
+    ) -> windows::core::Result<()> {
+        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if wait_copies {
+            self.behind_copies(crate::queues::GRAPHICS);
+        }
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -13316,7 +13335,7 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.work.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::hudless::discard(self.take_hudless());
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
