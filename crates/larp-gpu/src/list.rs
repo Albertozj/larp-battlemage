@@ -2421,6 +2421,31 @@ fn layout_in_parts(
         })
 }
 
+/// Per-subresource host layouts of `copy` across every cut part of title
+/// command list `this` (`earlier` parts + active `host` list), for bracketing
+/// an in-list layer copy read (`dlssfg::dispatched`) while preserving
+/// `LAYOUT_SHADER_RESOURCE` (`larpcity/larp` #5502).
+pub(crate) fn layouts_for_read_copy_in_parts(
+    this: This,
+    fallback_list: &crate::host::HostList,
+    copy: &crate::resource::HostTexture,
+    fallback_layout: u32,
+) -> Vec<([u32; 6], u32)> {
+    if this.is_null() {
+        return fallback_list.layouts_for_read_copy(copy, fallback_layout);
+    }
+    // SAFETY: the title passes one of our lists, recorded by this thread.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut in_list = Vec::new();
+    for part in &list.earlier {
+        part.host.collect_entries_for(copy, &mut in_list);
+    }
+    if let Some(host) = &list.host {
+        host.collect_entries_for(copy, &mut in_list);
+    }
+    crate::host::layouts_from_in_list(copy, &in_list, fallback_layout)
+}
+
 /// The title's copy of a readback item's level, where it states it
 /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into

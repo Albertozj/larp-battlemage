@@ -9203,7 +9203,7 @@ impl Host {
             });
         };
         let mut first_list: Option<CopySmall> = None;
-        if opt && count > 1 {
+        if opt && count > 1 && copy_enhanced_barrier_enabled(self.is_amd()) {
             let Some((lease, list, list7)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -13407,6 +13407,35 @@ impl HostList {
             }
         }
         result
+    }
+
+    /// Appends this host list's barrier `(sub, layout)` entries for `copy`,
+    /// in recording order, to `out`.
+    pub(crate) fn collect_entries_for(
+        &self,
+        copy: &crate::resource::HostTexture,
+        out: &mut Vec<([u32; 6], u32)>,
+    ) {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated)),
+        );
+    }
+
+    /// Per-subresource host layouts of `copy` inside a title command list, for
+    /// bracketing an in-list layer copy read while keeping `LAYOUT_SHADER_RESOURCE`
+    /// intact (`larpcity/larp` #5502).
+    pub(crate) fn layouts_for_read_copy(
+        &self,
+        copy: &crate::resource::HostTexture,
+        fallback_layout: u32,
+    ) -> Vec<([u32; 6], u32)> {
+        let mut in_list = Vec::new();
+        self.collect_entries_for(copy, &mut in_list);
+        layouts_from_in_list(copy, &in_list, fallback_layout)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -21253,6 +21282,182 @@ mod amd_adapter_tests {
     fn other_vendors_are_not_amd() {
         assert!(!amd_adapter(0x10de, "NVIDIA GeForce RTX 4070"));
         assert!(!amd_adapter(0x8086, "Intel(R) Arc(TM) A770 Graphics"));
+    }
+
+    #[test]
+    fn copy_enhanced_barrier_is_disabled_on_amd_and_enabled_on_intel_and_nvidia() {
+        assert!(!super::copy_enhanced_barrier_enabled(true));
+        assert!(super::copy_enhanced_barrier_enabled(false));
+    }
+
+    #[test]
+    fn layouts_for_read_copy_handles_submitted_and_in_list_transitions() {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, WHOLE};
+        const LAYOUT_GENERIC_READ: u32 = 1;
+        const LAYOUT_RENDER_TARGET: u32 = 2;
+        const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+
+        assert_eq!(
+            super::resolve_layouts_for_read_copy(
+                [1, 1, 1],
+                &[(WHOLE, LAYOUT_DIRECT_GENERIC_READ)],
+                &[],
+                LAYOUT_SHADER_RESOURCE,
+            ),
+            vec![(WHOLE, LAYOUT_DIRECT_GENERIC_READ)],
+        );
+        assert_eq!(
+            super::resolve_layouts_for_read_copy(
+                [1, 1, 1],
+                &[(WHOLE, LAYOUT_RENDER_TARGET)],
+                &[],
+                LAYOUT_SHADER_RESOURCE,
+            ),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+        );
+        assert_eq!(
+            super::resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                &[(WHOLE, LAYOUT_RENDER_TARGET)],
+                &[(WHOLE, LAYOUT_SHADER_RESOURCE)],
+                LAYOUT_COMMON,
+            ),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)],
+        );
+        let range = [1, 1, 0, 2, 0, 1];
+        assert_eq!(
+            super::resolve_layouts_for_read_copy(
+                [2, 2, 1],
+                &[(WHOLE, LAYOUT_RENDER_TARGET)],
+                &[(range, LAYOUT_GENERIC_READ)],
+                LAYOUT_SHADER_RESOURCE,
+            ),
+            vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+                ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([3, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ],
+        );
+        let submitted = vec![
+            ([0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+        ];
+        assert_eq!(
+            super::resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                &submitted,
+                &[([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE)],
+                LAYOUT_SHADER_RESOURCE,
+            ),
+            vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
+            ],
+        );
+    }
+}
+
+/// Whether overlapping copy runs on the `COPY` queue may be batched into a
+/// single command list with `D3D12_BARRIER_TYPE_GLOBAL` enhanced barriers.
+/// Disabled on AMD GPUs to avoid `0x887A0006` SDMA COPY-queue hangs
+/// (`larpcity/larp` #2593), enabled on Intel and NVIDIA.
+const fn copy_enhanced_barrier_enabled(is_amd: bool) -> bool {
+    !is_amd
+}
+
+/// Resolves per-subresource host layouts of `copy` from already-collected
+/// in-list barrier entries (`in_list`) and `copy.layouts()` (`larpcity/larp` #5502).
+pub(crate) fn layouts_from_in_list(
+    copy: &crate::resource::HostTexture,
+    in_list: &[([u32; 6], u32)],
+    fallback_layout: u32,
+) -> Vec<([u32; 6], u32)> {
+    let needs_submitted = in_list.is_empty()
+        || !(in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX);
+    let submitted = if needs_submitted { copy.layouts() } else { Vec::new() };
+    resolve_layouts_for_read_copy(copy.shape(), &submitted, in_list, fallback_layout)
+}
+
+/// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`]
+/// (`larpcity/larp` #5502).
+fn resolve_layouts_for_read_copy(
+    shape: [u32; 3],
+    submitted: &[([u32; 6], u32)],
+    in_list: &[([u32; 6], u32)],
+    fallback_layout: u32,
+) -> Vec<([u32; 6], u32)> {
+    if in_list.is_empty() {
+        if !submitted.is_empty()
+            && submitted.iter().all(|&(_, l)| crate::barriers::is_read_layout(l))
+        {
+            return submitted.to_vec();
+        }
+        return vec![(crate::barriers::WHOLE, fallback_layout)];
+    }
+    let [mips, slices, planes] = shape;
+    let total = (mips * slices * planes) as usize;
+    if total == 0 {
+        return vec![(crate::barriers::WHOLE, fallback_layout)];
+    }
+    let mut all: Option<u32> = None;
+    let mut each: Vec<u32> = Vec::new();
+    let starts_whole = in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX;
+    if !starts_whole {
+        if submitted.len() == 1 && submitted[0].0 == crate::barriers::WHOLE {
+            let seed = if crate::barriers::is_read_layout(submitted[0].1) {
+                submitted[0].1
+            } else {
+                fallback_layout
+            };
+            all = Some(seed);
+        } else {
+            each = vec![fallback_layout; total];
+            for &(sub, l) in submitted {
+                if sub[1] == 0
+                    && (sub[0] as usize) < each.len()
+                    && crate::barriers::is_read_layout(l)
+                {
+                    each[sub[0] as usize] = l;
+                }
+            }
+        }
+    }
+    for &(sub, layout) in in_list {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            all = Some(layout);
+            each.clear();
+            continue;
+        }
+        if each.is_empty() {
+            let base = all.unwrap_or(fallback_layout);
+            if base == layout {
+                continue;
+            }
+            each = vec![base; total];
+            all = None;
+        }
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = layout;
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = layout;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !each.is_empty() {
+        each.into_iter().enumerate().map(|(i, l)| ([i as u32, 0, 0, 0, 0, 0], l)).collect()
+    } else {
+        vec![(crate::barriers::WHOLE, all.unwrap_or(fallback_layout))]
     }
 }
 

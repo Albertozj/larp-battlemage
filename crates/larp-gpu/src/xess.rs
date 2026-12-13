@@ -868,6 +868,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             &crate::dlssfg::Dispatched {
                 depth: named[DEPTH],
                 vectors: named[MOTION],
+                depth_state: title.resources[DEPTH].state,
+                vectors_state: title.resources[MOTION].state,
                 render: title.render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
