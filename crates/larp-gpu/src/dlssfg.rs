@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1296,6 +1296,117 @@ enum Shown {
     Kept,
 }
 
+/// Rolling window of recent title frame steps used for median interval smoothing.
+const MEDIAN_OF: usize = 8;
+
+/// Pushes a clamped title frame step into `steps` (capped at [`MEDIAN_OF`])
+/// and returns the rolling median, keeping single hitches from distorting
+/// frame-generation pacing.
+fn push_median(steps: &mut VecDeque<Duration>, step: Duration) -> Duration {
+    steps.push_back(step);
+    while steps.len() > MEDIAN_OF {
+        steps.pop_front();
+    }
+    let mut sorted = [Duration::ZERO; MEDIAN_OF];
+    let n = steps.len();
+    for (dst, &src) in sorted.iter_mut().zip(steps.iter()) {
+        *dst = src;
+    }
+    sorted[..n].sort_unstable();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2
+    }
+}
+
+/// How [`pacer`] releases waiting pictures between two title presents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pace {
+    /// Wall-clock deadlines anchored to when the GPU completes `Generated(0)`.
+    Clock,
+    /// GPU graphics-queue command-list position (`k / (each + 1)` of the next
+    /// frame's submitted lists), with wall-clock deadlines as a safety fallback.
+    Queue,
+}
+
+/// Graphics command lists submitted by the title in the current frame, in the
+/// previous frame, the active queue-paced `each` count (`0` when disarmed),
+/// and the highest slot index (`0..=each`) reached in the current frame.
+static FRAME_LISTS: AtomicU32 = AtomicU32::new(0);
+static LAST_LISTS: AtomicU32 = AtomicU32::new(0);
+static QUEUE_EACH: AtomicU32 = AtomicU32::new(0);
+static QUEUE_REACHED: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the per-slot graphics command-list thresholds (`1..=each`) for
+/// dividing a frame of `last_lists` lists across `each + 1` slots. Empty when
+/// the frame has too few lists to divide cleanly (caller falls back to clock
+/// pacing).
+fn schedule(last_lists: u32, each: u32) -> Vec<u32> {
+    if each == 0 || last_lists < (each + 1) * 2 {
+        return Vec::new();
+    }
+    let denom = u64::from(each) + 1;
+    (1..=each)
+        .map(|k| ((u64::from(last_lists) * u64::from(k)) / denom).max(1) as u32)
+        .collect()
+}
+
+/// How many waiting picture slots (`0..=each`) have been reached after
+/// `lists_so_far` title graphics command lists in a frame expected to submit
+/// `last_lists` lists.
+fn queue_reached(lists_so_far: u32, last_lists: u32, each: u32) -> u32 {
+    let thresholds = schedule(last_lists, each);
+    thresholds.into_iter().take_while(|&at| lists_so_far >= at).count() as u32
+}
+
+/// Releases pictures from `waiting` whose queue-position slots have been
+/// reached (`*released < reached`), skipping superseded generated pictures
+/// while never skipping `Shown::Kept`.
+fn release_by_position(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    released: &mut u32,
+    reached: u32,
+) -> Option<(Shown, u64)> {
+    let mut skipped = 0u64;
+    while *released < reached {
+        let Some((_, shown)) = waiting.pop_front() else {
+            *released = reached;
+            break;
+        };
+        *released += 1;
+        if shown == Shown::Kept || *released >= reached || waiting.is_empty() {
+            return Some((shown, skipped));
+        }
+        skipped += 1;
+    }
+    None
+}
+
+/// Lock-free notification from `crate::host` whenever title graphics command
+/// lists are submitted to the graphics queue. Advances [`QUEUE_REACHED`] and
+/// wakes [`pacer`] when a `Pace::Queue` slot boundary is crossed.
+pub(crate) fn list_submitted(count: u32) {
+    if count == 0 || generated_each() == 0 {
+        return;
+    }
+    let so_far = FRAME_LISTS.fetch_add(count, Relaxed).saturating_add(count);
+    let each = QUEUE_EACH.load(Acquire);
+    if each == 0 {
+        return;
+    }
+    let last = LAST_LISTS.load(Relaxed);
+    let reached = queue_reached(so_far, last, each);
+    if reached > QUEUE_REACHED.fetch_max(reached, Release) {
+        WAITING.notify_one();
+    }
+}
+
+/// Drops retired entries whose private fence value has completed (`<= finished`).
+fn retire_collect(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
 fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
@@ -1446,9 +1557,16 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
-    /// The title's last present, and the time between its presents.
+    /// The title's last present, rolling step history, and smoothed interval.
     last: Option<Instant>,
+    steps: VecDeque<Duration>,
     interval: Duration,
+    /// Active pacing mode for the waiting pictures of the current frame,
+    /// whether the GPU queue is currently saturated, and how many slots have
+    /// already been released for this frame.
+    pace: Pace,
+    gpu_bound: bool,
+    released: u32,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1499,7 +1617,11 @@ impl Presenting {
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
+            steps: VecDeque::with_capacity(MEDIAN_OF),
             interval: Duration::from_micros(33_333),
+            pace: Pace::Clock,
+            gpu_bound: false,
+            released: 0,
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -1537,7 +1659,7 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        retire_collect(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -1682,6 +1804,9 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
+        self.released = 0;
+        QUEUE_EACH.store(0, Release);
+        QUEUE_REACHED.store(0, Release);
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -2040,12 +2165,14 @@ fn give_up_line(generator: Generator, why: &str, named: bool, to_try: Option<&st
 
 /// Whether a generator is given up for the run, now that `failures` of its
 /// generations failed in a row.
+#[cfg_attr(not(test), allow(dead_code))]
 fn gives_up(failures: u32) -> bool {
     failures >= FAILURES_TO_GIVE_UP
 }
 
 /// Why a generator is given up after failures in a row, the last of them
 /// for `why`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn failures_in_a_row(why: &str) -> String {
     format!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}")
 }
@@ -2226,6 +2353,12 @@ fn switch(
             p.land();
         }
         forget_inputs();
+        QUEUE_EACH.store(0, Release);
+        QUEUE_REACHED.store(0, Release);
+        FRAME_LISTS.store(0, Relaxed);
+        LAST_LISTS.store(0, Relaxed);
+        *held(&LAYER_REARM) = crate::fgresume::Rearm::new();
+        *held(&LAYER_WATCH) = crate::fgresume::Watch::new();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -2309,10 +2442,10 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
+        // Rolling median over the last MEDIAN_OF title steps: single hitches
+        // do not skew frame pacing.
         let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        p.interval = push_median(&mut p.steps, step);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2323,9 +2456,13 @@ pub(crate) fn present(
         false
     };
     if plain {
+        layer_saw(p, generator, inputs.is_some(), None, Some(crate::fgresume::Why::ReadBack));
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        layer_saw(p, generator, false, None, Some(crate::fgresume::Why::NoWorld));
+        return aside(p, &NO_INPUTS);
+    };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2338,6 +2475,7 @@ pub(crate) fn present(
                  are presented as they are (said once; counted)"
             );
         }
+        layer_saw(p, generator, true, None, Some(crate::fgresume::Why::NoCamera));
         return aside(p, &NO_CAMERA);
     };
     {
@@ -2370,6 +2508,7 @@ pub(crate) fn present(
         },
     };
     if p.refused == Some(wanted) {
+        layer_saw(p, generator, true, Some(false), Some(crate::fgresume::Why::Failed));
         return aside(p, failed);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
@@ -2387,6 +2526,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
+    let mut mvfg_history = None;
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
@@ -2505,20 +2645,51 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        // Where the interface is drawn into the presented picture (no separate
+                        // overlay planes), generate from the hudless picture and composite the
+                        // unmoved interface onto all generated frames (`PASS 7`).
+                        let bare = hudless_tex.filter(|h| {
+                            let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                            (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                        });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
-                            render: inputs.vectors_size,
-                            vectors_scale: inputs.vectors_scale,
+                            motion: crate::mvfg::MotionGrid::new(
+                                inputs.render,
+                                inputs.vectors_size,
+                                inputs.vectors_scale,
+                                inputs.jitter,
+                                inputs.vectors_jittered,
+                                inputs.vectors_at_output,
+                            ),
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(history) => mvfg_history = history,
+                            Err(why) => failure = Some(why),
+                        }
+                        if let (None, Some(bare)) = (&failure, bare) {
+                            if let Err(why) = crate::mvfg::interface(
+                                list,
+                                &pictures.kept,
+                                bare,
+                                &pictures.generated,
+                                size,
+                                format,
+                            ) {
+                                static SAID: AtomicBool = AtomicBool::new(false);
+                                if !SAID.swap(true, Relaxed) {
+                                    tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                                }
+                            }
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2538,9 +2709,18 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names (including the hudless texture and its GPU lease),
-    // until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless)));
+    // What the list names (base/overlay sources, input copies, feature, hudless
+    // texture + GPU lease, and replaced MVFG history pair), until `p.fence` passes.
+    let planes: Vec<_> = over.iter().map(|(plane, _)| plane.texture.clone()).collect();
+    p.retire(Box::new((
+        pictures.clone(),
+        inputs.copies.clone(),
+        feature.clone(),
+        hudless,
+        shown.texture.clone(),
+        planes,
+        mvfg_history,
+    )));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2570,35 +2750,34 @@ pub(crate) fn present(
                 );
             }
             p.failures += 1;
-            if gives_up(p.failures) {
-                give_up(
-                    generator,
-                    format_args!("{}", failures_in_a_row(&why)),
-                    || {
-                        to_try(
-                            generator,
-                            crate::dlss::model_folder().is_some(),
-                            dlssg_version,
-                        )
-                    },
-                );
-            }
         }
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
         p.show(host, Shown::Kept);
+        layer_saw(p, generator, true, Some(false), Some(crate::fgresume::Why::Failed));
         return true;
     }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    layer_saw(p, generator, true, Some(true), None);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
+    // even steps of its frame time (or GPU queue position when GPU-bound).
     p.show(host, Shown::Generated(0));
+    let prev_lists = FRAME_LISTS.swap(0, Relaxed);
+    if prev_lists > 0 {
+        LAST_LISTS.store(prev_lists, Relaxed);
+    }
+    let last_lists = LAST_LISTS.load(Relaxed);
+    let can_queue = p.gpu_bound && !schedule(last_lists, each).is_empty();
+    p.pace = if can_queue { Pace::Queue } else { Pace::Clock };
+    p.released = 0;
+    QUEUE_REACHED.store(0, Release);
+    QUEUE_EACH.store(if can_queue { each } else { 0 }, Release);
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -2611,13 +2790,101 @@ pub(crate) fn present(
     true
 }
 
+/// The layer's own generators' pause/resume watcher and auto-rearm state
+/// ([`crate::fgresume`]): DLSS-G through NGX, FSR, MVFG, DittoSR.
+static LAYER_REARM: Mutex<crate::fgresume::Rearm> = Mutex::new(crate::fgresume::Rearm::new());
+static LAYER_WATCH: Mutex<crate::fgresume::Watch> = Mutex::new(crate::fgresume::Watch::new());
+
+/// Whether the card was near or over its VRAM budget at the last memory look.
+fn card_memory_pressed() -> bool {
+    crate::cardmem::last_figures().is_some_and(|f| f.used >= f.budget / 100 * 90 || f.used > f.target())
+}
+
+/// Tracks pause/cutscene/alt-tab/failure transitions for the layer's own
+/// generators and re-arms stuck contexts automatically (trimming empty card
+/// heaps on VRAM pressure; giving up after [`crate::fgresume::REARM_GIVE_UP`]
+/// consecutive failed re-arms).
+fn layer_saw(
+    p: &mut Presenting,
+    generator: Generator,
+    world: bool,
+    generated: Option<bool>,
+    why: Option<crate::fgresume::Why>,
+) {
+    let now = Instant::now();
+    {
+        let mut watch = held(&LAYER_WATCH);
+        match watch.see(now, why, world) {
+            crate::fgresume::Said::Nothing => {}
+            crate::fgresume::Said::Paused(reason) => {
+                tracing::info!(
+                    "{} frame generation: paused ({}); the title's frames are presented as they are",
+                    generator.name(),
+                    reason.says()
+                );
+            }
+            crate::fgresume::Said::Resumed { .. } => {}
+            crate::fgresume::Said::StillOff { why: reason, world: dur } => {
+                let [no_world, no_camera, read_back, failed, refused, no_state, one_frame] = watch.counts();
+                tracing::warn!(
+                    no_world,
+                    no_camera,
+                    read_back,
+                    failed,
+                    refused,
+                    no_state,
+                    one_frame,
+                    "{} frame generation: still off after {:.0} s of world frames ({})",
+                    generator.name(),
+                    dur.as_secs_f64(),
+                    reason.says()
+                );
+            }
+        }
+    }
+    let step = held(&LAYER_REARM).see(now, world, generated, card_memory_pressed());
+    match step {
+        crate::fgresume::Step::Nothing => {}
+        crate::fgresume::Step::Resumed { after, presents, rearms } => {
+            crate::fgresume::say_resumed(generator.name(), after, presents, rearms);
+        }
+        crate::fgresume::Step::Rearm { tries, .. } if tries > crate::fgresume::REARM_GIVE_UP => {
+            give_up(
+                generator,
+                format_args!("its context was made again {} times without a generated frame", tries - 1),
+                || to_try(generator, crate::dlss::model_folder().is_some(), dlssg_version),
+            );
+        }
+        crate::fgresume::Step::Rearm { tries, memory } => {
+            let given_back = if memory { crate::heaps::trim_for_watch() } else { 0 };
+            tracing::info!(
+                tries,
+                memory,
+                given_back,
+                "{} frame generation: no generated frames in the world; its context is made again",
+                generator.name()
+            );
+            p.refused = None;
+            p.failures = 0;
+            p.anew = true;
+            p.earlier = None;
+            if let Some(old) = p.feature.take() {
+                p.retire(Box::new(old));
+            }
+        }
+    }
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    QUEUE_EACH.store(0, Release);
+    QUEUE_REACHED.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.released = 0;
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
@@ -2825,6 +3092,23 @@ fn pacer() {
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
+            // When GPU-bound (`Pace::Queue`), release waiting pictures as the
+            // title's next-frame command lists cross each `k / (each + 1)` mark.
+            if p.pace == Pace::Queue {
+                let reached = QUEUE_REACHED.load(Acquire);
+                if let Some((shown, skipped)) = release_by_position(&mut p.waiting, &mut p.released, reached) {
+                    if skipped != 0 {
+                        DROPPED.fetch_add(skipped, Relaxed);
+                    }
+                    let _zone = larp_tracy::zone!("frame generation: show a queue-paced picture");
+                    p.meter.skipped += skipped;
+                    p.show(host, shown);
+                    if p.waiting.is_empty() {
+                        QUEUE_EACH.store(0, Release);
+                    }
+                    continue;
+                }
+            }
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
@@ -2846,7 +3130,19 @@ fn pacer() {
             if made || took >= most {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
-                anchor_deadlines(&mut p.waiting, since, took.min(most));
+                let step = p.interval / (each + 1);
+                if !made || took >= step / 2 {
+                    p.gpu_bound = true;
+                } else if took < step / 3 {
+                    p.gpu_bound = false;
+                    if p.pace == Pace::Queue {
+                        p.pace = Pace::Clock;
+                        QUEUE_EACH.store(0, Release);
+                    }
+                }
+                if !p.waiting.is_empty() {
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
+                }
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2867,6 +3163,10 @@ fn pacer() {
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        p.released = p.released.saturating_add(1 + skipped as u32);
+                        if p.waiting.is_empty() {
+                            QUEUE_EACH.store(0, Release);
+                        }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.meter.skipped += skipped;
                         p.show(host, shown);
@@ -3381,6 +3681,61 @@ mod pacing_tests {
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
     }
+
+    #[test]
+    fn push_median_rejects_single_and_double_hitches_over_eight_frames() {
+        use super::{MEDIAN_OF, VecDeque, push_median};
+        let ms = Duration::from_millis;
+        assert_eq!(MEDIAN_OF, 8);
+        let mut steps = VecDeque::new();
+        assert_eq!(push_median(&mut steps, ms(30)), ms(30));
+        assert_eq!(push_median(&mut steps, ms(34)), ms(32));
+        for _ in 0..5 {
+            push_median(&mut steps, ms(30));
+        }
+        // Single 150 ms spike inside an 8-frame window leaves the median at 30 ms.
+        assert_eq!(push_median(&mut steps, ms(150)), ms(30));
+        assert_eq!(steps.len(), MEDIAN_OF);
+        // Even a second spike leaves the median unaffected.
+        assert_eq!(push_median(&mut steps, ms(150)), ms(30));
+        // Sustained step change to 60 ms shifts the median once half the window updates.
+        for _ in 0..6 {
+            push_median(&mut steps, ms(60));
+        }
+        assert_eq!(push_median(&mut steps, ms(60)), ms(60));
+    }
+
+    #[test]
+    fn queue_reached_and_release_by_position_pace_2x_through_4x() {
+        use super::{Instant, Shown, VecDeque, queue_reached, release_by_position, schedule};
+        assert!(schedule(3, 1).is_empty(), "too few lists falls back to clock");
+        assert_eq!(schedule(100, 1), vec![50]);
+        assert_eq!(schedule(100, 2), vec![33, 66]);
+        assert_eq!(schedule(100, 3), vec![25, 50, 75]);
+
+        assert_eq!(queue_reached(49, 100, 1), 0);
+        assert_eq!(queue_reached(50, 100, 1), 1);
+        assert_eq!(queue_reached(32, 100, 2), 0);
+        assert_eq!(queue_reached(33, 100, 2), 1);
+        assert_eq!(queue_reached(66, 100, 2), 2);
+        assert_eq!(queue_reached(75, 100, 3), 3);
+
+        let now = Instant::now();
+        let mut waiting = VecDeque::from([
+            (now, Shown::Generated(1)),
+            (now, Shown::Generated(2)),
+            (now, Shown::Kept),
+        ]);
+        let mut released = 0;
+        assert!(release_by_position(&mut waiting, &mut released, 0).is_none());
+        assert!(release_by_position(&mut waiting, &mut released, 1) == Some((Shown::Generated(1), 0)));
+        assert_eq!(released, 1);
+        // Jumping straight to slot 3 skips superseded Generated(2) and never skips Kept.
+        assert!(release_by_position(&mut waiting, &mut released, 3) == Some((Shown::Kept, 1)));
+        assert_eq!(released, 3);
+        assert!(waiting.is_empty());
+        assert!(release_by_position(&mut waiting, &mut released, 3).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -3415,3 +3770,6 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
     }
 }
+
+#[cfg(test)]
+mod source_hold_test;

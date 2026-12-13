@@ -11506,6 +11506,9 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             self.execute_scoped(queue, lists, scopes, base);
+            if queue == crate::queues::GRAPHICS {
+                crate::dlssfg::list_submitted(lists.len() as u32);
+            }
         }
         #[cfg(feature = "diagnostics")]
         {

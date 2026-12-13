@@ -45,7 +45,7 @@ const SRVS: u32 = 6;
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 16;
+const CONSTANTS: u32 = 28;
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -58,10 +58,21 @@ const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
 const PASSES: usize = 8;
 
-// The shader's flags.
+// The shader's flags (each bit distinct across Rust and `mvfg.hlsl`).
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_PQ: u32 = 512;
+const F_SHARP: u32 = 1024;
+const F_CENTRE: u32 = 2048;
+
+fn pq_with(format: DXGI_FORMAT, hdr_active: bool) -> bool {
+    read_format(format) == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active
+}
+
+fn pq(format: DXGI_FORMAT) -> bool {
+    pq_with(format, crate::hdr::hdr_active())
+}
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
@@ -104,8 +115,60 @@ struct Constants {
     near: f32,
     far: f32,
     pad: u32,
+    vsz: [u32; 2],
+    vsz_a: [u32; 2],
+    origin: [f32; 2],
+    origin_a: [f32; 2],
+    bias: [f32; 2],
+    bias_a: [f32; 2],
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
+
+/// Active depth/processing grid, vector grid, vector units in processing pixels,
+/// and per-frame jitter state for FSR-convention jitter cancellation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MotionGrid {
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors: [u32; 2],
+    pub(crate) scale: [f32; 2],
+    pub(crate) origin: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) jittered: bool,
+    pub(crate) bias: [f32; 2],
+}
+
+impl MotionGrid {
+    pub(crate) fn new(
+        render: [u32; 2],
+        vectors: [u32; 2],
+        scale: [f32; 2],
+        jitter: [f32; 2],
+        jittered: bool,
+        vectors_at_output: bool,
+    ) -> Self {
+        // FidelityFX scales to pixels of the vector grid; scatter and resolve
+        // work in depth pixels, even for display-resolution vectors.
+        let scale = [0, 1].map(|i| scale[i] * (render[i] as f32 / vectors[i].max(1) as f32));
+        // Upscaled vectors are sampled where the jittered depth texel lands
+        // on the unjittered display grid (FSR ComputeHrPosFromLrPos).
+        let origin = if vectors_at_output { jitter.map(|j| 0.5 - j) } else { [0.5; 2] };
+        Self { render, vectors, scale, origin, jitter, jittered, bias: [0.0, 0.0] }
+    }
+}
+
+/// Additive jitter cancellation in `now.render` pixels, matching FidelityFX
+/// FSR2/FSR3 (`mv_uv -= (prevJitter - currJitter) / renderSize`, i.e.
+/// `mv_px += currJitter - prevJitter`). Zero when `now` is not jittered or
+/// either frame's jitter is non-finite.
+pub(crate) fn jitter_bias(before: &MotionGrid, now: &MotionGrid) -> [f32; 2] {
+    if !now.jittered || !before.jitter.iter().chain(&now.jitter).all(|v| v.is_finite()) {
+        return [0.0, 0.0];
+    }
+    [0, 1].map(|i| {
+        let prev = before.jitter[i] * (now.render[i].max(1) as f32 / before.render[i].max(1) as f32);
+        now.jitter[i] - prev
+    })
+}
 
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
@@ -118,9 +181,7 @@ pub(crate) struct Frame<'a> {
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
-    /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
-    pub render: [u32; 2],
-    pub vectors_scale: [f32; 2],
+    pub motion: MotionGrid,
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
     pub depth_inverted: bool,
@@ -247,14 +308,13 @@ impl Shared {
     }
 }
 
-/// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
-/// scale; `valid` once a generation has copied them.
+/// The frame before: our copies of its picture, depth and motion vectors, and its motion grid;
+/// `valid` once a generation has copied them.
 struct History {
     picture: ID3D12Resource,
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
-    render: [u32; 2],
-    vectors_scale: [f32; 2],
+    motion: MotionGrid,
     valid: bool,
 }
 
@@ -383,8 +443,7 @@ impl Context {
                 picture,
                 depth: None,
                 vectors: None,
-                render: [0, 0],
-                vectors_scale: [0.0, 0.0],
+                motion: MotionGrid::default(),
                 valid: false,
             }),
             memory,
@@ -392,20 +451,25 @@ impl Context {
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
-    /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// at even steps. Returns the exact history depth and vectors named by this list so the caller keeps them alive
+    /// until the list completes, even if a later frame reallocates them.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<Option<[ID3D12Resource; 2]>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
-        if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
+        if f.size != self.size
+            || f.format != self.format
+            || f.motion.render[0] > self.render[0]
+            || f.motion.render[1] > self.render[1]
+        {
             return Err(format!(
                 "the frame ({}x{} format {}, render {}x{}) does not fit the context",
-                f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
+                f.size[0], f.size[1], f.format.0, f.motion.render[0], f.motion.render[1]
             ));
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
@@ -433,30 +497,39 @@ impl Context {
             return Err("no copies of the frame before".to_owned());
         };
         let show_b = !history.valid || f.reset;
-        let mut flags = switches();
+        let mut flags = switches() | F_SHARP | F_CENTRE;
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
         }
         if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
             flags |= F_HDR;
+        } else if pq(f.format) {
+            flags |= F_PQ;
         }
         if show_b {
             flags |= F_SHOW_B;
         }
-        let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        let previous = if history.valid { history.motion } else { f.motion };
+        let bias = if show_b { [0.0, 0.0] } else { jitter_bias(&previous, &f.motion) };
+        let bias_a = if show_b { [0.0, 0.0] } else { previous.bias };
         let base = Constants {
-            rsz: [f.render[0].max(1), f.render[1].max(1)],
-            rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+            rsz: f.motion.render.map(|n| n.max(1)),
+            rsz_a: previous.render.map(|n| n.max(1)),
             osz: f.size,
-            vscale: f.vectors_scale,
-            vscale_a: a_scale,
+            vscale: f.motion.scale,
+            vscale_a: previous.scale,
             t: 0.5,
             level: 0,
             flags,
             near: f.planes[0],
             far: f.planes[1],
             pad: 0,
+            vsz: f.motion.vectors.map(|n| n.max(1)),
+            vsz_a: previous.vectors.map(|n| n.max(1)),
+            origin: f.motion.origin,
+            origin_a: previous.origin,
+            bias,
+            bias_a,
         };
 
         // The tables: one per generated frame, alike but for the output.
@@ -540,15 +613,15 @@ impl Context {
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, f.motion.render);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, f.motion.render);
+                    dispatch(KEYS, table, &c, f.motion.render);
+                    dispatch(SCATTER, table, &c, f.motion.render);
                     for l in 0..LEVELS {
                         c.level = l as u32;
                         dispatch(DOWN, table, &c, self.level_size[l + 1]);
@@ -577,10 +650,9 @@ impl Context {
             copy(f.depth, &depth_a);
             copy(f.vectors, &vectors_a);
         }
-        history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
+        history.motion = MotionGrid { bias, ..f.motion };
         history.valid = true;
-        Ok(())
+        Ok(Some([depth_a, vectors_a]))
     }
 }
 
@@ -619,6 +691,8 @@ pub(crate) fn interface(
     let mut flags = 0;
     if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
         flags |= F_HDR;
+    } else if pq(format) {
+        flags |= F_PQ;
     }
     let constants = Constants { osz: size, flags, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
@@ -671,4 +745,106 @@ pub(crate) fn interface(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    use super::*;
+
+    #[test]
+    fn all_passes_compile_cleanly_with_fxc_cs_5_1() {
+        for pass in 0..PASSES {
+            let source = format!("#define PASS {pass}\n{SOURCE}");
+            crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("mvfg PASS={pass} failed to compile: {e}"));
+        }
+    }
+
+    #[test]
+    fn pq_tracks_active_r10g10b10a2() {
+        assert!(pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert!(!pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
+        assert!(!pq_with(DXGI_FORMAT_R16G16B16A16_FLOAT, true));
+        assert!(!pq_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
+    }
+
+    #[test]
+    fn shader_flag_bits_are_distinct_powers_of_two() {
+        const ALL: [u32; 13] = [
+            F_DEPTH_INVERTED,
+            F_HDR,
+            F_SHOW_B,
+            8,  // F_NOGAP
+            16, // F_NOEDGE
+            32, // F_NOSHADE
+            64, // F_NOCORE
+            128, // F_NOBOTH
+            256, // F_MVFLIP
+            F_PQ,
+            F_SHARP,
+            F_CENTRE,
+            0x8000_0000, // F_NOFRINGE
+        ];
+        let mut seen = 0u32;
+        for bit in ALL {
+            assert!(bit.is_power_of_two(), "flag {bit:#x} is not a single bit");
+            assert_eq!(seen & bit, 0, "duplicate flag bit {bit:#x}");
+            seen |= bit;
+        }
+    }
+
+    #[test]
+    fn half_scale_wide_processing_grid_is_independent_of_vector_resolution() {
+        let depth = [2560, 720];
+        let output = [5120, 1440];
+        for (vectors, scale, at_output) in [(depth, [-2560., 720.], false), (output, [-5120., 1440.], true)] {
+            let grid = MotionGrid::new(depth, vectors, scale, [0.25, -0.25], true, at_output);
+            assert_eq!(grid.render, depth);
+            assert_eq!(grid.vectors, vectors);
+            assert_eq!(grid.scale, [-2560., 720.]);
+            assert_eq!(grid.origin, if vectors == depth { [0.5; 2] } else { [0.25, 0.75] });
+        }
+    }
+
+    #[test]
+    fn equal_extent_frames_sample_their_declared_vector_grids() {
+        let extent = [3840, 2160];
+        let scale = [-3840., 2160.];
+        let previous = MotionGrid::new(extent, extent, scale, [0.25, -0.5], true, false);
+        let current = MotionGrid::new(extent, extent, scale, [-0.5, 0.25], true, true);
+        // vector_texel in mvfg.hlsl for an interior depth texel.
+        let texel = |grid: MotionGrid| {
+            [0, 1].map(|i| {
+                (([17., 42.][i] + grid.origin[i]) * (grid.vectors[i] as f32 / grid.render[i] as f32)) as u32
+            })
+        };
+        assert_eq!((previous.origin, texel(previous)), ([0.5, 0.5], [17, 42]));
+        assert_eq!((current.origin, texel(current)), ([1.0, 0.25], [18, 42]));
+    }
+
+    #[test]
+    fn jitter_cancellation_is_fsr_s() {
+        let render = [1280, 720];
+        let scale = [-1280.0, 720.0];
+        // A static world point projects to P + jitter_A in frame A and P + jitter_B in frame B.
+        // Its jittered B->A motion vector is P_A - P_B = jitter_A - jitter_B.
+        // Adding jitter_bias(A, B) = jitter_B - jitter_A cancels it identically to FSR2/FSR3.
+        let before = MotionGrid::new(render, render, scale, [0.25, -0.375], true, false);
+        let now = MotionGrid::new(render, render, scale, [-0.125, 0.25], true, false);
+        let bias = jitter_bias(&before, &now);
+        let jittered_static_mv = [before.jitter[0] - now.jitter[0], before.jitter[1] - now.jitter[1]];
+        assert!((jittered_static_mv[0] + bias[0]).abs() < 1e-6);
+        assert!((jittered_static_mv[1] + bias[1]).abs() < 1e-6);
+        assert_eq!(bias, [-0.375, 0.625]);
+
+        // Unjittered motion vectors get zero bias.
+        let unjittered = MotionGrid::new(render, render, scale, [-0.125, 0.25], false, false);
+        assert_eq!(jitter_bias(&before, &unjittered), [0.0, 0.0]);
+
+        // Non-finite jitter is safely ignored.
+        let bad = MotionGrid::new(render, render, scale, [f32::NAN, 0.25], true, false);
+        assert_eq!(jitter_bias(&before, &bad), [0.0, 0.0]);
+    }
 }

@@ -13,7 +13,7 @@
 
 cbuffer Constants : register(b0)
 {
-    uint2 rsz;      // the size of B's motion and depth in use (render pixels)
+    uint2 rsz;      // B's active depth and scatter grid (render pixels)
     uint2 rszA;     // A's
     uint2 osz;      // the picture's size
     float2 vscale;  // B's motion vectors to render pixels
@@ -24,6 +24,12 @@ cbuffer Constants : register(b0)
     float nearp;    // the near and far plane distances
     float farp;
     uint pad0;
+    uint2 vsz;      // active motion-vector grids, independent of depth
+    uint2 vszA;
+    float2 origin;  // subpixel depth sample position on the vector grid
+    float2 originA;
+    float2 bias;    // B's jitter cancellation bias in render pixels
+    float2 biasA;   // A's
 };
 
 // flags
@@ -36,7 +42,21 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_PQ 512u      // the picture is HDR10 PQ (R10G10B10A2_UNORM)
+#define F_SHARP 1024u  // 5-tap min/max-clamped Catmull-Rom warp
+#define F_CENTRE 2048u // texel-centre sampling (float2(p) + 0.5)
 #define F_NOFRINGE 0x80000000u
+
+float3 pq_encode(float3 lin)
+{
+    const float3 y = pow(saturate(lin * (80.0 / 10000.0)), 0.1593017578);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+float3 pq_decode(float3 e)
+{
+    const float3 p = pow(saturate(e), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578) * (10000.0 / 80.0);
+}
 
 Texture2D<float4> frameA : register(t0);
 Texture2D<float4> frameB : register(t1);
@@ -58,15 +78,22 @@ float meters(float rz)
     const float finite = n * f / (n + max(rz, 0.0) * (f - n));
     return rz <= 0.0 ? 1e5 : ((f > 1e6 || f <= n) ? far_inf : finite);
 }
-float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
+float2 mv_of(Texture2D<float4> tex, int2 q, float2 s, float2 mv_bias)
 {
     const float2 m = tex.Load(int3(q, 0)).xy * s;
-    return (flags & F_MVFLIP) != 0u ? -m : m;
+    return ((flags & F_MVFLIP) != 0u ? -m : m) + mv_bias;
 }
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
-float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+// Sample the vector at the centre of the depth texel. Clamp on the depth
+// grid before mapping; allocated textures can be larger than their subrects.
+int2 vector_texel(int2 q, uint2 depthSize, uint2 vectorSize, float2 sampleOrigin)
+{
+    q = clamp(q, int2(0, 0), int2(depthSize) - 1);
+    return clamp(int2((float2(q) + sampleOrigin) * (float2(vectorSize) / float2(depthSize))), int2(0, 0), int2(vectorSize) - 1);
+}
+float2 mB(int2 q) { return mv_of(mvB, vector_texel(q, rsz, vsz, origin), vscale, bias); }
+float2 mA(int2 q) { return mv_of(mvA, vector_texel(q, rszA, vszA, originA), vscaleA, biasA); }
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -216,19 +243,49 @@ void splat(float2 pos, uint key, float4 v)
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
-float3 pq_encode(float3 lin)
+float4 enc(float4 c)
 {
-    const float3 y = pow(max(lin * (80.0 / 10000.0), 0.0), 0.1593017578);
-    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+    if ((flags & F_HDR) != 0u)
+        return float4(pq_encode(c.rgb) * 255.0, c.a);
+    if ((flags & F_PQ) != 0u)
+        return float4(saturate(c.rgb) * 255.0, c.a * 255.0);
+    return c * 255.0;
 }
-float3 pq_decode(float3 e)
-{
-    const float3 p = pow(max(e, 0.0), 1.0 / 78.84375);
-    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
-}
-float4 enc(float4 c) { return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
 float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
-float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
+float4 bilinear(Texture2D<float4> s, float2 q)
+{
+    const float2 inv = 1.0 / float2(osz);
+    if ((flags & F_SHARP) == 0u)
+        return enc(s.SampleLevel(linearClamp, q * inv, 0.0));
+    // 5-tap Catmull-Rom (4 bilinear border taps + 1 centre tap) clamped to the
+    // taps' min/max envelope to prevent ringing and negative HDR overshoots.
+    const float2 tc1 = floor(q - 0.5) + 0.5;
+    const float2 f = q - tc1;
+    const float2 f2 = f * f;
+    const float2 f3 = f2 * f;
+    const float2 w0 = f2 - 0.5 * (f3 + f);
+    const float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    const float2 w3 = 0.5 * (f3 - f2);
+    const float2 w2 = 1.0 - w0 - w1 - w3;
+    const float2 w12 = w1 + w2;
+    const float2 tc0 = (tc1 - 1.0) * inv;
+    const float2 tc3 = (tc1 + 2.0) * inv;
+    const float2 tc12 = (tc1 + w2 / w12) * inv;
+    const float4 s0 = s.SampleLevel(linearClamp, float2(tc12.x, tc0.y), 0.0);
+    const float4 s1 = s.SampleLevel(linearClamp, float2(tc0.x, tc12.y), 0.0);
+    const float4 s2 = s.SampleLevel(linearClamp, float2(tc12.x, tc12.y), 0.0);
+    const float4 s3 = s.SampleLevel(linearClamp, float2(tc3.x, tc12.y), 0.0);
+    const float4 s4 = s.SampleLevel(linearClamp, float2(tc12.x, tc3.y), 0.0);
+    const float k0 = w12.x * w0.y;
+    const float k1 = w0.x * w12.y;
+    const float k2 = w12.x * w12.y;
+    const float k3 = w3.x * w12.y;
+    const float k4 = w12.x * w3.y;
+    const float4 sum = s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3 + s4 * k4;
+    const float4 lo = min(s2, min(min(s0, s1), min(s3, s4)));
+    const float4 hi = max(s2, max(max(s0, s1), max(s3, s4)));
+    return enc(clamp(sum / (k0 + k1 + k2 + k3 + k4), lo, hi));
+}
 float3 lp5(Texture2D<float4> s, float2 q)
 {
     const int2 c = int2(q);
@@ -244,7 +301,7 @@ float4 out_of(float3 c, float a)
 {
     if ((flags & F_HDR) != 0u)
         return float4(pq_decode(c / 255.0), a);
-    return float4(saturate(c / 255.0), a / 255.0);
+    return float4(saturate(c / 255.0), saturate(a / 255.0));
 }
 // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
 // carries its color: soft edges)
@@ -270,7 +327,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
-    const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
+    const float2 p0 = (flags & F_CENTRE) != 0u ? (float2(p) + 0.5) : float2(p);
+    const int2 r = clamp(int2(p0 / sc), int2(0, 0), int2(rsz) - 1);
     float4 v = lvl[0][r];
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
@@ -372,7 +430,7 @@ bool near_edge(bool inA_, int2 q, float zP)
             softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
         }
     }
-    const float dA0 = rzA(int2(float2(p) / scA));
+    const float dA0 = rzA(int2(p0 / scA));
     bool visB = visB0;
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
@@ -491,12 +549,25 @@ bool near_edge(bool inA_, int2 q, float zP)
         return;
     const float4 shown = frameA.Load(int3(p, 0));
     const float3 bare = frameB.Load(int3(p, 0)).rgb;
-    const float3 d = abs(shown.rgb - bare);
+    const bool is_hdr = (flags & F_HDR) != 0u;
+    const bool is_pq = (flags & F_PQ) != 0u;
+    const float3 s_lin = is_pq ? pq_decode(shown.rgb) : shown.rgb;
+    const float3 b_lin = is_pq ? pq_decode(bare) : bare;
+    const float3 d = abs(s_lin - b_lin);
     float w = max(d.r, max(d.g, d.b));
-    if ((flags & F_HDR) != 0u)
-        w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
+    if (is_hdr || is_pq)
+        w /= max(1.0, max(max(s_lin.r, max(s_lin.g, s_lin.b)), max(b_lin.r, max(b_lin.g, b_lin.b))));
     w = saturate(w * 64.0);
     if (w > 0.0)
-        outImg[p] = lerp(outImg[p], shown, w);
+    {
+        if (is_pq)
+        {
+            const float4 gen = outImg[p];
+            const float3 g_lin = pq_decode(gen.rgb);
+            outImg[p] = float4(pq_encode(lerp(g_lin, s_lin, w)), lerp(gen.a, shown.a, w));
+        }
+        else
+            outImg[p] = lerp(outImg[p], shown, w);
+    }
 }
 #endif

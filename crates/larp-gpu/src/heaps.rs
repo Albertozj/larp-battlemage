@@ -313,6 +313,27 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     }
 }
 
+/// Releases every currently empty card heap (outside the pool lock), returning
+/// how many were given back. Called when frame generation re-arms under VRAM
+/// pressure so an idle spare heap does not block context recreation.
+pub(crate) fn trim_for_watch() -> u64 {
+    let gone: Vec<Heap> = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Card as usize];
+        pool.heaps
+            .iter_mut()
+            .filter_map(|slot| slot.take_if(|h| h.empty()))
+            .collect()
+    };
+    let n = gone.len() as u64;
+    for h in gone {
+        crate::hostmem::heap_of_pieces_gone(Kind::Card.place(), HEAP);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    n
+}
+
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
 /// field the table of `IUnknown`'s three methods). Its bytes are counted in
