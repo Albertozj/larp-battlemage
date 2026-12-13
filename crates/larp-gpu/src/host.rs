@@ -12207,7 +12207,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
+        // Where each run's lists start in `lists` (used only by `LARP_GPU_TIMING`).
+        #[cfg(feature = "diagnostics")]
         let mut firsts = Vec::with_capacity(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
@@ -12342,6 +12343,7 @@ impl Host {
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             let first = lists.len();
+            #[cfg(feature = "diagnostics")]
             firsts.push(first);
             let repeat = list.repeat();
             if repeat.again
@@ -12727,7 +12729,6 @@ impl Host {
             }
             let _ = (i, started);
         }
-        let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
@@ -13811,6 +13812,11 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    /// Read-only check for [`HostList::pass_state_left`] without consuming it.
+    pub(crate) fn has_pass_state(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed)
     }
 
     /// Guards non-draw-state commands recorded behind a mesh pipeline that drew.

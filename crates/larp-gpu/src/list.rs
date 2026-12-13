@@ -232,9 +232,12 @@ fn with_state_raw(
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU. Marks the list as having layer work (`W_OTHER`) so
-/// external layer callers (upscalers, etc.) are never folded away.
+/// external layer callers (upscalers, etc.) are never folded away, and
+/// charges cut units before recording so upscaler/FG work cannot push a
+/// near-full host list past Intel's 64 KiB command-memory budget.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     note_work(this, W_OTHER);
+    maybe_cut(this, with_state_units(crate::host::is_intel()));
     state_only(this, f);
 }
 
@@ -299,11 +302,35 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/// Cut units charged for [`with_recording_units`] on an RT build/copy batch:
+/// scales proportionally with `jobs` and `copies` on Intel (capped at `96` so
+/// one batch stays well inside `effective_cut_limit(192, true) == 168`) and
+/// remains constant `16` off-Intel.
+pub(crate) const fn rt_record_units(jobs: usize, copies: usize, is_intel: bool) -> u32 {
+    if !is_intel {
+        return 16;
+    }
+    let j = if jobs > u32::MAX as usize { u32::MAX } else { jobs as u32 };
+    let c = if copies > u32::MAX as usize { u32::MAX } else { copies as u32 };
+    let units = 16u32
+        .saturating_add(4u32.saturating_mul(j))
+        .saturating_add(2u32.saturating_mul(c));
+    if units > 96 { 96 } else { units }
+}
+
+/// Cut units charged by [`with_state`] (upscaler / external layer dispatches):
+/// `16` on Intel, `4` off-Intel.
+pub(crate) const fn with_state_units(is_intel: bool) -> u32 {
+    if is_intel { 16 } else { 4 }
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
-/// hooked call of the title records in the middle of the list (`crate::rt`).
-pub(crate) fn with_recording<R>(
+/// hooked call of the title records in the middle of the list (`crate::rt`), charging
+/// `units` toward [`list_cut`] before recording.
+pub(crate) fn with_recording_units<R>(
     this: This,
+    units: u32,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
     if this.is_null() {
@@ -318,7 +345,7 @@ pub(crate) fn with_recording<R>(
     note_work(this, W_OTHER);
     // Charge RT build/copy recordings toward `LARP_LIST_CUT` so they cannot push
     // a near-full host list past Intel's 64 KiB command-memory budget.
-    maybe_cut(this, 16);
+    maybe_cut(this, units);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -326,6 +353,16 @@ pub(crate) fn with_recording<R>(
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
     Some(f(host, &mut state))
+}
+
+/// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
+/// ours (its function table is ours) and has a host list: for work of the layer's that a
+/// hooked call of the title records in the middle of the list (`crate::rt`).
+pub(crate) fn with_recording<R>(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> Option<R> {
+    with_recording_units(this, 16, f)
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -842,10 +879,21 @@ fn maybe_cut(this: This, units: u32) {
     }
 }
 
+const fn mesh_pre_cut_probe_units(kept_probe: bool, kept_units: u32, mesh_units: u32) -> u32 {
+    if kept_probe {
+        if kept_units < mesh_units { kept_units } else { mesh_units }
+    } else {
+        mesh_units
+    }
+}
+
 /// Before a mesh dispatch or indirect mesh draw: cuts onto a fresh host list if the
-/// upcoming draw would reach [`list_cut`] (with Intel safety margin). Probes with full
-/// `list_cut_mesh()` so a pipeline switch never overshoots `effective_cut_limit` past the
-/// first command-memory page. Actual units are charged after the draw via [`maybe_cut_mesh`].
+/// upcoming draw would reach [`list_cut`] (with Intel safety margin). Probes with
+/// `kept_units()` when the upcoming draw will keep the currently bound mesh pipeline
+/// and graphics root signature (`State::would_keep_mesh`), and falls back to full
+/// `list_cut_mesh()` on any pipeline/root/heap switch or ambiguity so a switch never
+/// overshoots `effective_cut_limit`. Actual units are charged after the draw via
+/// [`maybe_cut_mesh`].
 fn maybe_cut_before_mesh(this: This) {
     let limit = list_cut();
     if limit == 0 || this.is_null() {
@@ -854,7 +902,12 @@ fn maybe_cut_before_mesh(this: This) {
     // SAFETY: the title passes one of our lists; single-threaded recording.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let mesh_units = list_cut_mesh();
-    if decide_cut_before_mesh(list.cut_units, mesh_units, limit, crate::host::is_intel()).is_some() {
+    let kept_probe = list.host.as_ref().is_some_and(|host| {
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.would_keep_mesh(host)
+    });
+    let probe_units = mesh_pre_cut_probe_units(kept_probe, crate::mesh_rest::kept_units(), mesh_units);
+    if decide_cut_before_mesh(list.cut_units, probe_units, limit, crate::host::is_intel()).is_some() {
         cut_long_list(list, 0);
     }
 }
@@ -5559,5 +5612,78 @@ mod list_cut_tests {
         assert_eq!(close(t_cut), S_OK);
         assert!(!l_cut.earlier[0].host.foldable(), "earlier cut part must never fold");
         assert!(!l_cut.host.as_ref().unwrap().foldable(), "trailing part of cut list must never fold");
+    }
+
+    #[test]
+    fn rt_record_units_scales_on_intel_and_is_constant_off_intel() {
+        // Intel: 16 + 4*jobs + 2*copies, capped at 96.
+        assert_eq!(rt_record_units(0, 0, true), 16);
+        assert_eq!(rt_record_units(1, 0, true), 20);
+        assert_eq!(rt_record_units(1, 2, true), 24);
+        assert_eq!(rt_record_units(10, 0, true), 56);
+        assert_eq!(rt_record_units(10, 5, true), 66);
+        assert_eq!(rt_record_units(100, 0, true), 96);
+        assert_eq!(rt_record_units(0, 50, true), 96);
+        assert_eq!(rt_record_units(usize::MAX, usize::MAX, true), 96);
+
+        // Non-Intel: constant 16 regardless of batch size.
+        assert_eq!(rt_record_units(0, 0, false), 16);
+        assert_eq!(rt_record_units(1, 0, false), 16);
+        assert_eq!(rt_record_units(10, 5, false), 16);
+        assert_eq!(rt_record_units(100, 100, false), 16);
+
+        // Large RT batch cuts cleanly onto a fresh list well inside eff=168.
+        let big = rt_record_units(20, 4, true);
+        assert_eq!(big, 96);
+        assert_eq!(
+            decide_cut(80, big, 192, true),
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 96 }
+        );
+    }
+
+    #[test]
+    fn with_state_units_charges_and_cuts_before_intel_eff_168() {
+        assert_eq!(with_state_units(true), 16);
+        assert_eq!(with_state_units(false), 4);
+        assert_eq!(effective_cut_limit(192, true), 168);
+
+        // Just under eff=168 keeps the current list; reaching 168 cuts before recording.
+        assert_eq!(
+            decide_cut(151, with_state_units(true), 192, true),
+            CutDecision::Keep(167)
+        );
+        assert_eq!(
+            decide_cut(152, with_state_units(true), 192, true),
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 16 }
+        );
+        assert_eq!(
+            decide_cut(160, with_state_units(true), 192, true),
+            CutDecision::Cut { next_units: INTEL_REPLAY_OVERHEAD + 16 }
+        );
+    }
+
+    #[test]
+    fn mesh_pre_cut_probe_distinguishes_kept_run_from_pipeline_switch() {
+        let kept_probe = mesh_pre_cut_probe_units(true, 4, 16);
+        let switch_probe = mesh_pre_cut_probe_units(false, 4, 16);
+        assert_eq!(kept_probe, 4);
+        assert_eq!(switch_probe, 16);
+        // Kept probe is always clamped to mesh_units.
+        assert_eq!(mesh_pre_cut_probe_units(true, 16, 8), 8);
+
+        // At cut_units = 156: kept mesh draw (+4 -> 160 < 168) does NOT cut prematurely,
+        // while a pipeline switch (+16 -> 172 >= 168) DOES cut before the draw.
+        assert_eq!(decide_cut_before_mesh(156, kept_probe, 192, true), None);
+        assert_eq!(
+            decide_cut_before_mesh(156, switch_probe, 192, true),
+            Some(INTEL_REPLAY_OVERHEAD)
+        );
+
+        // Kept draws still cut right at the eff=168 boundary (163 stays, 164 cuts).
+        assert_eq!(decide_cut_before_mesh(163, kept_probe, 192, true), None);
+        assert_eq!(
+            decide_cut_before_mesh(164, kept_probe, 192, true),
+            Some(INTEL_REPLAY_OVERHEAD)
+        );
     }
 }

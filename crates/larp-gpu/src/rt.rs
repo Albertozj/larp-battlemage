@@ -3082,7 +3082,8 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+    let units = crate::list::rt_record_units(jobs.len(), copies.len(), crate::host::is_intel());
+    let done = crate::list::with_recording_units(list as crate::object::This, units, |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }

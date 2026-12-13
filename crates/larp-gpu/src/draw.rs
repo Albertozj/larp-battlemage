@@ -6023,6 +6023,48 @@ impl State {
         std::mem::take(&mut self.last_mesh_kept)
     }
 
+    /// Read-only probe for `list::maybe_cut_before_mesh`: returns `true` only
+    /// when the upcoming mesh dispatch will keep the currently bound mesh
+    /// pipeline and graphics root signature on `list` (no rest, no descriptor
+    /// heap switch, no root-signature switch, and no pipeline switch). Returns
+    /// `false` on any ambiguity so the pre-cut probe falls back to full
+    /// `list_cut_mesh()` and never overshoots the 64 KiB command-memory budget.
+    pub(crate) fn would_keep_mesh(&self, list: &HostList) -> bool {
+        if !crate::mesh_rest::run()
+            || !list.mesh_drawn()
+            || crate::mesh_rest::fenced()
+            || crate::mesh_rest::rest_direct()
+            || list.has_pass_state()
+            || self.host_heaps != self.heaps
+            || self.host_rests != list.rests()
+            || self.host_root_rests != list.root_rests()
+            || self.pipeline == 0
+        {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        if p.compute || !p.mesh {
+            return false;
+        }
+        let p = if let Some(mask) = self.quad_mask
+            && matches!(Self::quad_class_of(mask, p), Quad::Pixels(..))
+            && let Some(v) = crate::pipeline::quad_pipeline(self.pipeline as This)
+            && v.rects == p.rects
+            && v.mesh == p.mesh
+        {
+            v
+        } else {
+            p
+        };
+        let pso_raw = p.pso.as_raw() as usize;
+        let root = p.root.as_raw() as usize;
+        list.mesh_pipeline() == pso_raw
+            && self.host_pipeline == pso_raw
+            && self.host_roots[0] == root
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
