@@ -2368,12 +2368,66 @@ fn read_back(
     Ok(())
 }
 
+/// What a copy of flattened `subresource` of a title-managed texture needs
+/// from the barriers, by the subresource's current host layout (`None` where
+/// the lookup found no such subresource).
+enum CopyBracket {
+    /// `subresource` names no subresource of the texture: no copy is
+    /// recorded.
+    Invalid,
+    /// Its layout already holds the copy's read: no layout bracket.
+    Unbracketed,
+    /// Its layout must be taken to COPY_SOURCE (from this one) and back.
+    Around(u32),
+}
+
+fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE) => {
+            CopyBracket::Unbracketed
+        }
+        Some(layout) => CopyBracket::Around(layout),
+    }
+}
+
+/// The host layout of flattened subresource `subresource` of `copy` at this
+/// point of title list `this`'s recording (`None` where it names no
+/// subresource of the texture): the layout the lists submitted so far left it
+/// in, then the barrier entries of every host list the title list was recorded
+/// into, in order: its earlier parts (cut by `LARP_LIST_CUT`, [`maybe_cut`],
+/// on an Intel card by default, and at value waits and writes, [`cut`],
+/// [`end_at_write`]), then the current one. The parts go to the queue with the
+/// list, so the texture's submitted layouts hold none of their barriers yet,
+/// and the current part's entries alone
+/// (`crate::host::HostList::layout_of_now`) miss a barrier the title recorded
+/// before the last cut.
+fn layout_in_parts(
+    this: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    subresource: u32,
+) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists, recorded by this thread.
+    let list = unsafe { &*this.cast::<List>() };
+    list.earlier
+        .iter()
+        .map(|p| &p.host)
+        .chain(list.host.as_ref())
+        .try_fold(copy.layout_of(subresource)?, |layout, host| {
+            host.layout_after(copy, subresource, layout)
+        })
+}
+
 /// The title's copy of a readback item's level, where it states it
 /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// False if there is no list or host copy, or if `subresource` names no
+/// subresource of the texture.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -2382,17 +2436,64 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let texture = &copy.texture;
+    // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
+    // on the console and may not transition the texture into a copy-source
+    // layout first. For title-managed textures (`rest().is_none()`), bracket
+    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
+    // current layout does not allow copy reads, or emit a copy-before barrier
+    // otherwise so prior GPU writes (and DCC on AMD) are visible to
+    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
+    // transitioned by `uses` via `own_use`.
+    let bracket = if copy.rest().is_none() {
+        match copy_bracket(layout_in_parts(this, &copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Unbracketed => None,
+            CopyBracket::Around(l) => Some(crate::barriers::around(
+                texture,
+                [subresource, 0, 0, 0, 0, 0],
+                l,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            )),
+        }
+    } else {
+        None
     };
     list.leave_mesh();
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
+    if let Some([to_barrier, from_barrier]) = bracket {
+        list.note_barrier_none(
+            &copy,
+            to_barrier.sync[0] == crate::barriers::SYNC_NONE,
+            from_barrier.sync[1] == crate::barriers::SYNC_NONE,
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    if bracket.is_some() {
+        crate::barriers::with_bracketed_layout(
+            list,
+            &[(resource as usize, crate::barriers::LAYOUT_COPY_SOURCE)],
+            || uses(list, resource, COPY_SOURCE),
+        );
+    } else {
+        uses(list, resource, COPY_SOURCE);
+    }
+    #[cfg(not(feature = "diagnostics"))]
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([to_barrier, _]) = bracket {
+        list.noted_barrier();
+        crate::barriers::record_textures(list.list7(), &[to_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -2407,6 +2508,12 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, from_barrier]) = bracket {
+        list.noted_barrier();
+        crate::barriers::record_textures(list.list7(), &[from_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
@@ -3846,6 +3953,203 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+/// A copy of a subresource past the texture's last must not be recorded:
+/// the layout lookup finds none, which is not the no-bracket path.
+#[cfg(test)]
+mod copy_bracket_tests {
+    use super::{
+        CopyBracket, List, NEWER_LIST_FUNCTIONS, OpenEvents, Part, This, copy_bracket,
+        layout_in_parts,
+    };
+    use crate::barriers::{
+        ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
+        LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, SYNC_NONE, Texture, WHOLE, holds,
+        resolve_subresource_layout,
+    };
+    use crate::host::pix_test_support::mock_host_list;
+    use crate::object::Object;
+    use crate::resource::HostTexture;
+
+    fn test_list_with_parts(
+        earlier: Vec<crate::host::HostList>,
+        current: Option<crate::host::HostList>,
+    ) -> Box<List> {
+        Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: current,
+            state: Default::default(),
+            earlier: earlier.into_iter().map(|host| Part { waits: Vec::new(), host }).collect(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            open_events: std::sync::Mutex::new(OpenEvents::default()),
+            cut_units: 0,
+        })
+    }
+
+    fn barrier_to(copy: &HostTexture, sub: [u32; 6], before: u32, after: u32) -> Texture {
+        let [mut b, _] = crate::barriers::around(&copy.texture, sub, before, ACCESS_COPY_SOURCE);
+        b.layout = [before, after];
+        b
+    }
+
+    #[test]
+    fn out_of_range_subresource_fails_closed() {
+        // 2 mips * 3 array slices * 2 planes = 12 subresources.
+        let shape = [2, 3, 2];
+        let total = shape[0] * shape[1] * shape[2];
+        let entries = [(WHOLE, LAYOUT_COPY_SOURCE)];
+
+        // The last valid subresource has a layout that holds the copy's read.
+        let last = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, total - 1).unwrap();
+        assert!(matches!(copy_bracket(Some(last)), CopyBracket::Unbracketed));
+
+        // At and past mips * slices * planes there is no such subresource:
+        // the copy must fail closed, not take the no-bracket path.
+        for subresource in [total, total + 1, u32::MAX] {
+            assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, subresource), None);
+            assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+        }
+    }
+
+    #[test]
+    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
+        assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE));
+            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Unbracketed));
+        }
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE));
+            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
+        }
+    }
+
+    #[test]
+    fn layout_in_parts_tracks_barriers_across_cut_lists_and_fails_closed_out_of_range() {
+        // 2 mips x 2 slices x 1 plane = 4 subresources, submitted in COMMON.
+        let copy = HostTexture::mock_for_test([2, 2, 1], LAYOUT_COMMON);
+
+        // Part 0 transitions the whole texture to COPY_DEST.
+        let (part0, _log0) = mock_host_list();
+        part0.stated(&copy, &barrier_to(&copy, WHOLE, LAYOUT_COMMON, LAYOUT_COPY_DEST), true, false);
+
+        // Part 1 (after a cut) transitions only subresource 2 (mip 0, slice 1)
+        // to UNORDERED_ACCESS; subresources 0, 1, 3 stay in COPY_DEST.
+        let (part1, _log1) = mock_host_list();
+        part1.stated(
+            &copy,
+            &barrier_to(&copy, [2, 0, 0, 0, 0, 0], LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS),
+            true,
+            false,
+        );
+
+        // Part 2 (current host list after another cut) has no barriers for `copy`.
+        let (part2, _log2) = mock_host_list();
+
+        // Confirm current part alone misses earlier cuts, while `layout_after`
+        // chains part0 -> part1 -> part2 accurately.
+        assert_eq!(part2.layout_of_now(&copy, 0), Some(LAYOUT_COMMON));
+        let after0 = part0.layout_after(&copy, 0, copy.layout_of(0).unwrap()).unwrap();
+        assert_eq!(after0, LAYOUT_COPY_DEST);
+        let after1 = part1.layout_after(&copy, 0, after0).unwrap();
+        assert_eq!(after1, LAYOUT_COPY_DEST);
+        assert_eq!(part2.layout_after(&copy, 0, after1), Some(LAYOUT_COPY_DEST));
+
+        let mut list = test_list_with_parts(vec![part0, part1], Some(part2));
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+
+        // Subresource 0 inherits part 0's COPY_DEST across two cuts -> bracketed.
+        assert_eq!(layout_in_parts(this, &copy, 0), Some(LAYOUT_COPY_DEST));
+        assert!(matches!(
+            copy_bracket(layout_in_parts(this, &copy, 0)),
+            CopyBracket::Around(LAYOUT_COPY_DEST)
+        ));
+
+        // Subresource 2 picks up part 1's UNORDERED_ACCESS -> bracketed from UAV.
+        assert_eq!(layout_in_parts(this, &copy, 2), Some(LAYOUT_UNORDERED_ACCESS));
+        assert!(matches!(
+            copy_bracket(layout_in_parts(this, &copy, 2)),
+            CopyBracket::Around(LAYOUT_UNORDERED_ACCESS)
+        ));
+
+        // Recording a COPY_SOURCE barrier in current part overrides earlier parts
+        // for that subresource only.
+        list.host.as_ref().unwrap().stated(
+            &copy,
+            &barrier_to(&copy, [1, 0, 0, 0, 0, 0], LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE),
+            false,
+            false,
+        );
+        assert_eq!(layout_in_parts(this, &copy, 1), Some(LAYOUT_COPY_SOURCE));
+        assert!(matches!(
+            copy_bracket(layout_in_parts(this, &copy, 1)),
+            CopyBracket::Unbracketed
+        ));
+        assert_eq!(layout_in_parts(this, &copy, 3), Some(LAYOUT_COPY_DEST));
+
+        // Out-of-range subresource returns None and CopyBracket::Invalid.
+        for bad in [4, 5, u32::MAX] {
+            assert_eq!(copy.layout_of(bad), None);
+            assert_eq!(layout_in_parts(this, &copy, bad), None);
+            assert!(matches!(copy_bracket(layout_in_parts(this, &copy, bad)), CopyBracket::Invalid));
+        }
+
+        // Null title list pointer fails closed.
+        assert_eq!(layout_in_parts(core::ptr::null_mut(), &copy, 0), None);
+
+        // Bracket around LAYOUT_UNDEFINED sets SYNC_NONE on both ends and records
+        // into HostList::note_barrier_none cleanly.
+        let [to_undef, from_undef] = crate::barriers::around(
+            &copy.texture,
+            [0, 0, 0, 0, 0, 0],
+            LAYOUT_UNDEFINED,
+            ACCESS_COPY_SOURCE,
+        );
+        assert_eq!(to_undef.sync[0], SYNC_NONE);
+        assert_eq!(from_undef.sync[1], SYNC_NONE);
+        list.host.as_ref().unwrap().note_barrier_none(
+            &copy,
+            to_undef.sync[0] == SYNC_NONE,
+            from_undef.sync[1] == SYNC_NONE,
+        );
+    }
+
+    #[test]
+    fn layout_in_parts_handles_earlier_unheld_layout_then_current_none() {
+        let copy = HostTexture::mock_for_test([1, 1, 1], LAYOUT_COPY_SOURCE);
+        let (part0, _log0) = mock_host_list();
+        part0.stated(
+            &copy,
+            &barrier_to(&copy, WHOLE, LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS),
+            true,
+            false,
+        );
+        let (part1, _log1) = mock_host_list();
+
+        let mut list = test_list_with_parts(vec![part0], Some(part1));
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+
+        // Submitted layout was COPY_SOURCE (which holds COPY_SOURCE), but part 0
+        // moved it to UNORDERED_ACCESS (which does not). Cut-list lookup must
+        // bracket from UNORDERED_ACCESS instead of skipping the bracket.
+        assert_eq!(layout_in_parts(this, &copy, 0), Some(LAYOUT_UNORDERED_ACCESS));
+        assert!(matches!(
+            copy_bracket(layout_in_parts(this, &copy, 0)),
+            CopyBracket::Around(LAYOUT_UNORDERED_ACCESS)
+        ));
+    }
+}
 
 #[cfg(test)]
 mod pix_table_tests {

@@ -13057,13 +13057,37 @@ impl HostList {
         if copy.shape() != [1, 1, 1] {
             return None;
         }
-        let mut layout = copy.layouts().first()?.1;
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            if std::sync::Arc::ptr_eq(held, copy) {
-                layout = *stated;
-            }
-        }
-        Some(layout)
+        self.layout_of_now(copy, 0)
+    }
+
+    /// The host layout of flattened subresource `subresource` of `copy` at
+    /// this point of the list's recording: the submitted layout with this
+    /// list's own barrier entries covering `subresource` applied in order.
+    pub(crate) fn layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        self.layout_after(copy, subresource, copy.layout_of(subresource)?)
+    }
+
+    /// The host layout of flattened subresource `subresource` of `copy`
+    /// after this list's own barrier entries covering it, applied in order
+    /// to `layout`, the one it starts the list in: for a part of a title
+    /// list cut into host lists (`crate::list`), the layout the part before
+    /// it leaves.
+    pub(crate) fn layout_after(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        layout: u32,
+    ) -> Option<u32> {
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::resolve_subresource_layout(shape, layout, relevant, subresource)
     }
 
     /// If this host list's own barrier entries name `copy`, returns

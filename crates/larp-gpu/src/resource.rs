@@ -2105,6 +2105,93 @@ impl HostTexture {
         }
     }
 
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
+        }
+    }
+
+    /// Builds a standalone [`HostTexture`] backed by a minimal in-memory COM
+    /// `IUnknown` vtable so layout and cut-list unit tests never create a
+    /// hardware D3D12 device.
+    #[cfg(test)]
+    pub(crate) fn mock_for_test(shape: [u32; 3], layout: u32) -> std::sync::Arc<HostTexture> {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows::core::Interface;
+
+        #[repr(C)]
+        struct MockResource {
+            vtbl: *const [*const c_void; 3],
+            refs: AtomicU32,
+        }
+
+        unsafe extern "system" fn qi(
+            _this: *mut c_void,
+            _riid: *const windows::core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if !out.is_null() {
+                unsafe { *out = core::ptr::null_mut() };
+            }
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<MockResource>() };
+            obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<MockResource>() };
+            let prev = obj.refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                unsafe { drop(Box::from_raw(this.cast::<MockResource>())) };
+            }
+            prev - 1
+        }
+
+        struct SyncVtbl([*const c_void; 3]);
+        unsafe impl Sync for SyncVtbl {}
+        static VTBL: SyncVtbl = SyncVtbl([
+            qi as *const c_void,
+            add_ref as *const c_void,
+            release as *const c_void,
+        ]);
+
+        let raw = Box::into_raw(Box::new(MockResource {
+            vtbl: &raw const VTBL.0,
+            refs: AtomicU32::new(1),
+        }));
+        let texture = unsafe {
+            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw(raw.cast())
+        };
+        HOST_TEXTURES[0].fetch_add(1, Ordering::Relaxed);
+        std::sync::Arc::new(HostTexture {
+            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            shape,
+            texture,
+            bytes: 0,
+            flags: 0,
+            filled: false,
+            fed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: std::sync::atomic::AtomicBool::new(false),
+            casts: Box::default(),
+            cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            rest: None,
+        })
+    }
+
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
