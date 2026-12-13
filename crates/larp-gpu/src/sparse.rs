@@ -481,6 +481,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
+    // Whether any geometry chunk is mapped or unmapped in this batch.
+    let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -494,6 +496,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -514,6 +517,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -526,6 +530,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
+                geometry_any |= e.class == Class::Geometry;
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -537,6 +542,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+    }
+    if needs_tiles_behind_copies(geometry_any, !unmaps.is_empty(), !maps.is_empty()) {
+        host.tiles_behind_copies();
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -551,6 +559,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+fn needs_tiles_behind_copies(geometry_any: bool, has_unmaps: bool, has_maps: bool) -> bool {
+    geometry_any && (has_unmaps || has_maps)
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -651,5 +663,26 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_tiles_behind_copies;
+
+    #[test]
+    fn syncs_before_geometry_tile_maps_or_unmaps() {
+        assert!(needs_tiles_behind_copies(true, false, true));
+        assert!(needs_tiles_behind_copies(true, true, false));
+        assert!(needs_tiles_behind_copies(true, true, true));
+    }
+
+    #[test]
+    fn skips_sync_for_non_geometry_or_empty_batches() {
+        assert!(!needs_tiles_behind_copies(false, false, false));
+        assert!(!needs_tiles_behind_copies(false, false, true));
+        assert!(!needs_tiles_behind_copies(false, true, false));
+        assert!(!needs_tiles_behind_copies(false, true, true));
+        assert!(!needs_tiles_behind_copies(true, false, false));
     }
 }

@@ -11195,6 +11195,13 @@ impl Host {
         );
     }
 
+    /// Orders the graphics queue behind copy-queue writes sent so far before
+    /// geometry `UpdateTileMappings` runs (prevents D3D12 race 1047 when
+    /// mapping chunks of a reserved buffer the copy queue is writing).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     fn send_tile_mappings(
         unmaps: bool,
         wait_for_copies: impl FnOnce(),
