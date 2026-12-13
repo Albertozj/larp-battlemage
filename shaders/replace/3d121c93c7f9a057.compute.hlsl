@@ -123,8 +123,13 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _65[512];
+#ifdef LARP_COMMITTED_GUARD
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _736;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2265;
+#else
 static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _736;
 static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _2265;
+#endif
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {

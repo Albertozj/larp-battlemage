@@ -575,7 +575,11 @@ void comp_main()
                                 if ((0.0f <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
                                 {
                                     RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, site1_tmax};
+#ifdef LARP_COMMITTED_GUARD
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+#else
                                     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> site1_q;
+#endif
                                     site1_q.TraceRayInline(scene0, 17u, 192u, site1_ray);
                                     while (site1_q.Proceed())
                                     {

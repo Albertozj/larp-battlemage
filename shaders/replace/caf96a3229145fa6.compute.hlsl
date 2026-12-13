@@ -3319,7 +3319,11 @@ void comp_main()
                                 if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
                                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
+#ifdef LARP_COMMITTED_GUARD
+                                    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
+#else
                                     RayQuery<RAY_FLAG_NONE> rq;
+#endif
                                     rq.TraceRayInline(scene, RAY_FLAG_NONE, _4196, rq_ray);
                                     while (rq.Proceed())
                                     {
