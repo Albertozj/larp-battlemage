@@ -625,10 +625,11 @@ type SmallList = (
 );
 static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 
-/// The copy queue's lists ([`Host::copy_send`]), each with the submission
-/// it went ahead of and the lease of the allocator it was recorded from:
-/// given back, and the list used again, once that submission has finished
-/// ([`FINISHED`]), which its queue ran behind the list's copies.
+/// The copy queue's lists ([`Host::copy_send`]), each with the copy-queue
+/// fence value (`copy_sent + 1` at send time, signalled by the next
+/// [`Host::signal_copies`]) and the lease of the allocator it was recorded
+/// from: given back, and the list used again, once [`Host::copy_fence`] has
+/// reached that value.
 type CopyList = (
     u64,
     Option<crate::allocators::Lease>,
@@ -637,6 +638,34 @@ type CopyList = (
 );
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
+/// Next [`Host::copy_fence`] value that [`Host::signal_copies`] will signal
+/// behind copy-queue lists submitted while `copy_sent` is the last signalled
+/// value.
+#[inline]
+const fn next_copy_fence(copy_sent: u64) -> u64 {
+    copy_sent + 1
+}
+
+/// Releases every lease in `pool` whose `copy_at` fence value has reached
+/// `completed` (returning them for drop outside the pool lock) and removes
+/// one completed entry's list pair for reuse.
+fn reap_completed_copy_lists<L, A, B>(
+    pool: &mut Vec<(u64, Option<L>, A, B)>,
+    completed: u64,
+) -> (Vec<L>, Option<(A, B)>) {
+    let mut dropped_leases = Vec::new();
+    for (_, lease, _, _) in pool.iter_mut().filter(|(copy_at, ..)| *copy_at <= completed) {
+        if let Some(l) = lease.take() {
+            dropped_leases.push(l);
+        }
+    }
+    let kept = pool.iter().position(|(copy_at, ..)| *copy_at <= completed).map(|i| {
+        let (_, _, a, b) = pool.swap_remove(i);
+        (a, b)
+    });
+    (dropped_leases, kept)
+}
+
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
 fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
@@ -644,11 +673,11 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
     SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
 }
 
-/// Keeps `copy`, closed and sent ahead of submission `number` on the copy
-/// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list, list7): CopySmall) {
+/// Keeps `copy`, closed and sent on the copy queue ahead of copy-queue fence
+/// value `copy_at` ([`COPY_LISTS`]).
+fn keep_copy(copy_at: u64, (lease, list, list7): CopySmall) {
     lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, list7));
+    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((copy_at, Some(lease), list, list7));
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -9084,24 +9113,16 @@ impl Host {
     }
 
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
-    /// this thread's copy allocators: one whose submission has finished, or
-    /// a new one. [`keep_copy`] keeps it once it is closed and sent.
+    /// this thread's copy allocators: one whose copy-queue fence value has
+    /// completed, or a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<CopySmall> {
-        let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
-        let kept = {
+        // SAFETY: a plain query on our copy fence.
+        let completed = unsafe { self.copy_fence.GetCompletedValue() };
+        let (dropped_leases, kept) = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
+            // Those whose copy-queue fence has completed give their allocators back
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| {
-                let (_, _, list, list7) = pool.swap_remove(i);
-                (list, list7)
-            })
+            reap_completed_copy_lists(&mut pool, completed)
         };
         drop(dropped_leases);
         let (list, list7) = match kept {
@@ -9129,11 +9150,11 @@ impl Host {
     /// byte another copy of the run writes; a byte two runs write is written
     /// by the later run last, the calls finishing in order on the queue).
     /// The copy queue's fence is signalled behind them where the next host
-    /// submission's queue goes behind them ([`Host::behind_copies`]), so
-    /// that one submission's sends of every class take one signal. The lists
-    /// are used again once submission `number` has finished; what they read
-    /// and write (the upload buffers and the destinations) is the caller's
-    /// to keep until then.
+    /// submission's queue goes behind them ([`Host::behind_copies`]) or via
+    /// [`Host::signal_copies`], so that one submission's sends of every class
+    /// take one signal. The lists and their allocator leases are reused once
+    /// [`Host::copy_fence`] reaches that signal; what they read and write (the
+    /// upload buffers and the destinations) is the caller's to keep until then.
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
         if copies.is_empty() {
             return;
@@ -9152,7 +9173,7 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
-    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+    pub(crate) fn copy_send_refs(&self, _number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         crate::record_stats::requested(copies.len());
         if copies.is_empty() {
@@ -9168,6 +9189,9 @@ impl Host {
         if count == 0 {
             return;
         }
+        // Fence value that the next `signal_copies()` under `self.submitted`
+        // will signal behind all lists submitted before it.
+        let copy_at = next_copy_fence(self.copy_sent.load(Ordering::Acquire));
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
@@ -9197,8 +9221,9 @@ impl Host {
                 };
                 let mut local = [0u64; 2 * COPY_CLASSES];
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
-                // stay live until `number` finishes; global COPY_DEST->COPY_DEST
-                // enhanced barrier orders overlapping runs on a COPY queue.
+                // stay live until `copy_at` completes on `copy_fence`; global
+                // COPY_DEST->COPY_DEST enhanced barrier orders overlapping runs
+                // on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         for r_idx in 0..count {
@@ -9215,7 +9240,7 @@ impl Host {
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
-                keep_copy(number, (lease, list, list7));
+                keep_copy(copy_at, (lease, list, list7));
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -9233,8 +9258,8 @@ impl Host {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
-            // SAFETY: the list's last submission finished; live buffers (the
-            // caller keeps them until this one has).
+            // SAFETY: the list's last copy-queue fence completed; live buffers
+            // (the caller keeps them until this copy finishes).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
@@ -9246,7 +9271,7 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, (lease, list, list7));
+            keep_copy(copy_at, (lease, list, list7));
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -11861,6 +11886,10 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
+            // Behind every copy the copy queue was sent so far (including early
+            // heap feeds tagged with `prior + 1`), so `FINISHED >= number`
+            // implies those copies have completed on the GPU.
+            self.behind_copies(crate::queues::GRAPHICS);
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.cmd.cast().ok()], &scopes::Scopes::default(), 0)
         });
         self.card_sent(crate::queues::GRAPHICS);
@@ -21596,6 +21625,75 @@ mod list7_tests {
         let l7 = host_list.list7();
         assert_eq!(l.as_raw(), l_state.as_raw());
         assert_eq!(l7.as_raw(), l7_state.as_raw());
+    }
+}
+
+#[cfg(test)]
+mod copy_list_retirement_tests {
+    use super::{next_copy_fence, reap_completed_copy_lists};
+
+    /// Regression test for the Wave B2 / PR #6200 copy-allocator reset-in-use
+    /// race (D3D12 Debug Layer id=552): `COPY_LISTS` retirement is gated on
+    /// `copy_fence` reaching `copy_at = copy_sent + 1`, never on `FINISHED`
+    /// advancing past a submission number. Multiple lists batched before a
+    /// single `signal_copies()` share `copy_sent + 1` and stay pinned until
+    /// `copy_fence` completes that signal.
+    #[test]
+    fn copy_lists_retire_on_copy_fence_not_finished_and_handle_batched_sends() {
+        let copy_sent = 5u64;
+        let copy_at = next_copy_fence(copy_sent);
+        assert_eq!(copy_at, 6);
+
+        // Two copy lists submitted before a single `signal_copies()` share `copy_at`.
+        let mut pool = vec![
+            (copy_at, Some("lease-a"), "list-a", Some("list7-a")),
+            (copy_at, Some("lease-b"), "list-b", None),
+        ];
+
+        // Even if graphics `FINISHED` has moved far past the submission number
+        // (e.g. `execute_own` completing), `copy_fence` is still at `copy_sent`
+        // (5 < 6), so neither lease nor list may be released.
+        let copy_completed_before_signal = copy_sent;
+        let (dropped, kept) = reap_completed_copy_lists(&mut pool, copy_completed_before_signal);
+        assert!(dropped.is_empty());
+        assert!(kept.is_none());
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().all(|(_, lease, ..)| lease.is_some()));
+
+        // A subsequent batch after `signal_copies()` advanced `copy_sent` to 6
+        // gets `copy_at = 7` and must stay pinned when `copy_fence` reaches 6.
+        let next_batch_at = next_copy_fence(copy_at);
+        assert_eq!(next_batch_at, 7);
+        pool.push((next_batch_at, Some("lease-c"), "list-c", Some("list7-c")));
+
+        // Once `copy_fence` completes `copy_at` (6), both batched leases from
+        // the first signal are released and one list is returned for reuse,
+        // while the second batch (`copy_at = 7`) remains untouched.
+        let (dropped, kept) = reap_completed_copy_lists(&mut pool, copy_at);
+        assert_eq!(dropped, vec!["lease-a", "lease-b"]);
+        assert_eq!(kept, Some(("list-a", Some("list7-a"))));
+        assert_eq!(pool.len(), 2);
+
+        // A second `copy_list()` call at the same completed value reuses the
+        // remaining completed list with no further lease drops.
+        let (dropped, kept) = reap_completed_copy_lists(&mut pool, copy_at);
+        assert!(dropped.is_empty());
+        assert_eq!(kept, Some(("list-b", None)));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].0, next_batch_at);
+        assert_eq!(pool[0].1, Some("lease-c"));
+
+        // Still at `completed = 6`, the `copy_at = 7` entry is not released.
+        let (dropped, kept) = reap_completed_copy_lists(&mut pool, copy_at);
+        assert!(dropped.is_empty());
+        assert!(kept.is_none());
+        assert_eq!(pool.len(), 1);
+
+        // Once `copy_fence` reaches 7, the second batch is released and reused.
+        let (dropped, kept) = reap_completed_copy_lists(&mut pool, next_batch_at);
+        assert_eq!(dropped, vec!["lease-c"]);
+        assert_eq!(kept, Some(("list-c", Some("list7-c"))));
+        assert!(pool.is_empty());
     }
 }
 
