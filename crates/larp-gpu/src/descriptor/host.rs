@@ -85,6 +85,10 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// The key a slot is made of once its making is done (its view written, its resource
+    /// kept, its stride told), 0 while a making changes it: what a draw reads without the
+    /// slot's lock ([`Self::make_from`]).
+    made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -575,6 +579,9 @@ impl HostHeap {
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
             made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            made_ready: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
@@ -1296,6 +1303,7 @@ impl HostHeap {
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
+        self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
         let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return;
@@ -1415,7 +1423,11 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        // A slot the pass over the heap's buffer views makes on this thread
+        // is one it is looking at now: naming it for the next pass would only
+        // make that pass look at it a second time and find it the same. A
+        // title write on another thread names its slot as before.
+        if should_mark_changed(was) {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1737,6 +1749,22 @@ impl HostHeap {
             }
             return None;
         }
+        // A draw of a slot whose making is done and whose record still names what it was
+        // made of reads the view without the slot's lock: nothing is changed, so no other
+        // thread's making is waited for.
+        #[cfg(not(feature = "diagnostics"))]
+        if for_draw && !again {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if key != 0
+                    && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+                    && let Some(view) = view_at(i, generation)
+                {
+                    return Some(view);
+                }
+            }
+        }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -1847,6 +1875,7 @@ impl HostHeap {
                         });
                     }
                 }
+                self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
@@ -1889,6 +1918,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
+                            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                             self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1910,6 +1940,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
+            self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
             self.note_buffer(index, Some(&view));
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -1984,6 +2015,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
+                        self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         crate::texevents::unshown(handle);
                     }
@@ -2033,6 +2065,14 @@ impl HostHeap {
                 self.keep(index, kept.flatten());
             }
         }
+        // The making is done: draws read the slot without its lock from here on.
+        let published = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let ready = if key != 0 && published == key && published != REMADE_AWAY {
+            published
+        } else {
+            0
+        };
+        self.made_ready[index as usize].store(ready, std::sync::atomic::Ordering::Release);
         Some(view)
     }
 
@@ -5565,5 +5605,72 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn heap_pass_walk_guard_tracks_nesting_and_panics() {
+        assert!(!in_heap_pass());
+        {
+            let _outer = HeapPassWalk::enter();
+            assert!(in_heap_pass());
+            {
+                let _inner = HeapPassWalk::enter();
+                assert!(in_heap_pass());
+            }
+            // Dropping the inner guard must keep the outer walk active.
+            assert!(in_heap_pass());
+        }
+        assert!(!in_heap_pass());
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _walk = HeapPassWalk::enter();
+            assert!(in_heap_pass());
+            panic!("simulated panic inside buffer-view pass walk");
+        });
+        assert!(panicked.is_err());
+        assert!(!in_heap_pass());
+    }
+
+    #[test]
+    fn heap_pass_walk_suppresses_self_echo_on_current_thread() {
+        assert!(!should_mark_changed(false));
+        assert!(should_mark_changed(true));
+        {
+            let _walk = HeapPassWalk::enter();
+            assert!(!should_mark_changed(false));
+            assert!(!should_mark_changed(true));
+        }
+        assert!(should_mark_changed(true));
+    }
+}
+
+thread_local! {
+    /// Whether this thread is inside the walk of slots of the pass over the
+    /// heap's buffer views (`crate::draw`), see [`HostHeap::note_buffer`].
+    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_heap_pass() -> bool {
+    IN_HEAP_PASS.with(std::cell::Cell::get)
+}
+
+fn should_mark_changed(was: bool) -> bool {
+    was && !in_heap_pass()
+}
+
+/// Marks this thread as walking the pass's slots until dropped.
+/// Saves and restores the previous flag so nested guards and panics unwind cleanly.
+pub(crate) struct HeapPassWalk(bool);
+
+impl HeapPassWalk {
+    pub(crate) fn enter() -> Self {
+        let prev = IN_HEAP_PASS.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for HeapPassWalk {
+    fn drop(&mut self) {
+        IN_HEAP_PASS.with(|c| c.set(self.0));
     }
 }
