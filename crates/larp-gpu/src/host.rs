@@ -4274,6 +4274,9 @@ pub(crate) struct HostList {
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
+    /// The title's kinds of work at its close (`crate::list` `W_` bits) with
+    /// [`WORK_KNOWN`]; 0: not noted (or reset since last close).
+    work: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
     /// With [`fill_late`]: fills of this submission done on the card, in its
@@ -4363,6 +4366,9 @@ fn noted(list: usize) -> Option<Notes> {
     let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     noted.iter().rev().find(|(l, _)| *l == list).and_then(|(_, n)| n.upgrade())
 }
+
+/// [`HostList::work`]: noted at the title's close.
+const WORK_KNOWN: u8 = 0x80;
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -8833,6 +8839,7 @@ impl Host {
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
+                work: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -12328,16 +12335,16 @@ impl Host {
             if list.released() {
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
+                && late
                 && !crate::pix::capturing()
                 && !own
-                && list.is_title()
                 && !had_deferred
-                && list.skippable_after_steps()
+                && list.foldable()
             {
-                // Only skip empty title-owned command lists (never internal layer
-                // lists such as present(), rt, capture, or passrec, which record
-                // directly onto the host list without touching `deferred`). Kept
-                // in `runs` for normal allocator reset.
+                // Fold strictly state-only title command lists (no draws, dispatches,
+                // barriers, copies, queries, writes, setup syncs, deferred steps,
+                // hudless copies, or cut parts; never internal layer lists). Kept in
+                // `runs` for normal allocator reset.
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
@@ -13235,6 +13242,7 @@ impl HostList {
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
+            self.work.store(0, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -13280,6 +13288,7 @@ impl HostList {
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
+        self.work.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -14061,6 +14070,42 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+    }
+
+    /// At the title's close: the kinds of work it recorded into the list
+    /// (`crate::list` `W_` bits). Sets [`WORK_KNOWN`] so only lists explicitly
+    /// closed with zero work bits can fold.
+    pub(crate) fn set_work(&self, work: u8) {
+        self.work.store(work | WORK_KNOWN, Ordering::Relaxed);
+    }
+
+    /// Whether the list may be folded out of its submission after deferred
+    /// steps were checked (`!had_deferred` in [`Host::submit_locked`]): it is a
+    /// title-owned list closed with nothing but state (`work == WORK_KNOWN`, no
+    /// draws/dispatches/barriers/copies/queries/writes/layer recordings/cut
+    /// parts), is not a setup list, and holds no barriers, queries, hudless
+    /// copy, RT activity, owned-texture moves, depth-twin pass state, texture
+    /// names/layouts, card fills/reads, or twins.
+    fn foldable_after_steps(&self) -> bool {
+        self.is_title()
+            && self.work.load(Ordering::Relaxed) == WORK_KNOWN
+            && !self.repeat().syncs
+            && self.hudless.load(Ordering::Relaxed) == 0
+            && !self.rt_read.load(Ordering::Relaxed)
+            && !self.rt_write.load(Ordering::Relaxed)
+            && !self.has_away.load(Ordering::Relaxed)
+            && !self.pass_state.load(Ordering::Relaxed)
+            && self.skippable_after_steps()
+            && self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether the list may be folded out of its submission: all checks of
+    /// [`HostList::foldable_after_steps`] plus no deferred steps ([`HostList::untouched`]).
+    pub(crate) fn foldable(&self) -> bool {
+        self.foldable_after_steps() && self.untouched()
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -21270,6 +21315,7 @@ pub(crate) mod pix_test_support {
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
+            work: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
@@ -21356,6 +21402,81 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn foldable_allows_only_strictly_state_only_title_lists() {
+        let (mut host_list, _log) = mock_host_list();
+        // Non-title list never folds, even with work == 0 noted.
+        host_list.set_work(0);
+        assert!(!host_list.foldable());
+
+        // Title list without `set_work` (e.g. not yet closed or reset) never folds.
+        host_list.mark_title();
+        host_list.clear();
+        assert!(!host_list.foldable());
+
+        // Title list explicitly closed with zero work bits folds.
+        host_list.set_work(0);
+        assert!(host_list.foldable());
+
+        // Every work kind bit prevents folding.
+        for bit in [
+            crate::list::W_DRAW,
+            crate::list::W_BARRIER,
+            crate::list::W_COPY,
+            crate::list::W_QUERY,
+            crate::list::W_WRITE,
+            crate::list::W_OTHER,
+        ] {
+            host_list.set_work(bit);
+            assert!(!host_list.foldable(), "work bit {bit:#x} must prevent folding");
+        }
+
+        // Setup list (pipeline syncs) prevents folding even with work == 0.
+        host_list.set_work(0);
+        host_list.mark(Repeat { syncs: true, again: false, worked: false });
+        assert!(!host_list.foldable());
+        host_list.clear();
+        host_list.set_work(0);
+        assert!(host_list.foldable());
+
+        // Host barrier prevents folding.
+        host_list.noted_barrier();
+        assert!(!host_list.foldable());
+        host_list.clear();
+        host_list.set_work(0);
+        assert!(host_list.foldable());
+
+        // Occlusion query prevents folding.
+        host_list.queries().mark_touched_for_test();
+        assert!(!host_list.foldable());
+        crate::query::reset(&host_list);
+        assert!(host_list.foldable());
+
+        // Hudless copy prevents folding.
+        host_list.mark_hudless(42);
+        assert!(!host_list.foldable());
+        assert_eq!(host_list.take_hudless(), 42);
+        assert!(host_list.foldable());
+
+        // Ray-tracing read/write prevents folding.
+        host_list.note_rt_read();
+        assert!(!host_list.foldable());
+        host_list.clear();
+        host_list.set_work(0);
+        host_list.note_rt_write();
+        assert!(!host_list.foldable());
+        host_list.clear();
+        host_list.set_work(0);
+
+        // Deferred callback/step prevents folding.
+        host_list.defer(|| {});
+        assert!(!host_list.foldable());
+        host_list.clear();
+        assert!(!host_list.foldable(), "clear() must clear WORK_KNOWN until next close()");
+        host_list.set_work(0);
+        assert!(host_list.foldable());
     }
 }
 
@@ -21904,6 +22025,7 @@ mod list7_tests {
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
+            work: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),

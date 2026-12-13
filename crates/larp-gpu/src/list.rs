@@ -139,6 +139,8 @@ struct List {
     /// Work units recorded into the current host list since its open or last
     /// length cut (`LARP_LIST_CUT`).
     cut_units: u32,
+    /// The kinds of work recorded since the reset ([`note_work`]).
+    work: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Default)]
@@ -186,6 +188,25 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+/// Kinds of work a title list recorded since its reset, for `crate::host::HostList::set_work`.
+pub(crate) const W_DRAW: u8 = 1;
+pub(crate) const W_BARRIER: u8 = 2;
+pub(crate) const W_COPY: u8 = 4;
+pub(crate) const W_QUERY: u8 = 8;
+pub(crate) const W_WRITE: u8 = 16;
+pub(crate) const W_OTHER: u8 = 32;
+
+/// The title recorded work of kind `kind` into `this` (a `W_` bit).
+#[inline(always)]
+fn note_work(this: This, kind: u8) {
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        unsafe { &*this.cast::<List>() }
+            .work
+            .fetch_or(kind, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU, marking the draw state dirty unless `reset` is skipping
 /// a redundant clear on a recycled spare.
@@ -210,8 +231,17 @@ fn with_state_raw(
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU. Marks the list as having layer work (`W_OTHER`) so
+/// external layer callers (upscalers, etc.) are never folded away.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    note_work(this, W_OTHER);
+    state_only(this, f);
+}
+
+/// [`with_state`] for a call that only sets state (or has already noted its
+/// own `W_` kind): the list's work bits are not modified here.
+#[inline]
+fn state_only(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     with_state_raw(this, true, f);
 }
 
@@ -285,6 +315,7 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    note_work(this, W_OTHER);
     // Charge RT build/copy recordings toward `LARP_LIST_CUT` so they cannot push
     // a near-full host list past Intel's 64 KiB command-memory budget.
     maybe_cut(this, 16);
@@ -766,6 +797,7 @@ fn cut_long_list(list: &mut List, after_units: u32) {
     };
     let open = crate::query::hand_over(current);
     record_closed_list(list.cut_units, true);
+    current.set_work(list.work.load(std::sync::atomic::Ordering::Relaxed) | W_OTHER);
     current.close();
     let total = LONG_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if total <= 4 || total.is_power_of_two() {
@@ -1043,6 +1075,7 @@ fn cut_with(
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     record_closed_list(list.cut_units, false);
+    current.set_work(list.work.load(std::sync::atomic::Ordering::Relaxed) | W_OTHER);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -1163,6 +1196,7 @@ fn end_at_write_with(
     let open = crate::query::hand_over(current);
     record_closed_list(list.cut_units, false);
     current.end_at_write();
+    current.set_work(list.work.load(std::sync::atomic::Ordering::Relaxed) | W_OTHER);
     current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -1479,6 +1513,7 @@ fn new_list(
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         cut_units: 0,
+        work: std::sync::atomic::AtomicU8::new(0),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -1511,6 +1546,9 @@ extern "system" fn close(this: This) -> HRESULT {
         // SAFETY: the title passes one of our lists, not recording concurrently.
         let list = unsafe { &*this.cast::<List>() };
         if let Some(host) = list.host.as_ref() {
+            let work = list.work.load(std::sync::atomic::Ordering::Relaxed);
+            // A title list with cut parts (`!earlier.is_empty()`) must never be folded away.
+            host.set_work(if list.earlier.is_empty() { work } else { work | W_OTHER });
             if !host.untouched() || list.cut_units > 0 {
                 record_closed_list(list.cut_units, false);
             }
@@ -1542,6 +1580,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        list.work.store(0, std::sync::atomic::Ordering::Relaxed);
         list.open_events
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -1640,6 +1679,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    note_work(this, W_BARRIER);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     maybe_cut(this, legacy_barrier_units(count, crate::host::is_intel()));
     if let Some(list) = host_list(this)
@@ -1812,6 +1852,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     maybe_cut(this, 1);
     if let Some(list) = host_list(this)
@@ -1901,6 +1942,7 @@ fn title_list_whole_layout(
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     if !depth_copy_brackets_enabled() {
         maybe_cut(this, 1);
@@ -2081,6 +2123,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -2566,6 +2609,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     maybe_cut(this, 1);
     if let Some(list) = host_list(this)
@@ -2635,6 +2679,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: clear");
     maybe_cut(this, 1);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -2687,6 +2732,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: clear");
     maybe_cut(this, 1);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -2734,6 +2780,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    note_work(this, W_COPY);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if dst != 0 && src != 0 {
         maybe_cut_state(this, ImmediateStateOp::CopyMemory);
@@ -2818,6 +2865,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    note_work(this, W_QUERY);
     maybe_cut(this, begin_query_units(crate::host::is_intel()));
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
@@ -2826,6 +2874,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    note_work(this, W_QUERY);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2852,6 +2901,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    note_work(this, W_QUERY);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2906,7 +2956,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    state_only(this, |_, state| state.set_pipeline(pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2927,6 +2977,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    note_work(this, W_BARRIER);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2975,7 +3026,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    state_only(this, |_, s| s.upload_block(at as u64, size));
     at
 }
 
@@ -2987,7 +3038,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, state_only};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -3004,7 +3055,7 @@ mod state {
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         if !super::setter_dedup_enabled() {
             super::maybe_cut_state(this, super::ImmediateStateOp::Topology);
-            with_state(this, |list, s| s.set_topology(list, topology));
+            state_only(this, |list, s| s.set_topology(list, topology));
             return;
         }
         super::record_immediate_state(
@@ -3027,7 +3078,7 @@ mod state {
             if count > 0 {
                 super::maybe_cut_state(this, super::ImmediateStateOp::Viewports);
             }
-            with_state(this, |list, s| s.set_viewports(list, slice));
+            state_only(this, |list, s| s.set_viewports(list, slice));
             return;
         }
         super::record_immediate_state(
@@ -3044,7 +3095,7 @@ mod state {
             if count > 0 {
                 super::maybe_cut_state(this, super::ImmediateStateOp::Scissors);
             }
-            with_state(this, |list, s| s.set_scissors(list, slice));
+            state_only(this, |list, s| s.set_scissors(list, slice));
             return;
         }
         super::record_immediate_state(
@@ -3060,7 +3111,7 @@ mod state {
         let factor = unsafe { factor.as_ref() };
         if !super::setter_dedup_enabled() {
             super::maybe_cut_state(this, super::ImmediateStateOp::BlendFactor);
-            with_state(this, |list, s| s.set_blend_factor(list, factor));
+            state_only(this, |list, s| s.set_blend_factor(list, factor));
             return;
         }
         super::record_immediate_state(
@@ -3074,7 +3125,7 @@ mod state {
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
         if !super::setter_dedup_enabled() {
             super::maybe_cut_state(this, super::ImmediateStateOp::StencilRef);
-            with_state(this, |list, s| s.set_stencil_ref(list, reference));
+            state_only(this, |list, s| s.set_stencil_ref(list, reference));
             return;
         }
         super::record_immediate_state(
@@ -3088,7 +3139,7 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         if !super::setter_dedup_enabled() {
             super::maybe_cut_state(this, super::ImmediateStateOp::DepthBounds);
-            with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+            state_only(this, |list, s| s.set_depth_bounds(list, min, max));
             return;
         }
         super::record_immediate_state(
@@ -3100,21 +3151,21 @@ mod state {
         );
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        state_only(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        state_only(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        state_only(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        state_only(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        state_only(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -3122,7 +3173,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        state_only(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -3132,7 +3183,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        state_only(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -3144,7 +3195,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
+        state_only(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
@@ -3153,13 +3204,13 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        state_only(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        state_only(this, |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -3182,27 +3233,27 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        state_only(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        state_only(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        state_only(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        state_only(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        state_only(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -3211,7 +3262,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
+        state_only(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -3265,7 +3316,7 @@ mod state {
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         if !super::setter_dedup_enabled() {
             super::maybe_cut_state(this, super::ImmediateStateOp::Targets);
-            with_state(this, |list, s| s.set_targets(list, handles, depth));
+            state_only(this, |list, s| s.set_targets(list, handles, depth));
             return;
         }
         super::record_immediate_state(
@@ -3283,28 +3334,32 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::maybe_cut(this, 4);
-        with_state(this, |list, s| {
+        state_only(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         super::maybe_cut(this, 4);
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        state_only(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        super::note_work(this, super::W_DRAW);
         super::count_dispatch();
         super::maybe_cut(this, 4);
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        state_only(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -3313,7 +3368,7 @@ mod state {
         }
         super::maybe_cut_before_mesh(this);
         let mut drawn: Option<bool> = None;
-        with_state(this, |list, s| {
+        state_only(this, |list, s| {
             if s.dispatch_mesh(list, x) {
                 drawn = Some(s.take_mesh_draw_kept());
             }
@@ -3332,6 +3387,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -3341,7 +3397,7 @@ mod state {
         }
         super::maybe_cut_before_mesh(this);
         let mut drawn: Option<bool> = None;
-        with_state(this, |list, s| {
+        state_only(this, |list, s| {
             if s.dispatch_mesh(list, x) {
                 drawn = Some(s.take_mesh_draw_kept());
             }
@@ -3358,10 +3414,11 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        super::note_work(this, super::W_DRAW);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::maybe_cut(this, 4);
-        with_state(this, |list, s| {
+        state_only(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -3392,6 +3449,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    note_work(this, W_DRAW);
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -3413,16 +3471,16 @@ extern "system" fn execute_indirect(
             maybe_cut(this, 4);
         }
         let mut mesh_kept = false;
-        with_state(this, |list, s| {
+        state_only(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if ran && kind == MESH {
+            if ran && max > 0 && kind == MESH {
                 mesh_kept = s.take_mesh_draw_kept();
             }
-            if kind != DISPATCH {
+            if kind != DISPATCH && max > 0 {
                 s.queried(list, ran);
             }
         });
-        if ran && kind == MESH {
+        if ran && max > 0 && kind == MESH {
             maybe_cut_mesh(this, mesh_kept);
         }
     } else {
@@ -3556,6 +3614,7 @@ impl ValueWait {
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
+    note_work(this, W_WRITE);
     let _zone = larp_tracy::zone_fine!("list: wait for a memory value");
     let wait = ValueWait {
         address,
@@ -3612,6 +3671,7 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    note_work(this, W_BARRIER);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -3652,11 +3712,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    note_work(this, W_WRITE);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    note_work(this, W_WRITE);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -4019,6 +4081,7 @@ mod copy_bracket_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
+            work: std::sync::atomic::AtomicU8::new(0),
         })
     }
 
@@ -4202,6 +4265,7 @@ mod pix_table_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
+            work: std::sync::atomic::AtomicU8::new(0),
         })
     }
 
@@ -4953,5 +5017,98 @@ mod list_cut_tests {
             decide_cut(166, immediate_state_units(ImmediateStateOp::Targets, true), 192, true),
             CutDecision::Cut { next_units: 10 }
         );
+    }
+
+    #[test]
+    fn title_work_flags_and_cut_parts_guard_folding() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use crate::host::pix_test_support::mock_host_list;
+
+        let make_title_list = |earlier_count: usize| -> Box<List> {
+            let mut earlier = Vec::with_capacity(earlier_count);
+            for _ in 0..earlier_count {
+                let (mut h, _log) = mock_host_list();
+                h.mark_title();
+                earlier.push(Part { waits: Vec::new(), host: h });
+            }
+            let (mut host, _log) = mock_host_list();
+            host.mark_title();
+            Box::new(List {
+                object: Object::new(&NEWER_LIST_FUNCTIONS),
+                kind: 0,
+                put: [0; 5],
+                reserved: [0; 64],
+                graphics_root_headers: [0; 128],
+                compute_root_headers: [0; 128],
+                pipeline_shadow: [0; 8],
+                newer: [0; 256],
+                uploads: Default::default(),
+                host: Some(host),
+                state: Default::default(),
+                earlier,
+                gate: Vec::new(),
+                taken: std::sync::atomic::AtomicBool::new(false),
+                worked: std::sync::atomic::AtomicBool::new(false),
+                syncs: std::sync::atomic::AtomicU32::new(0),
+                open_events: std::sync::Mutex::new(OpenEvents::default()),
+                cut_units: 0,
+                work: std::sync::atomic::AtomicU8::new(0),
+            })
+        };
+
+        // Pure state-only recording leaves work == 0 and folds after close().
+        let mut list = make_title_list(0);
+        let this = std::ptr::from_mut(list.as_mut()).cast::<std::ffi::c_void>() as This;
+        let values = [1u32, 2];
+        set_pipeline(this, std::ptr::null());
+        state::graphics_constants(this, 0, 2, values.as_ptr(), 0);
+        state::compute_view(this, 1, 0);
+        state::quad_mask(this, 0xffff);
+        sync_cache(this, 0, 0, 0, 0);
+        assert_eq!(list.work.load(Relaxed), 0);
+        assert!(!list.host.as_ref().unwrap().foldable(), "not foldable before close()");
+        assert_eq!(close(this), S_OK);
+        assert!(list.host.as_ref().unwrap().foldable(), "state-only list must fold after close()");
+
+        // Every work category sets its bit and prevents folding after close().
+        let cases: [(&str, u8, fn(This)); 6] = [
+            ("barrier", W_BARRIER, |t| { barrier(t, 0, std::ptr::null()); }),
+            ("barrier_groups", W_BARRIER, |t| { barrier_groups(t, 0, std::ptr::null()); }),
+            ("copy_memory", W_COPY, |t| { copy_memory(t, 0, 0, 0, 0); }),
+            ("begin_query", W_QUERY, |t| { begin_query(t, std::ptr::null(), 0, 0); }),
+            ("write32", W_WRITE, |t| { write32(t, 0, 0, 0, 0); }),
+            ("dispatch", W_DRAW, |t| { state::dispatch(t, 1, 1, 1); }),
+        ];
+        for (name, bit, record) in cases {
+            let mut l = make_title_list(0);
+            let t = std::ptr::from_mut(l.as_mut()).cast::<std::ffi::c_void>() as This;
+            record(t);
+            assert_eq!(l.work.load(Relaxed) & bit, bit, "{name} must set work bit {bit:#x}");
+            assert_eq!(close(t), S_OK);
+            assert!(!l.host.as_ref().unwrap().foldable(), "{name} must not fold");
+        }
+
+        // External layer recordings (`with_state` and `with_recording`) set W_OTHER and never fold.
+        let mut l_state = make_title_list(0);
+        let t_state = std::ptr::from_mut(l_state.as_mut()).cast::<std::ffi::c_void>() as This;
+        with_state(t_state, |_, _| {});
+        assert_eq!(l_state.work.load(Relaxed), W_OTHER);
+        assert_eq!(close(t_state), S_OK);
+        assert!(!l_state.host.as_ref().unwrap().foldable());
+
+        let mut l_rec = make_title_list(0);
+        let t_rec = std::ptr::from_mut(l_rec.as_mut()).cast::<std::ffi::c_void>() as This;
+        assert!(with_recording(t_rec, |_, _| true).is_some());
+        assert_eq!(l_rec.work.load(Relaxed), W_OTHER);
+        assert_eq!(close(t_rec), S_OK);
+        assert!(!l_rec.host.as_ref().unwrap().foldable());
+
+        // CRITICAL B580 check: a title list with cut parts (`!earlier.is_empty()`)
+        // must NEVER fold away on close(), even if trailing work bits are 0.
+        let mut l_cut = make_title_list(1);
+        let t_cut = std::ptr::from_mut(l_cut.as_mut()).cast::<std::ffi::c_void>() as This;
+        assert_eq!(close(t_cut), S_OK);
+        assert!(!l_cut.earlier[0].host.foldable(), "earlier cut part must never fold");
+        assert!(!l_cut.host.as_ref().unwrap().foldable(), "trailing part of cut list must never fold");
     }
 }

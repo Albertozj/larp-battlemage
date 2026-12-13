@@ -15,6 +15,9 @@
 use std::cell::RefCell;
 use std::fmt;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -41,7 +44,11 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+pub const IDENTITY: [&[u8]; 3] = [
+    include_bytes!("bcpack.rs"),
+    include_bytes!("bcpack/avx2.rs"),
+    BUILTIN,
+];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -97,6 +104,9 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    /// The same per model in one block, for the AVX2 lanes.
+    #[cfg(target_arch = "x86_64")]
+    models: Box<[avx2::ModelTable; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -179,6 +189,8 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let models = avx2::models(&freq, &start);
         let rank1 = r.bytes();
         let rank3a = r.bytes();
         let rank3c = r.bytes();
@@ -263,6 +275,8 @@ impl Tables {
             start,
             bucket,
             recip,
+            #[cfg(target_arch = "x86_64")]
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -319,8 +333,17 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         records.clear();
         records.resize(blocks * stride, 0);
         let res = (|| {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = avx2::on();
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
+            if use_avx2 {
+                #[cfg(target_arch = "x86_64")]
+                avx2::lanes(tables, widths, per, blocks, src, &mut records)?;
+            } else {
+                let mut next = src.iter().copied();
+                lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            }
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -1248,5 +1271,349 @@ mod tests {
         let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
         let cap_second = RECORDS.with(|s| s.borrow().capacity());
         assert_eq!(cap_second, cap_first);
+    }
+
+    /// Synthetic uniform tables (empty dictionaries) for structured stream tests.
+    fn synthetic_tables() -> Vec<u8> {
+        let mut t = Vec::new();
+        for m in 0..MODELS {
+            let g = m / 16;
+            for b in 0..BUCKETS {
+                let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
+                t.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        t.extend((0..=255u8).map(|v| v & 0x77));
+        t.extend(0..64u8);
+        t.extend(0..=255u8);
+        t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
+        t.extend(0..64u8);
+        for code in 0..512u16 {
+            let ctrl: u16 = if code == 0 { 0x46 } else { 0 };
+            t.extend_from_slice(&ctrl.to_le_bytes());
+        }
+        t.resize(TABLES_SIZE, 0);
+        t
+    }
+
+    fn uniform_fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
+        let f = 1u32 << (15 - width);
+        let mut x = LOW;
+        let mut bytes = Vec::new();
+        for &s in symbols.iter().rev() {
+            let (freq, start) = if s == 0 {
+                (f - 1, 1)
+            } else {
+                (f, u32::from(s) * f)
+            };
+            while x >= (freq << 16) {
+                bytes.push(x as u8);
+                x >>= 8;
+            }
+            x = ((x / freq) << 16) + x % freq + start;
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.reverse();
+        let mut out = vec![0];
+        if bytes.len() > 256 {
+            out[0] |= 0x20;
+            let n = bytes.len() - 257;
+            out.extend_from_slice(&[n as u8, (n >> 8) as u8]);
+        } else {
+            out.push((bytes.len() - 1) as u8);
+        }
+        out.extend(bytes);
+        out
+    }
+
+    fn uniform_stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
+        let stride = widths.len() * per;
+        let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+            .map(|j| {
+                let syms: Vec<u8> = records
+                    .iter()
+                    .flat_map(|r| r[j * per..j * per + per].to_vec())
+                    .collect();
+                let mut bytes = uniform_fragment(widths[j], &syms);
+                bytes.extend([0, 1, 0, 0]);
+                bytes.into()
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut check = vec![0; records.len() * stride];
+        let fetch = |j: usize| {
+            let b = queues[j]
+                .pop_front()
+                .expect("a parked lane asked for input");
+            out.push(b);
+            Some(b)
+        };
+        lanes(t, widths, per, records.len(), fetch, &mut check).unwrap();
+        assert_eq!(check, records.concat());
+        out
+    }
+
+    fn reference_decode(t: &Tables, model: u8, x: u32) -> (u8, u32) {
+        let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
+        let slot = x & 0xffff;
+        let b = start[1..BUCKETS].iter().filter(|&&s| s <= slot).count();
+        let sym = match b {
+            0 => 0,
+            1 => 1,
+            _ => (1u32 << (b - 1)) + (slot - start[b]) / freq[b],
+        } as u8;
+        let (f, c) = if sym == 0 {
+            (freq[0] - 1, 1)
+        } else {
+            let k = (8 - sym.leading_zeros()) as usize;
+            let f = freq[k];
+            (
+                f,
+                ((u32::from(sym) - (1 << (k - 1))) * f + start[k]) & 0xffff,
+            )
+        };
+        (
+            sym,
+            (x >> 16).wrapping_mul(f).wrapping_sub(c).wrapping_add(slot),
+        )
+    }
+
+    fn random_records(widths: &[u8], per: usize, blocks: usize, bc7: bool) -> Vec<Vec<u8>> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        (0..blocks)
+            .map(|_| {
+                let mut r: Vec<u8> = (0..widths.len() * per)
+                    .map(|k| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        let alphabet = 1u32 << (widths[k / per] + 1);
+                        (seed as u32 % alphabet) as u8
+                    })
+                    .collect();
+                if bc7 {
+                    r[30] = 0;
+                    r[31] = 0;
+                }
+                r
+            })
+            .collect()
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn payload(t: &Tables, model: usize, symbols: &[u8]) -> Vec<u8> {
+        let (freq, start) = (&t.freq[model], &t.start[model]);
+        let mut x = LOW;
+        let mut bytes = Vec::new();
+        for &s in symbols.iter().rev() {
+            let (f, c) = if s == 0 {
+                (freq[0] - 1, 1)
+            } else {
+                let k = (8 - s.leading_zeros()) as usize;
+                (
+                    freq[k],
+                    start[k] + (u32::from(s) - (1 << (k - 1))) * freq[k],
+                )
+            };
+            while x >= (f << 16) {
+                bytes.push(x as u8);
+                x >>= 8;
+            }
+            x = ((x / f) << 16) + x % f + c;
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.reverse();
+        bytes
+    }
+
+    fn sample(t: &Tables, model: u8, rng: &mut Rng) -> u8 {
+        loop {
+            let slot = rng.below(1 << 16) as u32;
+            if slot != 0 {
+                return reference_decode(t, model, 0x100 << 16 | slot).0;
+            }
+        }
+    }
+
+    fn random_stream(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        ctrl: bool,
+        rng: &mut Rng,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let stride = widths.len() * per;
+        let mut records = vec![0u8; blocks * stride];
+        let mut queues = Vec::new();
+        for (j, &w) in widths.iter().enumerate() {
+            let count = blocks * per;
+            let (mut syms, mut bytes) = (Vec::with_capacity(count), Vec::new());
+            while syms.len() < count {
+                let most = if rng.below(4) == 0 { 2000 } else { 120 };
+                let n = (per * (1 + rng.below(most) as usize)).min(count - syms.len());
+                let shrink = rng.below(u64::from(w.min(3)) + 1) as u8;
+                let shape = rng.below(16) as u8;
+                let model = (w - shrink) * 16 + shape;
+                let mut frag = Vec::with_capacity(n);
+                while frag.len() < n {
+                    let pair = [
+                        sample(t, model, rng),
+                        if per == 2 { sample(t, model, rng) } else { 0 },
+                    ];
+                    if ctrl
+                        && j == 15
+                        && t.ctrl7[usize::from(pair[1] & 15) << 5 | usize::from(pair[0] & 31)] == 0
+                    {
+                        continue;
+                    }
+                    frag.extend_from_slice(&pair[..per]);
+                }
+                let last = syms.len() + n == count;
+                let body = payload(t, usize::from(model), &frag);
+                let mut head = shrink << 6 | shape | if last { 0 } else { 0x10 };
+                if body.len() > 256 {
+                    head |= 0x20;
+                    let k = body.len() - 257;
+                    bytes.extend_from_slice(&[head, k as u8, (k >> 8) as u8]);
+                } else {
+                    bytes.extend_from_slice(&[head, (body.len() - 1) as u8]);
+                }
+                bytes.extend(body);
+                syms.extend(frag);
+            }
+            bytes.extend([0, 1, 0, 0]);
+            for (i, &sym) in syms.iter().enumerate() {
+                records[(i / per) * stride + j * per + i % per] = sym;
+            }
+            queues.push(std::collections::VecDeque::from(bytes));
+        }
+        let mut src = Vec::new();
+        let mut check = vec![0; records.len()];
+        let fetch = |j: usize| {
+            let b = queues[j]
+                .pop_front()
+                .expect("a parked lane asked for input");
+            src.push(b);
+            Some(b)
+        };
+        lanes(t, widths, per, blocks, fetch, &mut check).unwrap();
+        assert_eq!(check, records, "the reference lanes decode what was coded");
+        (src, records)
+    }
+
+    const LAYOUTS: [(u8, &[u8], usize); 6] = [
+        (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+        (4, &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+        (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+        (6, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+        (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+    ];
+
+    /// Bit-exact differential test: AVX2 rANS lanes must match scalar `lanes`
+    /// byte for byte (and return identical errors) across all 6 BC layouts,
+    /// both synthetic uniform and shipped tables, edge sizes and SIMD
+    /// alignment boundaries, structured/random/short/long/reset fragments,
+    /// bit-flipped, truncated, and noise inputs.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_lanes_bit_exact_with_scalar() {
+        if !avx2::on() {
+            return;
+        }
+        let mut rng = Rng(0x0dd5_eed5_a5a5_1234);
+        let (mut runs, mut errors) = (0usize, 0usize);
+        let edge_blocks = [1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 255, 256, 257, 1000];
+        for (shipped, t) in [
+            (false, Tables::parse_with(&synthetic_tables(), false).unwrap()),
+            (true, Tables::parse_with(BUILTIN, false).unwrap()),
+        ] {
+            for (bc, widths, per) in LAYOUTS {
+                let block_bytes = if bc == 1 || bc == 4 { 8 } else { 16 };
+                for blocks in edge_blocks {
+                    let (src, records) =
+                        random_stream(&t, widths, per, blocks, shipped && bc == 7, &mut rng);
+                    let mut inputs = vec![
+                        src.clone(),
+                        uniform_stream(&t, widths, per, &random_records(widths, per, blocks, bc == 7)),
+                    ];
+                    for _ in 0..4 {
+                        let mut bad = src.clone();
+                        for _ in 0..=rng.below(3) {
+                            let k = rng.below(bad.len() as u64) as usize;
+                            bad[k] ^= 1 << rng.below(8);
+                        }
+                        inputs.push(bad);
+                    }
+                    // Truncated at an arbitrary byte boundary and near the 8-byte scatter tail.
+                    inputs.push(src[..rng.below(src.len() as u64) as usize].to_vec());
+                    if src.len() > 7 {
+                        inputs.push(src[..src.len() - 7].to_vec());
+                    }
+                    inputs.push((0..src.len()).map(|_| rng.next() as u8).collect());
+                    for (n, input) in inputs.iter().enumerate() {
+                        let (mut want, mut got) =
+                            (vec![0x5au8; records.len()], vec![0xa5u8; records.len()]);
+                        let mut next = input.iter().copied();
+                        let w = lanes(&t, widths, per, blocks, |_| next.next(), &mut want);
+                        let g = avx2::lanes(&t, widths, per, blocks, input, &mut got);
+                        assert_eq!(g, w, "shipped={shipped} BC{bc}, {blocks} blocks, input {n}");
+                        if w.is_ok() {
+                            assert_eq!(
+                                got, want,
+                                "shipped={shipped} BC{bc}, {blocks} blocks, input {n}"
+                            );
+                        } else {
+                            errors += 1;
+                        }
+                        if n == 0 {
+                            assert_eq!(
+                                got, records,
+                                "shipped={shipped} BC{bc}, {blocks} blocks: coded records"
+                            );
+                        }
+                        runs += 1;
+                    }
+                    // Also verify full `decode()` end-to-end (BC1/3/4/5/7 on shipped tables;
+                    // BC6 may reject random mode > 14, so compare Result + bytes against scalar).
+                    if shipped && matches!(blocks, 1 | 3 | 17 | 256) {
+                        let mut dst_avx2 = vec![0x3cu8; blocks * block_bytes];
+                        let mut dst_scalar = vec![0xc3u8; blocks * block_bytes];
+                        let r_avx2 = decode(bc, &src, &mut dst_avx2, &t);
+                        let mut recs = vec![0u8; records.len()];
+                        let mut next = src.iter().copied();
+                        lanes(&t, widths, per, blocks, |_| next.next(), &mut recs).unwrap();
+                        let stride = widths.len() * per;
+                        let r_scalar = match bc {
+                            1 => plain(recs.chunks_exact(stride), dst_scalar.chunks_exact_mut(block_bytes), &t.bc1, &BC1, |s| bc1_residual(&t, s), bc1_pack),
+                            3 => plain(recs.chunks_exact(stride), dst_scalar.chunks_exact_mut(block_bytes), &t.bc3, &BC3, |s| bc3_residual(&t, s), bc3_pack),
+                            4 => plain(recs.chunks_exact(stride), dst_scalar.chunks_exact_mut(block_bytes), &t.bc4, &BC4, |s| bc4_residual(&t, s), bc4_pack),
+                            5 => plain(recs.chunks_exact(stride), dst_scalar.chunks_exact_mut(block_bytes), &t.bc5, &BC5, |s| bc5_residual(&t, s), bc5_pack),
+                            6 => bc6(recs.chunks_exact(stride), dst_scalar.chunks_exact_mut(block_bytes), &t.bc6),
+                            _ => bc7(recs.chunks_exact(stride), dst_scalar.chunks_exact_mut(block_bytes), &t),
+                        };
+                        assert_eq!(r_avx2, r_scalar, "full decode BC{bc}, {blocks} blocks");
+                        if r_scalar.is_ok() {
+                            assert_eq!(dst_avx2, dst_scalar, "full decode bytes BC{bc}, {blocks} blocks");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(errors > 0 && errors < runs, "{errors} errors in {runs}");
     }
 }

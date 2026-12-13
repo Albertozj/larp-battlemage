@@ -5000,10 +5000,36 @@ impl State {
         stores
     }
 
+    /// Zero-work draw/dispatch skip predicates (always ON): calls with no work
+    /// return before emitting pipeline/table/view/barrier state onto the host
+    /// list; pending state stays owed in `State` for the next non-empty call.
+    #[inline]
+    const fn is_empty_dispatch(x: u32, y: u32, z: u32) -> bool {
+        x == 0 || y == 0 || z == 0
+    }
+
+    #[inline]
+    const fn is_empty_mesh(x: u32) -> bool {
+        x == 0
+    }
+
+    #[inline]
+    const fn is_empty_draw(count: u32, instances: u32) -> bool {
+        count == 0 || instances == 0
+    }
+
+    #[inline]
+    const fn is_empty_indirect(max: u32) -> bool {
+        max == 0
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if Self::is_empty_dispatch(x, y, z) {
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5868,6 +5894,9 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) -> bool {
+        if Self::is_empty_mesh(x) {
+            return false;
+        }
         if self.masked_out() {
             return false;
         }
@@ -7324,6 +7353,9 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if Self::is_empty_draw(vertices, instances) {
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7632,6 +7664,9 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if Self::is_empty_draw(indices, instances) {
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7705,6 +7740,10 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // Zero max commands executes nothing on D3D12 regardless of GPU buffers.
+        if Self::is_empty_indirect(max) {
+            return true;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -9602,5 +9641,62 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+
+    #[test]
+    fn empty_work_predicates_and_early_returns() {
+        use super::{State, This};
+
+        // Dispatch skips iff any group dimension is 0.
+        assert!(State::is_empty_dispatch(0, 1, 1));
+        assert!(State::is_empty_dispatch(1, 0, 1));
+        assert!(State::is_empty_dispatch(1, 1, 0));
+        assert!(State::is_empty_dispatch(0, 0, 0));
+        assert!(!State::is_empty_dispatch(1, 1, 1));
+        assert!(!State::is_empty_dispatch(64, 32, 2));
+
+        // Mesh dispatch skips iff x == 0.
+        assert!(State::is_empty_mesh(0));
+        assert!(!State::is_empty_mesh(1));
+        assert!(!State::is_empty_mesh(65_535));
+
+        // Direct/indexed draw skips iff vertex/index count == 0 or instance count == 0.
+        assert!(State::is_empty_draw(0, 1));
+        assert!(State::is_empty_draw(3, 0));
+        assert!(State::is_empty_draw(0, 0));
+        assert!(!State::is_empty_draw(1, 1));
+        assert!(!State::is_empty_draw(3, 4));
+
+        // Indirect execution skips ONLY when max_command_count == 0; non-zero
+        // max must proceed so GPU-written arguments/counts are never skipped.
+        assert!(State::is_empty_indirect(0));
+        assert!(!State::is_empty_indirect(1));
+        assert!(!State::is_empty_indirect(256));
+
+        // End-to-end early-return check on a mock host list: zero-work calls
+        // must return before emitting any state setters or draws and leave
+        // pending state intact for subsequent non-empty calls.
+        let (host_list, log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = State::default();
+        let fake_pipeline = 0x1234usize as This;
+        state.set_pipeline(fake_pipeline);
+        state.set_constants(false, 0, &[0xdead_beef], 0);
+        state.set_constants(true, 0, &[0xcafe_babe], 0);
+
+        state.draw(&host_list, 0, 1, 0, 0);
+        state.draw(&host_list, 3, 0, 0, 0);
+        state.draw_indexed(&host_list, 0, 1, 0, 0, 0);
+        state.draw_indexed(&host_list, 6, 0, 0, 0, 0);
+        state.dispatch(&host_list, 0, 1, 1, false);
+        state.dispatch(&host_list, 1, 0, 1, true);
+        state.dispatch(&host_list, 1, 1, 0, false);
+        assert!(!state.dispatch_mesh(&host_list, 0));
+        assert!(state.execute_indirect(&host_list, (0, 16, 0), 0x1000, None));
+        assert!(state.execute_indirect(&host_list, (2, 12, 0), 0x2000, Some(0x3000)));
+
+        log.assert_no_failures();
+        assert!(log.ops.lock().unwrap().is_empty());
+        assert!(host_list.untouched());
+        assert_eq!(state.pipeline, fake_pipeline as usize);
     }
 }
