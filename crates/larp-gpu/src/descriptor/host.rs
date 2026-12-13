@@ -121,8 +121,10 @@ pub(crate) struct HostHeap {
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
-    /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
-    shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    /// mapping ([`Shifts`], which owns the backing buffer so clones such as
+    /// `stage::REGION` never outlive its mapping; `larpcity/larp` #5488). Every
+    /// slot of the heap lies below that count.
+    shifts: Option<(u64, std::sync::Arc<Shifts>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -541,7 +543,7 @@ impl HostHeap {
         let strides = table("element strides by view heap slot")
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Strides::new(data as *mut u32, count))));
         let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
+            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -616,7 +618,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
-            let shifts = h.shifts.as_ref().map(|s| s.2.clone());
+            let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             let strides = h.strides.as_ref().map(|s| s.2.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
             #[cfg(feature = "diagnostics")]
@@ -1207,12 +1209,12 @@ impl HostHeap {
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.1)
+        self.shifts.as_ref().map(|s| s.0)
     }
 
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().map(|s| &s.0)
+        self.shifts.as_ref().map(|s| &s.1.buffer)
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -1220,7 +1222,7 @@ impl HostHeap {
     /// view made so; see the field). Written with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
-        write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
+        write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
     /// Host slot `index` now holds a view with stride/kind word `stride_val`
@@ -2545,27 +2547,31 @@ pub(super) fn write_stride(strides: Option<&Strides>, index: u32, val: u32) {
 /// out: the unlock of the lock its maker holds, at every view made. So a
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
-pub(crate) struct Shifts {
+pub(crate) struct Shifts<B = ID3D12Resource> {
+    /// Backing resource owning the mapped memory at `card`, kept alive for as
+    /// long as any `Arc<Shifts>` (including `stage::REGION`) exists (`larpcity/larp` #5488).
+    buffer: B,
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
-// SAFETY: the mapping stands for the run; a slot's dword has one writer at a
-// time ([`write_shift`]).
-unsafe impl Send for Shifts {}
+// SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
+// dword has one writer at a time ([`write_shift`]).
+unsafe impl Send for Shifts<ID3D12Resource> {}
 // SAFETY: as above.
-unsafe impl Sync for Shifts {}
+unsafe impl Sync for Shifts<ID3D12Resource> {}
 
 /// Shifts stored to a table, and those its slot held already (diagnostics
 /// builds).
 #[cfg(feature = "diagnostics")]
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-impl Shifts {
-    /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(card: *mut u32) -> Self {
+impl<B> Shifts<B> {
+    /// Over the table mapped at `card`, kept alive by `buffer`:
+    /// `SLOT_STRIDES_COUNT` dwords of zero.
+    fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+        Self { buffer, card, held }
     }
 }
 
@@ -2573,7 +2579,7 @@ impl Shifts {
 /// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
-pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
+pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
@@ -2716,6 +2722,20 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
             D3D12_FORMAT_SUPPORT1_NONE
         }
     })
+}
+
+/// Bytes a typed buffer view may reach past the last element the title gave it,
+/// within its host copy ([`elements_inside`] still bounds it there; owned copies
+/// are whole 64 KiB). Fixes sky/fog squares when turning the camera where ray-tile
+/// lists overflow slightly past the view's declared element count (`larpcity/larp` #5522).
+const VIEW_SLACK: u64 = 4096;
+
+/// `count` elements of `element` bytes, plus [`VIEW_SLACK`] bytes.
+fn with_slack(count: u32, element: u64) -> u32 {
+    if element == 0 || count == 0 {
+        return count;
+    }
+    count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -3246,6 +3266,9 @@ fn buffer_srv_on(
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -3373,6 +3396,9 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -4511,6 +4537,69 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    #[test]
+    fn view_slack_extends_non_empty_typed_views_within_host_width() {
+        assert_eq!(VIEW_SLACK, 4096);
+        assert_eq!(with_slack(0, 4), 0);
+        assert_eq!(with_slack(16, 0), 16);
+        assert_eq!(with_slack(100, 4), 100 + 1024);
+        assert_eq!(with_slack(100, 16), 100 + 256);
+        assert_eq!(with_slack(100, 8192), 100);
+        assert_eq!(with_slack(u32::MAX, 4), u32::MAX);
+
+        // Slack is still clamped by `elements_inside` to the host copy's width.
+        let width = 64 * 1024;
+        let extended = with_slack(100, 4);
+        assert_eq!(elements_inside(0, extended, 4, width), 1124);
+        assert_eq!(elements_inside(width / 4 - 32, extended, 4, width), 32);
+    }
+
+    #[test]
+    fn shifts_keeps_backing_buffer_alive_for_all_clones_and_bounds_writes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Backing {
+            _storage: Box<[u32]>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut storage = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice();
+        let card = storage.as_mut_ptr();
+        let shifts = Arc::new(Shifts::new(
+            Backing {
+                _storage: storage,
+                dropped: dropped.clone(),
+            },
+            card,
+        ));
+        let region_clone = shifts.clone();
+
+        // Dropping the original owner (e.g. `HostHeap`) leaves the backing alive for `stage::REGION`.
+        drop(shifts);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // In-bounds writes update the mapped dword; unchanged writes are deduplicated; OOB is ignored.
+        write_shift(Some(&region_clone), 5, 12);
+        // SAFETY: `region_clone` keeps `Backing` alive.
+        assert_eq!(unsafe { *card.add(5) }, 12);
+        write_shift(Some(&region_clone), 5, 12);
+        assert_eq!(unsafe { *card.add(5) }, 12);
+        write_shift(Some(&region_clone), 5, 0);
+        assert_eq!(unsafe { *card.add(5) }, 0);
+        write_shift(Some(&region_clone), larp_shader::emit::SLOT_STRIDES_COUNT, 4);
+        write_shift(Some(&region_clone), u32::MAX, 8);
+
+        drop(region_clone);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[test]

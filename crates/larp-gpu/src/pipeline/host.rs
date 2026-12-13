@@ -22,6 +22,24 @@ use crate::host::host;
 #[path = "host/tests.rs"]
 mod tests;
 
+/// Root-descriptor flags for a non-tabled root parameter (`larpcity/larp` #5497):
+/// read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`) use
+/// `DATA_STATIC_WHILE_SET_AT_EXECUTE`, letting drivers cache metadata loads
+/// without volatile coherence overhead; all other descriptors stay `DATA_VOLATILE`.
+fn root_descriptor_flags(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    match kind {
+        D3D12_ROOT_PARAMETER_TYPE_SRV
+            if matches!(slot, larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS) =>
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        }
+        _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+    }
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -861,7 +879,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(kind, slot),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -1998,5 +2016,32 @@ mod host_blend_tests {
         stencil_rw.StencilEnable = true.into();
         stencil_rw.StencilWriteMask = 0xff;
         assert!(depth_stencil_writes(&stencil_rw));
+    }
+
+    #[test]
+    fn root_descriptor_flags_marks_metadata_srvs_static_while_set() {
+        use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES};
+
+        assert_eq!(
+            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_STRIDES),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        );
+        assert_eq!(
+            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_SHIFTS),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        );
+        // Non-metadata SRVs and all CBV/UAV root descriptors stay DATA_VOLATILE.
+        assert_eq!(
+            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        );
+        assert_eq!(
+            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, SLOT_STRIDES),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        );
+        assert_eq!(
+            root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, SLOT_SHIFTS),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        );
     }
 }

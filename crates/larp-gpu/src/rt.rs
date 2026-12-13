@@ -1363,10 +1363,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             }
             None => pool,
         };
+        list.note_rt_read();
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
     list.keep(&ready.empty);
+    list.note_rt_read();
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
 }
@@ -1995,6 +1997,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    list.note_rt_read();
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
@@ -2451,6 +2454,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             unsafe { l7.ResourceBarrier(&[uav_barrier_for(&from_resource)]) };
         }
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList4); both structures live while the list holds them.
+        l.note_rt_write();
         unsafe {
             l.note_own("layer: ray-tracing structure copy (the builder's copy call)");
             l7.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -3697,6 +3701,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list; the post-build buffer is new, in the common state.
         unsafe { l7.ResourceBarrier(&before) };
     }
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {

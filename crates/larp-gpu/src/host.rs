@@ -4237,6 +4237,12 @@ pub(crate) struct HostList {
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
+    /// or `rt::heap_structures`) or acceleration-structure/positions writes
+    /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`]
+    /// (`larpcity/larp` #5507).
+    rt_read: std::sync::atomic::AtomicBool,
+    rt_write: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -6388,6 +6394,10 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether any list in this submission read or wrote host ray-tracing
+    /// acceleration structures / positions pools (`larpcity/larp` #5507).
+    rt_read: bool,
+    rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -6406,6 +6416,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -6526,6 +6538,12 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         if x.fills.iter().any(|k| y.card.contains(k)) {
             s.order = true;
         }
+    }
+    // Order cross-queue ray-tracing structure/positions writes against any RT
+    // read or write on the other queue (non-RT compute still overlaps freely;
+    // `larpcity/larp` #5507).
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+        s.order = true;
     }
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
@@ -8766,6 +8784,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
+                rt_read: std::sync::atomic::AtomicBool::new(false),
+                rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -12332,7 +12352,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects = SentObjects::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -12340,7 +12360,7 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
@@ -13191,6 +13211,8 @@ impl HostList {
         self.mesh_root.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -13207,6 +13229,20 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+    }
+
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -21165,6 +21201,8 @@ pub(crate) mod pix_test_support {
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
+            rt_read: std::sync::atomic::AtomicBool::new(false),
+            rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
@@ -21797,6 +21835,8 @@ mod list7_tests {
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
+            rt_read: std::sync::atomic::AtomicBool::new(false),
+            rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
@@ -21899,6 +21939,116 @@ mod copy_list_retirement_tests {
         assert_eq!(dropped, vec!["lease-c"]);
         assert_eq!(kept, Some(("list-c", Some("list7-c"))));
         assert!(pool.is_empty());
+    }
+}
+
+thread_local! {
+    /// Per-thread scratch set for deduplicating open buffer-object uses across
+    /// the lists of one submission (`larpcity/larp` #2416).
+    static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
+        std::cell::RefCell::new(FastSet::default());
+}
+
+/// Lazily takes the thread-local open-use dedupe set on first insert, returning
+/// its cleared/trimmed capacity to TLS on drop (`larpcity/larp` #2416).
+struct SentObjects(Option<FastSet<usize>>);
+
+impl SentObjects {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn insert(&mut self, id: usize) -> bool {
+        let set = self
+            .0
+            .get_or_insert_with(|| SENT_OBJECTS.with(|cell| std::mem::take(&mut *cell.borrow_mut())));
+        set.insert(id)
+    }
+}
+
+impl Drop for SentObjects {
+    fn drop(&mut self) {
+        if let Some(mut set) = self.0.take() {
+            if std::thread::panicking() {
+                return;
+            }
+            set.reuse();
+            SENT_OBJECTS.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if set.capacity() >= slot.capacity() {
+                    *slot = set;
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod rt_meet_and_sent_objects_tests {
+    use super::*;
+
+    #[test]
+    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt() {
+        let rt_write = Touch { rt_write: true, ..Touch::default() };
+        let rt_read = Touch { rt_read: true, ..Touch::default() };
+        let rt_both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
+        let plain = Touch::default();
+
+        // Write+read, read+write, and write+write must order across queues.
+        assert!(meet(&rt_write, &rt_read).order);
+        assert!(meet(&rt_read, &rt_write).order);
+        assert!(meet(&rt_write, &rt_write).order);
+        assert!(meet(&rt_both, &rt_read).order);
+        assert!(meet(&rt_read, &rt_both).order);
+        assert!(meet(&rt_both, &rt_write).order);
+
+        // Read+read and non-RT submissions overlap freely.
+        assert!(!meet(&rt_read, &rt_read).order);
+        assert!(!meet(&rt_write, &plain).order);
+        assert!(!meet(&plain, &rt_write).order);
+        assert!(!meet(&rt_read, &plain).order);
+        assert!(!meet(&plain, &plain).order);
+    }
+
+    #[test]
+    fn sent_objects_deduplicates_and_reuses_tls_capacity() {
+        // Unused guard never takes or allocates the TLS set.
+        {
+            let empty = SentObjects::new();
+            assert!(empty.0.is_none());
+        }
+
+        // First submission inserts and deduplicates pointers, then returns cleared capacity.
+        {
+            let mut sent = SentObjects::new();
+            assert!(sent.insert(0x1000));
+            assert!(!sent.insert(0x1000));
+            assert!(sent.insert(0x2000));
+            assert!(!sent.insert(0x2000));
+        }
+        let retained_cap = SENT_OBJECTS.with(|cell| {
+            let set = cell.borrow();
+            assert!(set.is_empty(), "returned TLS set must be cleared");
+            set.capacity()
+        });
+        assert!(retained_cap >= 2, "TLS set should retain capacity for reuse");
+
+        // Second submission sees previously inserted keys as fresh again.
+        {
+            let mut sent = SentObjects::new();
+            assert!(sent.insert(0x1000));
+            assert!(!sent.insert(0x1000));
+        }
+
+        // Unwinding skips returning to TLS without poisoning the cell.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut sent = SentObjects::new();
+            assert!(sent.insert(0x3000));
+            panic!("simulated panic while holding SentObjects");
+        }));
+        assert!(panicked.is_err());
+        let mut after = SentObjects::new();
+        assert!(after.insert(0x3000));
     }
 }
 

@@ -114,13 +114,22 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
+/// What a placement gave: the heap, offset, and lifetime guard (`None`: commit
+/// on its own), plus any replaced heap to drop after unlocking `SLABS` so an
+/// `ID3D12Heap` release never blocks other placements (`larpcity/larp` #6276).
+struct Placing<H> {
+    placed: Option<(H, u64, Placed)>,
+    gone: Option<H>,
+}
+
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
+    /// `size` bytes, made by `make` if the last does not hold it; no placement
     /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
-            return None;
+            return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -133,17 +142,19 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            out.placed = Some((n.heap.clone(), at, placed));
+            return out;
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // The last heap is let go here: the copies in it hold it. Its book
+        // goes now (an atomic); the heap is dropped by the caller after unlock.
+        out.gone = self.now.take().map(|n| n.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return out;
         }
-        let heap = make()?;
+        let Some(heap) = make() else { return out };
+        let Some((at, end)) = fit(0, bytes) else { return out };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -154,7 +165,8 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        out.placed = Some((heap, at, placed));
+        out
     }
 }
 
@@ -170,10 +182,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !on() {
         return None;
     }
-    SLABS
+    let p = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, make);
+    // Drop any replaced ID3D12Heap outside SLABS so driver release never stalls placements.
+    drop(p.gone);
+    p.placed
 }
 
 /// `LARP_OWNED_SLAB=0` (or `off`/`false`/`no`): every such copy committed
@@ -256,14 +271,14 @@ mod tests {
             counts: c,
             now: None,
         };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        let a = slabs.place(1, || Some(1)).placed.unwrap();
+        let b = slabs.place(ALIGN + 1, || unreachable!()).placed.unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(slabs.place(LARGEST + 1, || unreachable!()).placed.is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
@@ -288,7 +303,7 @@ mod tests {
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match slabs.place(ALIGN, || Some(n)).placed {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -340,5 +355,51 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn the_heap_let_go_is_handed_back_for_off_lock_drop() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Clone)]
+        struct TrackedHeap {
+            id: u32,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for TrackedHeap {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Relaxed);
+            }
+        }
+
+        let c = counts();
+        let mut slabs = Slabs::<TrackedHeap> { counts: c, now: None };
+        let drops_first = Arc::new(AtomicUsize::new(0));
+        let drops_second = Arc::new(AtomicUsize::new(0));
+
+        let first = slabs.place(LARGEST, || {
+            Some(TrackedHeap { id: 1, drops: drops_first.clone() })
+        });
+        assert!(first.gone.is_none());
+        let mut alive = vec![first.placed.unwrap().2];
+        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
+            let step = slabs.place(LARGEST, || unreachable!());
+            assert!(step.gone.is_none());
+            alive.push(step.placed.unwrap().2);
+        }
+        // Only the slab's own `now.heap` clone remains for heap 1; replacing it must
+        // hand it back in `gone` rather than dropping it inside `Slabs::place`.
+        let drops_before = drops_first.load(Relaxed);
+        let second = slabs.place(LARGEST, || {
+            Some(TrackedHeap { id: 2, drops: drops_second.clone() })
+        });
+        assert_eq!(drops_first.load(Relaxed), drops_before, "replaced heap must not drop under lock");
+        assert_eq!(second.gone.as_ref().map(|h| h.id), Some(1));
+        assert_eq!(second.placed.as_ref().map(|p| (p.0.id, p.1)), Some((2, 0)));
+
+        drop(second.gone);
+        assert_eq!(drops_first.load(Relaxed), drops_before + 1, "replaced heap drops after unlock");
+        drop(alive);
+        drop(second.placed);
     }
 }
