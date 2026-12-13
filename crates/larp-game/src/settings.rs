@@ -110,7 +110,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerator => Some("XeSS on Intel Arc where installed, else DLSS or FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -540,7 +540,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one; XeSS makes up to 4x). Needs DLSS, FSR, XeSS or DittoSR upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -550,9 +550,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: Intel XeSS frame generation (Arc), NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -964,5 +964,15 @@ mod renamed_tests {
             assert_eq!(s.title_only_choice(4.0), None, "{key}");
             assert_eq!(s.title_only_choice(5.0), None, "{key}");
         }
+    }
+
+    #[test]
+    fn frame_generator_setting_offers_dlss_fsr_mvfg_ditto_and_xess() {
+        let fg = SETTINGS.iter().find(|s| s.key == "frame_generator").expect("frame_generator setting");
+        let got: Vec<(&str, f64)> = fg.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            got,
+            vec![("dlss", 1.0), ("fsr", 2.0), ("mvfg", 3.0), ("ditto", 4.0), ("xess", 5.0)]
+        );
     }
 }

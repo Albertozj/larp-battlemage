@@ -195,6 +195,50 @@ static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Candidate folders holding Intel's XeSS DLLs (`LARP_XESS_PATH`,
+/// `<exe_dir>\xess`, `<exe_dir>`). Shared with [`crate::xefg`].
+fn search_dirs_in(
+    env_val: Option<&OsStr>,
+    exe_dir: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path) = env_val.and_then(larp_core::config::env_path_value) {
+        let is_dll_file = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            || is_file(&path);
+        let dir = if is_dll_file {
+            path.parent().map(Path::to_path_buf)
+        } else {
+            Some(path)
+        };
+        if let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            dirs.push(dir);
+        }
+    }
+    if let Some(dir) = exe_dir {
+        let sub = dir.join("xess");
+        if !dirs.contains(&sub) {
+            dirs.push(sub);
+        }
+        let here = dir.to_path_buf();
+        if !dirs.contains(&here) {
+            dirs.push(here);
+        }
+    }
+    dirs
+}
+
+/// Candidate folders holding Intel's XeSS DLLs (`LARP_XESS_PATH`,
+/// `<exe_dir>\xess`, `<exe_dir>`). Shared with [`crate::xefg`].
+pub(crate) fn search_dirs() -> Vec<PathBuf> {
+    let env = std::env::var_os("LARP_XESS_PATH");
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    search_dirs_in(env.as_deref(), exe_dir, Path::is_file)
+}
+
 /// Resolves the `libxess.dll` path from `LARP_XESS_PATH` (file or directory)
 /// or auto-discovers `<exe_dir>\xess\libxess.dll` and `<exe_dir>\libxess.dll`.
 fn resolve_dll_path_in(
@@ -1024,5 +1068,15 @@ mod tests {
         let err = resolve_dll_path_in(None, Some(exe_dir), |_| false).unwrap_err();
         assert!(err.contains("LARP_XESS_PATH unset"), "{err}");
         assert!(err.contains(r"xess\libxess.dll"), "{err}");
+
+        // Shared search dirs for XeSS-FG / XeLL: env dir (or parent of env DLL), <exe_dir>\xess, <exe_dir>.
+        assert_eq!(
+            search_dirs_in(Some(OsStr::new(r"D:\Custom\libxess.dll")), Some(exe_dir), |_| false),
+            vec![PathBuf::from(r"D:\Custom"), exe_dir.join("xess"), exe_dir.to_path_buf()]
+        );
+        assert_eq!(
+            search_dirs_in(Some(OsStr::new(r"D:\Runners\bin\xess")), Some(exe_dir), |_| false),
+            vec![exe_dir.join("xess"), exe_dir.to_path_buf()]
+        );
     }
 }

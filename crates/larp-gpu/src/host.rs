@@ -14994,6 +14994,16 @@ impl HostList {
         self.deferred().held.push(thing);
     }
 
+    /// Drops deferred holds (`kept` / `held`) on a present list whose GPU flight
+    /// has already completed, releasing GPU leases (e.g. the 6-slot hudless ring)
+    /// promptly even when an idle `ahead` slot is not reset immediately.
+    pub(crate) fn clear_held(&self) {
+        let mut deferred = self.deferred();
+        deferred.kept.clear();
+        deferred.kept_ids.clear();
+        deferred.held.clear();
+    }
+
     /// The title's occlusion queries on the list (`crate::query`).
     pub(crate) fn queries(&self) -> &crate::query::OnList {
         &self.queries
@@ -16267,7 +16277,51 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Strictly one swap-chain owner per `Presenter` instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapChainOwner {
+    XeFg,
+    Streamline,
+    FsrProxy,
+    Standard,
+}
+
+/// Single swap-chain owner precedence matrix:
+/// 1. Native Windows Intel with XeSS-FG + XeLL DLLs present and `frame_generator = auto | xess` -> `XeFg`
+/// 2. Else Streamline (NVIDIA) when ready -> `Streamline`
+/// 3. Else Native Windows AMD with opt-in `LARP_FSR_PROXY=1` and SDR `R8G8B8A8_UNORM` -> `FsrProxy`
+/// 4. Else standard DXGI swap chain -> `Standard`
+#[cfg_attr(not(test), allow(dead_code))]
+fn choose_swap_chain_owner(
+    vendor_id: u32,
+    on_wine: bool,
+    asked_generator: u32,
+    xefg_dlls_present: bool,
+    slfg_ready: bool,
+    is_amd: bool,
+    fsr_proxy_env: Option<&str>,
+    format: DXGI_FORMAT,
+) -> SwapChainOwner {
+    let xefg_installed = crate::xefg::supported_for(vendor_id, on_wine) && xefg_dlls_present;
+    if crate::dlssfg::xess_wanted_for(asked_generator, xefg_installed) {
+        return SwapChainOwner::XeFg;
+    }
+    if slfg_ready {
+        return SwapChainOwner::Streamline;
+    }
+    if crate::fsrfg::parse_proxy_setting(fsr_proxy_env, is_amd, on_wine)
+        && format == DXGI_FORMAT_R8G8B8A8_UNORM
+    {
+        return SwapChainOwner::FsrProxy;
+    }
+    SwapChainOwner::Standard
+}
+
 struct Presenter {
+    /// Opt-in AMD FidelityFX proxy swap chain (`LARP_FSR_PROXY=1`).
+    /// Must be declared BEFORE `swap_chain` so `Proxy::drop` drains and
+    /// destroys the FidelityFX context before releasing `IDXGISwapChain3`.
+    fsr_proxy: Option<crate::fsrfg::Proxy>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -16277,8 +16331,102 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Cached legacy-state `[width, height]` `format` hudless scratch texture
+    /// (resting in `D3D12_RESOURCE_STATE_COPY_DEST`) used by `crate::xefg` when
+    /// UI is in separate `over` planes so Enhanced-Barrier `shown.texture` never
+    /// enters `libxess_fg.dll` (Hazard B3).
+    xefg_hudless: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     hwnd: HWND,
     meter: Meter,
+}
+
+impl Presenter {
+    fn xefg_hudless_for(&mut self, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        if let Some((tex, s, f)) = self.xefg_hudless.as_ref()
+            && *s == size
+            && *f == format
+        {
+            return Some(tex.clone());
+        }
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let tex = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        if let Some((old, _, _)) = self.xefg_hudless.replace((tex.clone(), size, format)) {
+            retire(old);
+        }
+        Some(tex)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn swap_chain_owner_precedence_matrix_enforces_single_owner() {
+    let sdr = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let intel = INTEL;
+    let nvidia = 0x10de;
+    let amd = 0x1002;
+
+    // Intel + xess/auto + DLLs -> XeFG.
+    assert_eq!(
+        choose_swap_chain_owner(intel, false, 0, true, false, false, None, sdr),
+        SwapChainOwner::XeFg
+    );
+    assert_eq!(
+        choose_swap_chain_owner(intel, false, 5, true, false, false, None, hdr),
+        SwapChainOwner::XeFg
+    );
+    // Intel + mvfg (3) / fsr (2) -> Standard (bypasses XeFG cleanly for A/B).
+    assert_eq!(
+        choose_swap_chain_owner(intel, false, 3, true, false, false, None, sdr),
+        SwapChainOwner::Standard
+    );
+    assert_eq!(
+        choose_swap_chain_owner(intel, false, 2, true, false, false, None, sdr),
+        SwapChainOwner::Standard
+    );
+    // Intel + xess without DLLs -> Standard.
+    assert_eq!(
+        choose_swap_chain_owner(intel, false, 5, false, false, false, None, sdr),
+        SwapChainOwner::Standard
+    );
+    // NVIDIA -> Streamline (even if XeSS DLLs exist beside larp.exe).
+    assert_eq!(
+        choose_swap_chain_owner(nvidia, false, 0, true, true, false, Some("1"), sdr),
+        SwapChainOwner::Streamline
+    );
+    // AMD default (LARP_FSR_PROXY unset) -> Standard.
+    assert_eq!(
+        choose_swap_chain_owner(amd, false, 0, true, false, true, None, sdr),
+        SwapChainOwner::Standard
+    );
+    // AMD + LARP_FSR_PROXY=1 + SDR -> FsrProxy; HDR -> Standard.
+    assert_eq!(
+        choose_swap_chain_owner(amd, false, 0, true, false, true, Some("1"), sdr),
+        SwapChainOwner::FsrProxy
+    );
+    assert_eq!(
+        choose_swap_chain_owner(amd, false, 0, true, false, true, Some("1"), hdr),
+        SwapChainOwner::Standard
+    );
+    // Wine -> Standard on Intel and AMD even with DLLs / LARP_FSR_PROXY=1.
+    assert_eq!(
+        choose_swap_chain_owner(intel, true, 5, true, false, false, None, sdr),
+        SwapChainOwner::Standard
+    );
+    assert_eq!(
+        choose_swap_chain_owner(amd, true, 0, false, false, true, Some("1"), sdr),
+        SwapChainOwner::Standard
+    );
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -18897,7 +19045,7 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
+        if let Some(p) = presenter.as_mut()
             && !window_alive(p.hwnd)
         {
             tracing::warn!(
@@ -18909,10 +19057,15 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::xefg::before_resize();
+            if let Some(proxy) = p.fsr_proxy.as_mut() {
+                proxy.disable(p.swap_chain.as_raw());
+            }
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
+            crate::xefg::destroy();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -18929,6 +19082,15 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::xefg::before_resize();
+            if let Some(proxy) = p.fsr_proxy.as_mut() {
+                proxy.disable(p.swap_chain.as_raw());
+            }
+            p.xefg_hudless = None;
+            for (list, flown) in &mut p.ahead {
+                list.clear_held();
+                *flown = 0;
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -18961,29 +19123,115 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
+        // Single swap-chain owner: Intel XeFG (`crate::xefg`) or Streamline (`crate::slfg`)
+        // generates at our present; larp's own `dlssfg` stays out while either owns it.
+        let mut xess_fg = crate::xefg::presents();
+        let mut xefg_inputs = if xess_fg { crate::xefg::take_inputs() } else { None };
+        // Hazard B4: if the first active world frame reports different `(depth_inverted,
+        // vectors_jittered, vectors_at_output)` bits than XeFG's initial flags, settle once
+        // before acquiring any back buffer and re-init XeFG cleanly on the existing window.
+        if let Some(want_flags) = xefg_inputs.as_ref().and_then(crate::xefg::needs_reinit) {
+            let old_hwnd = p.hwnd;
+            tracing::info!(
+                made = format_args!("{:#x}", crate::xefg::active_flags()),
+                wanted = format_args!("{:#x}", want_flags),
+                "XeSS frame generation: active input flags differ from initial context; settling once to re-init"
+            );
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::xefg::before_resize();
+            *presenter = None;
+            crate::xefg::prepare_reinit(want_flags);
+            *presenter = match self.presenter_for_hwnd(Some(old_hwnd), width, height, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "swap chain: not made after XeSS-FG flag re-init");
+                    if let Some(inp) = xefg_inputs.take() {
+                        retire((inp.depth, inp.vectors));
+                    }
+                    return None;
+                }
+            };
+            xess_fg = crate::xefg::presents();
+        }
+        if !xess_fg
+            && let Some(inp) = xefg_inputs.take()
+        {
+            retire((inp.depth, inp.vectors));
+        }
+        let p = presenter.as_mut()?;
+        let streamline = !xess_fg && crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && !xess_fg
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+                p.fsr_proxy.as_mut(),
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        if let Some(proxy) = p.fsr_proxy.as_mut() {
+            proxy.disable(p.swap_chain.as_raw());
+        }
+        // Consume any submitted hudless capture on XeFG presents (and register `shown`
+        // in `hudless::SHOWN` so `before_target_draw` captures subsequent world frames).
+        let xefg_hudless_captured = if xess_fg {
+            crate::hudless::presented(&shown.texture)
+        } else {
+            None
+        };
+        let xefg_scratch = if xess_fg && !over.is_empty() {
+            p.xefg_hudless_for([width, height], format)
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                if let Some(inp) = xefg_inputs.take() {
+                    retire((inp.depth, inp.vectors));
+                }
+                if let Some(cap) = xefg_hudless_captured {
+                    retire(cap);
+                }
                 return None;
             };
+            // Release deferred holds on any already-finished present-ahead lists so
+            // 6-slot hudless GPU leases are never pinned by idle slots.
+            let finished = FINISHED.load(Ordering::Acquire);
+            for (list, flown) in &mut p.ahead {
+                if *flown != 0 && *flown <= finished {
+                    list.clear_held();
+                    *flown = 0;
+                }
+            }
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
+            // Bound the present-ahead command list pool (`<= 8` lists) so
+            // `LARP_COMMAND_MEMORY=keep` never grows unboundedly with XeFG/late presents.
+            const MAX_AHEAD_LISTS: usize = 8;
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                    if p.ahead.len() >= MAX_AHEAD_LISTS {
+                        settle_now(WHY_SYNC);
+                        for (list, flown) in &mut p.ahead {
+                            list.clear_held();
+                            *flown = 0;
+                        }
+                        return Some(0);
+                    }
                     let list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push((list, 0));
@@ -19009,6 +19257,82 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(copy.list7(), &read);
+            // Hazard B3: NEVER pass Enhanced-Barrier `shown.texture` into `libxess_fg.dll`.
+            // Tag only a legacy-state layer texture (`hudless::presented` when UI is baked
+            // into `shown`, or our cached legacy-state scratch copy when UI is in `over`).
+            let mut xefg_retire: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+            if xess_fg {
+                if over.is_empty() {
+                    if let Some((hudless_tex, lease)) = xefg_hudless_captured {
+                        let hdesc = hudless_tex.GetDesc();
+                        let hsize = [hdesc.Width as u32, hdesc.Height];
+                        list.ResourceBarrier(&[transition(
+                            &hudless_tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        if let Some(used_inputs) = crate::xefg::tag(
+                            copy,
+                            xefg_inputs.take(),
+                            Some((&hudless_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hsize)),
+                        ) {
+                            xefg_retire.push(Box::new(used_inputs));
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &hudless_tex,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        copy.keep(&hudless_tex);
+                        copy.hold(Box::new(lease.clone()));
+                        xefg_retire.push(Box::new((hudless_tex, lease)));
+                    } else if let Some(used_inputs) = crate::xefg::tag(copy, xefg_inputs.take(), None) {
+                        xefg_retire.push(Box::new(used_inputs));
+                    }
+                } else {
+                    if let Some(captured) = xefg_hudless_captured {
+                        xefg_retire.push(Box::new(captured));
+                    }
+                    if let Some(scratch) = xefg_scratch {
+                        if whole {
+                            list.CopyResource(&scratch, texture);
+                            list.ResourceBarrier(&[transition(
+                                &scratch,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        } else {
+                            list.ResourceBarrier(&[transition(
+                                &scratch,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            )]);
+                            crate::planes::record(self, list, &scratch, [width, height], format, texture, format, false);
+                            list.ResourceBarrier(&[transition(
+                                &scratch,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                        if let Some(used_inputs) = crate::xefg::tag(
+                            copy,
+                            xefg_inputs.take(),
+                            Some((&scratch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [width, height])),
+                        ) {
+                            xefg_retire.push(Box::new(used_inputs));
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &scratch,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        copy.keep(&scratch);
+                        xefg_retire.push(Box::new(scratch));
+                    } else if let Some(used_inputs) = crate::xefg::tag(copy, xefg_inputs.take(), None) {
+                        xefg_retire.push(Box::new(used_inputs));
+                    }
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -19070,11 +19394,15 @@ impl Host {
                 }
                 None => {
                     self.execute(&[copy]);
+                    copy.clear_held();
                     0
                 }
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
+            if !xefg_retire.is_empty() {
+                retire(xefg_retire);
+            }
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
@@ -19085,11 +19413,15 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if streamline {
+                if xess_fg {
+                    crate::xefg::before_present();
+                } else if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
-                if streamline {
+                if xess_fg {
+                    crate::xefg::after_present();
+                } else if streamline {
                     crate::slfg::after_present();
                 }
                 if flown != 0 {
@@ -19110,7 +19442,17 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
+        self.presenter_for_hwnd(None, width, height, format)
+    }
+
+    fn presenter_for_hwnd(
+        &self,
+        reuse_hwnd: Option<HWND>,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<Presenter> {
+        let hwnd = match reuse_hwnd.or_else(title_window) {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
@@ -19191,25 +19533,58 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
+            let graphics_queue = &self.queues[crate::queues::GRAPHICS];
+            let standard = || -> windows::core::Result<IDXGISwapChain3> {
+                factory
+                    .CreateSwapChainForHwnd(graphics_queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()
+            };
+            // Single swap-chain owner invariant:
+            // 1. Native Windows Intel XeSS-FG (`xefg::wanted_at_create() && xefg::installed()`)
+            // 2. Else NVIDIA Streamline (`slfg`)
+            // 3. Else opt-in native Windows AMD FSR proxy (`LARP_FSR_PROXY=1`, SDR only)
+            // 4. Else standard DXGI swap chain.
+            let owner = if crate::xefg::wanted_at_create() && crate::xefg::installed() {
+                SwapChainOwner::XeFg
+            } else if crate::slfg::ready() {
+                SwapChainOwner::Streamline
+            } else if crate::fsrfg::proxy_enabled(self.is_amd(), on_wine())
+                && format == DXGI_FORMAT_R8G8B8A8_UNORM
+            {
+                SwapChainOwner::FsrProxy
+            } else {
+                SwapChainOwner::Standard
+            };
+            let (swap_chain, fsr_proxy) = match owner {
+                SwapChainOwner::XeFg => match crate::xefg::swap_chain(&factory, &self.device, graphics_queue, hwnd, &desc) {
+                    Some(chain) => (chain, None),
+                    None => (standard()?, None),
+                },
+                SwapChainOwner::Streamline => {
+                    let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                        proxy
+                            .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                            .and_then(|s| s.cast::<IDXGISwapChain3>())
+                    });
+                    match proxied {
+                        Some(Ok(swap_chain)) => {
+                            crate::slfg::swap_chain_made(true, None);
+                            (swap_chain, None)
+                        }
+                        Some(Err(e)) => {
+                            crate::slfg::swap_chain_made(false, Some(&e));
+                            (standard()?, None)
+                        }
+                        None => (standard()?, None),
+                    }
                 }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                SwapChainOwner::FsrProxy => {
+                    match crate::fsrfg::Proxy::create(self.is_amd(), &factory, graphics_queue, hwnd, &desc) {
+                        Some((chain, proxy)) => (chain, Some(proxy)),
+                        None => (standard()?, None),
+                    }
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                SwapChainOwner::Standard => (standard()?, None),
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -19220,6 +19595,7 @@ impl Host {
             // parent, which is the one whose association counts.
             let associated = swap_chain
                 .GetParent::<IDXGIFactory1>()
+                .or_else(|_| factory.cast::<IDXGIFactory1>())
                 .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
@@ -19259,12 +19635,14 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                fsr_proxy,
                 swap_chain,
                 width,
                 height,
                 format,
                 copy,
                 ahead: Vec::new(),
+                xefg_hudless: None,
                 hwnd,
                 meter: Meter::new(),
             })

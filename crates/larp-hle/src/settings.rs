@@ -245,15 +245,22 @@ fn output_size_alias(text: &str) -> &str {
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
+/// is; `Some(None)` for `default` (or `auto` / `0` on `frame_generator`),
+/// `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    if value.eq_ignore_ascii_case("default") {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
+        return Some(None);
+    }
+    if s.target == Target::FrameGenerator
+        && (trimmed.eq_ignore_ascii_case("auto") || trimmed == "0")
+    {
         return Some(None);
     }
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
-        output_size_alias(value)
+        output_size_alias(trimmed)
     } else {
-        value
+        trimmed
     };
     if let Some(i) = s
         .choices
@@ -262,7 +269,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
-    let n = value.parse::<f64>().ok()?;
+    let n = trimmed.parse::<f64>().ok()?;
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -300,11 +307,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
-            "0" if s.target == Target::Upscaler => Some(0.0),
+            "0" => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
+            t if s.target == Target::FrameGenerator && t.eq_ignore_ascii_case("auto") => Some(0.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -415,7 +424,7 @@ fn env_values(s: &Setting) -> String {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
         Target::Upscaler => format!("{}, or 0 to 4", names()),
-        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+        Target::FrameGenerator => format!("auto, {}, or 0 to 5", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
@@ -1931,6 +1940,22 @@ mod tests {
             Some(("4".to_owned(), 4.0))
         );
         assert_eq!(
+            own_env(by_key("frame_generator"), "5"),
+            Some(("5".to_owned(), 5.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generator"), "xess"),
+            Some(("xess".to_owned(), 5.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generator"), "auto"),
+            Some(("auto".to_owned(), 0.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generator"), "0"),
+            Some(("0".to_owned(), 0.0))
+        );
+        assert_eq!(
             own_env(by_key("frame_generation"), "6"),
             Some(("6".to_owned(), 5.0))
         );
@@ -1942,6 +1967,36 @@ mod tests {
             own_env(by_key("language"), "auto"),
             Some(("auto".to_owned(), -1.0))
         );
+    }
+
+    #[test]
+    fn frame_generator_settings_parse_auto_xess_and_all_backends() {
+        let fg = SETTINGS.iter().find(|s| s.key == "frame_generator").expect("frame_generator");
+        // `auto`, `0`, and `default` map to `Some(None)` (auto/default selection).
+        for auto in ["auto", "AUTO", " 0 ", "default"] {
+            assert_eq!(parse(fg, auto), Some(None), "auto={auto:?}");
+        }
+        // Explicit backends map to their exact choice indices and numeric values.
+        for (text, num, expected_idx, expected_val) in [
+            ("dlss", "1", 0usize, 1.0f64),
+            ("fsr", "2", 1, 2.0),
+            ("mvfg", "3", 2, 3.0),
+            ("ditto", "4", 3, 4.0),
+            ("xess", "5", 4, 5.0),
+        ] {
+            assert_eq!(parse(fg, text), Some(Some(expected_idx)), "text={text}");
+            assert_eq!(parse(fg, &text.to_ascii_uppercase()), Some(Some(expected_idx)), "upper={text}");
+            assert_eq!(parse(fg, num), Some(Some(expected_idx)), "num={num}");
+            assert_eq!(fg.choices[expected_idx].value, expected_val);
+            assert_eq!(own_env(fg, text), Some((text.to_owned(), expected_val)));
+            assert_eq!(own_env(fg, num), Some((num.to_owned(), expected_val)));
+        }
+        assert_eq!(own_env(fg, "auto"), Some(("auto".to_owned(), 0.0)));
+        assert_eq!(own_env(fg, "0"), Some(("0".to_owned(), 0.0)));
+        assert_eq!(parse(fg, "6"), None);
+        assert_eq!(parse(fg, "unknown"), None);
+        assert_eq!(own_env(fg, "6"), None);
+        assert_eq!(own_env(fg, "unknown"), None);
     }
 
     fn opt_with_title(key: &str, title: f64) -> Opt {

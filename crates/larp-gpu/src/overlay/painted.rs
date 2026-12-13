@@ -97,6 +97,15 @@ pub(super) fn sized(size: super::perf::Size) {
 
 impl Recorder {
     fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
+        self.snapshot_with(now, presents, super::perf::generation())
+    }
+
+    fn snapshot_with(
+        &mut self,
+        now: f64,
+        presents: u64,
+        generation: (u32, &'static str, bool, bool),
+    ) -> Snapshot {
         // Rates over the last paint's while.
         let (presents0, at0, frames) = self.counts;
         let secs = ((now - at0) / 1000.0).max(0.001);
@@ -104,15 +113,16 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, streamline) = super::perf::generation();
+        let (times, _, amd, proxy_presents) = generation;
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
+            // Through XeSS-FG or Streamline our presents are the title's: the generated ones are
+            // presented inside the proxy swap chain (`times` is the actual `framesPresented`).
+            screen_fps: if times > 1 && proxy_presents {
                 title * f64::from(times)
             } else if times > 1 {
                 screen
@@ -247,6 +257,38 @@ mod tests {
         let mut r = recorder_with(200);
         r.minute[0].1 = 90.0;
         assert_eq!(r.snapshot(2000.0, 0).low1_fps, 20.0);
+    }
+
+    #[test]
+    fn xefg_honest_displayed_fps_snapshot_tracks_actual_frames_presented() {
+        let make = || {
+            let mut r = recorder_with(120);
+            // 60 title frames over 1.0 s (1000 ms), 60 title presents.
+            r.counts = (0, 0.0, 60);
+            r
+        };
+
+        // `frames_presented == 1`: XeFG off/paused/error -> no FG badge, screen_fps == title FPS.
+        let gen1 = super::super::perf::generation_from(true, 1, false, 1, None);
+        assert_eq!(gen1, (0, "", false, true));
+        let s1 = make().snapshot_with(1000.0, 60, gen1);
+        assert_eq!(s1.generation, (0, false));
+        assert!((s1.fps - 60.0).abs() < 1e-6);
+        assert!((s1.screen_fps - 60.0).abs() < 1e-6);
+
+        // `frames_presented == 2`: XeFG actually presented 2x -> 120 displayed FPS.
+        let gen2 = super::super::perf::generation_from(true, 2, false, 1, None);
+        assert_eq!(gen2, (2, "XeSS", false, true));
+        let s2 = make().snapshot_with(1000.0, 60, gen2);
+        assert_eq!(s2.generation, (2, false));
+        assert!((s2.screen_fps - 120.0).abs() < 1e-6);
+
+        // `frames_presented == 3`: XeFG actually presented 3x -> 180 displayed FPS.
+        let gen3 = super::super::perf::generation_from(true, 3, false, 1, None);
+        assert_eq!(gen3, (3, "XeSS", false, true));
+        let s3 = make().snapshot_with(1000.0, 60, gen3);
+        assert_eq!(s3.generation, (3, false));
+        assert!((s3.screen_fps - 180.0).abs() < 1e-6);
     }
 
     /// The panel over a grey picture, at several screens' sizes, written where

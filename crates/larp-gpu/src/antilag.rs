@@ -159,14 +159,23 @@ fn wanted() -> bool {
 /// takes its generation gate by, so Anti-Lag yields exactly while a
 /// generated frame is pacing the queue.
 ///
-/// - larp's own NGX/FSR path: a count was taken at a present
+/// - larp's own NGX/FSR/MVFG path: a count was taken at a present
 ///   (`generated_each() != 0`);
 /// - Streamline's DLSS-G: it owns the frame generation and a count is asked
 ///   for (`slfg::live() && dlssfg::asked_count() != 0`), since that backend
-///   generates at each present without a count of ours.
+///   generates at each present without a count of ours;
+/// - Intel XeSS-FG: Intel's swap chain owns presentation with XeLL active
+///   (`xefg::on()`).
+pub(crate) fn fg_enabled_for(dlssfg_generated_each: u32, slfg_active: bool, xefg_on: bool) -> bool {
+    dlssfg_generated_each != 0 || slfg_active || xefg_on
+}
+
 fn fg_enabled() -> bool {
-    crate::dlssfg::generated_each() != 0
-        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+    fg_enabled_for(
+        crate::dlssfg::generated_each(),
+        crate::slfg::live() && crate::dlssfg::asked_count() != 0,
+        crate::xefg::on(),
+    )
 }
 
 /// The driver's interface, or why there is none; looked for at the first
@@ -272,7 +281,7 @@ pub fn tick_start() {
 
 #[cfg(test)]
 mod tests {
-    use super::{set, should_run, wanted};
+    use super::{fg_enabled_for, set, should_run, wanted};
 
     #[test]
     fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
@@ -287,5 +296,12 @@ mod tests {
         assert!(!should_run(false, true));
         assert!(should_run(true, false));
         assert!(!should_run(true, true));
+
+        // Yields to larp's own FG, Streamline DLSS-G, and Intel XeSS-FG (`xefg::on()`).
+        assert!(!fg_enabled_for(0, false, false));
+        assert!(fg_enabled_for(1, false, false));
+        assert!(fg_enabled_for(0, true, false));
+        assert!(fg_enabled_for(0, false, true));
+        assert!(!should_run(true, fg_enabled_for(0, false, true)));
     }
 }

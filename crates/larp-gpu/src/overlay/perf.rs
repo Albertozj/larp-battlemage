@@ -134,23 +134,45 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
-/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
-pub(super) fn generation() -> (u32, &'static str, bool, bool) {
-    if crate::slfg::live() {
-        let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+/// Pure frame-generation readout for the overlay: frames shown for each of the
+/// title's (`0`: off), backend name, whether it is AMD's (one added to each),
+/// and whether a proxy swap chain (`xefg` / `slfg`) presents the generated
+/// frames itself (our `Present()` calls then count only the title's).
+pub(super) fn generation_from(
+    xefg_presents: bool,
+    xefg_shown: u32,
+    slfg_live: bool,
+    slfg_shown: u32,
+    dlssfg: Option<(crate::dlssfg::Generator, u32)>,
+) -> (u32, &'static str, bool, bool) {
+    if xefg_presents {
+        return if xefg_shown > 1 { (xefg_shown, "XeSS", false, true) } else { (0, "", false, true) };
     }
-    match crate::dlssfg::running() {
-        Some(g) => (
-            crate::dlssfg::generated_each() + 1,
+    if slfg_live {
+        return if slfg_shown > 1 { (slfg_shown, "DLSS", false, true) } else { (0, "", false, true) };
+    }
+    match dlssfg {
+        Some((g, each)) => (
+            each + 1,
             g.name(),
             matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
             false,
         ),
         None => (0, "", false, false),
     }
+}
+
+/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
+/// AMD's (one added to each), and whether a proxy swap chain (`xefg` / `slfg`) presents the
+/// generated frames (our presents then count only the title's).
+pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    generation_from(
+        crate::xefg::presents(),
+        crate::xefg::shown_per_frame(),
+        crate::slfg::live(),
+        crate::slfg::shown_per_frame(),
+        crate::dlssfg::running().map(|g| (g, crate::dlssfg::generated_each())),
+    )
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -453,9 +475,9 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
+            let (each, _, _, proxy_presents) = super::generation();
+            let shown = if proxy_presents {
+                // (XeSS-FG / Streamline present generated frames inside their swap chain: title rate times actual shown.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
                 match (self.presents.front(), self.presents.back()) {
