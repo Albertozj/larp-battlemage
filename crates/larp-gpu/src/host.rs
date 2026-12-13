@@ -232,6 +232,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// The 1x1 mid-grey texture for plain 2D shader views waiting for an
+    /// upload or unmade ([`Host::neutral_texture`]), in `NEUTRAL_SHADER_READ`.
+    neutral: OnceLock<ID3D12Resource>,
+    neutral_init: Mutex<()>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -774,7 +778,11 @@ impl Spans {
 }
 
 mod copy_stream;
+mod neutral;
 mod scopes;
+pub(crate) use neutral::{make_neutral_texture, neutral_srv_desc};
+#[cfg(test)]
+pub(crate) use neutral::NEUTRAL_SHADER_READ;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -3925,6 +3933,13 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
+        let neutral = OnceLock::new();
+        match make_neutral_texture(&device, &queue) {
+            Ok(texture) => {
+                let _ = neutral.set(texture);
+            }
+            Err(e) => tracing::warn!(error = %e, "grey stand-in texture not made; null views until a retry"),
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3949,6 +3964,8 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            neutral,
+            neutral_init: Mutex::new(()),
         })
     }
 }
@@ -15812,6 +15829,28 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 }
 
 impl Host {
+    /// The 1x1 mid-grey stand-in texture for plain 2D shader views that are
+    /// unmade or waiting for an upload; made at startup, else retried here.
+    pub(crate) fn neutral_texture(&self) -> Option<&ID3D12Resource> {
+        if let Some(texture) = self.neutral.get() {
+            return Some(texture);
+        }
+        let _guard = self.neutral_init.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(texture) = self.neutral.get() {
+            return Some(texture);
+        }
+        match make_neutral_texture(&self.device, &self.queues[crate::queues::GRAPHICS]) {
+            Ok(texture) => {
+                let _ = self.neutral.set(texture);
+                self.neutral.get()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "grey stand-in texture: retry failed");
+                None
+            }
+        }
+    }
+
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need, counted in `pool`
     /// (`crate::hostmem`).
@@ -18953,6 +18992,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        keep_display_on();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -20745,6 +20785,37 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
         )
     }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
+
+/// Tells Windows the display and the PC are in use for the rest of the run:
+/// input through GameInput or XInput is not input to Windows, so with a
+/// controller alone Windows can turn the display off after its idle timer.
+/// Execution state belongs to the calling thread and ends with it, so a
+/// dedicated parked thread (`larp-awake`) requests it once at the first swap
+/// chain even when the title owns its own window and message loop.
+fn keep_display_on() {
+    const ES_SYSTEM_REQUIRED: u32 = 0x1;
+    const ES_DISPLAY_REQUIRED: u32 = 0x2;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let made = std::thread::Builder::new().name("larp-awake".into()).spawn(|| {
+            // SAFETY: a plain call that sets a state of this thread.
+            let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+            tracing::info!(set = before != 0, "window: Windows keeps the display on for the rest of the run");
+            loop {
+                std::thread::park();
+            }
+        });
+        if made.is_err() {
+            tracing::warn!("window: no thread to keep the display on; Windows keeps its timers");
+        }
+    });
 }
 
 fn pump() {

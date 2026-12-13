@@ -1917,6 +1917,16 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// With pipelines waiting and none made for this long, the title is held for
+/// them no more ([`progress`], [`wait_until_all_made`]). Both waits had no
+/// limit, so anything that keeps a pipeline from being made kept the title at
+/// its menu or loading screen indefinitely with nothing in the log (larp-amd
+/// issues 1140, 1142).
+const HOLD_STUCK: Duration = Duration::from_secs(180);
+
+/// None was made for [`HOLD_STUCK`] with some waiting, and none has been since.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
@@ -1942,10 +1952,19 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    let still_waiting = WAITING.load(Ordering::Relaxed);
+    if still_waiting > 0 {
+        tracing::warn!(
+            still_waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built with pipelines still waiting that are not being made \
+             (said by the progress thread); the title goes on without them"
+        );
+    }
     PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
@@ -1989,6 +2008,8 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
+        let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
@@ -2014,8 +2035,42 @@ fn progress() {
                     }
                 }
             }
+            let finished = FINISHED.load(Ordering::Relaxed);
             let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            if finished != still.0 || waiting == 0 {
+                still = (finished, Instant::now());
+                STUCK.store(false, Ordering::Relaxed);
+            } else if !STUCK.load(Ordering::Relaxed) && still.1.elapsed() >= HOLD_STUCK {
+                let (lanes, first_compiles) = {
+                    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        [q.requested.len(), q.compute_queued.len(), q.queued.len()],
+                        q.compiling.len(),
+                    )
+                };
+                tracing::warn!(
+                    waiting,
+                    s = HOLD_STUCK.as_secs(),
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+                    queued_requested_compute_graphics = ?lanes,
+                    first_compiles_in_flight = first_compiles,
+                    held = HOLD.load(Ordering::Relaxed),
+                    "pipelines: none was made for this long with these still waiting; the title is held for them no \
+                     more (a draw with one of them is left out until it is made)"
+                );
+                STUCK.store(true, Ordering::Relaxed);
+                if HOLD.swap(false, Ordering::Relaxed) {
+                    note_hold_ended();
+                }
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+            }
+            if STUCK.load(Ordering::Relaxed) {
+                continue;
+            }
+            let made = finished.saturating_sub(batch_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
@@ -2113,6 +2168,26 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The wait budget's share for a thread on `frame`, taken whole (given back in
+/// part by [`run_with_frame_budget`]). `spent.0` is the newest frame a wait
+/// began in (`u64::MAX`: none yet): a newer frame begins its budget, the same
+/// frame takes what is left, and an older one gets nothing and leaves the
+/// newest frame's count untouched (larpcity #4270/#4283). Without this
+/// monotonic guard a thread on frame N and one on N + 1 each saw the other's
+/// frame and reset the budget anew.
+fn budget_take_newest(spent: &mut (u64, Duration), budget: Duration, frame: u64) -> Duration {
+    if spent.0 == u64::MAX || frame > spent.0 {
+        *spent = (frame, budget);
+        budget
+    } else if frame == spent.0 {
+        let left = budget.saturating_sub(spent.1);
+        spent.1 += left;
+        left
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
 ///
 /// The frame's budget is one for all threads together: a thread that
@@ -2130,12 +2205,7 @@ fn run_with_frame_budget(
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
+        budget_take_newest(&mut spent, budget, frame)
     };
     if left.is_zero() {
         return;
@@ -2147,7 +2217,7 @@ fn run_with_frame_budget(
     let waited = whole.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
+        // A newer frame that began meanwhile has its own budget.
         if spent.0 == frame {
             spent.1 = spent.1.saturating_sub(left - waited);
         }
@@ -2738,6 +2808,86 @@ fn spawn_worker() -> bool {
     spawn_worker_slot(None)
 }
 
+/// How often a worker checks system commit headroom during the startup hold
+/// when workers are not already waiting.
+const HOLD_COMMIT_EVERY: u64 = 16;
+
+/// Whether a worker beyond the first two waits given `waiting` (already
+/// waiting) and `headroom` bytes left to commit: below 4 GiB to pause, and
+/// once waiting until 6 GiB are available again.
+fn waits_for_commit(waiting: bool, headroom: u64) -> bool {
+    headroom < if waiting {
+        DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+    } else {
+        DRAWN_LOW_COMMIT_HEADROOM_BYTES
+    }
+}
+
+/// Core of [`wait_for_commit`], parameterized for deterministic testing.
+fn wait_for_commit_with(
+    worker: usize,
+    holding: impl Fn() -> bool,
+    mut sample_headroom: impl FnMut() -> Option<u64>,
+    mut sleep: impl FnMut(Duration),
+    asked: &AtomicU64,
+    waiting_flag: &AtomicBool,
+    said_flag: &AtomicBool,
+) -> bool {
+    if worker < 2 || !holding() {
+        return false;
+    }
+    let waiting = waiting_flag.load(Ordering::Relaxed);
+    if !waiting && !asked.fetch_add(1, Ordering::Relaxed).is_multiple_of(HOLD_COMMIT_EVERY) {
+        return false;
+    }
+    let Some(mut left) = sample_headroom() else {
+        return false;
+    };
+    if !waits_for_commit(waiting, left) {
+        return false;
+    }
+    waiting_flag.store(true, Ordering::Relaxed);
+    if !said_flag.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            left_mb = left >> 20,
+            "host pipeline workers: little is left to commit on this PC; all but two wait until {} MiB are left again (a larger pagefile helps)",
+            DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20
+        );
+    }
+    let mut waited = false;
+    while waits_for_commit(true, left) && holding() {
+        waited = true;
+        sleep(Duration::from_millis(100));
+        match sample_headroom() {
+            Some(now) => left = now,
+            None => break,
+        }
+    }
+    waiting_flag.store(false, Ordering::Relaxed);
+    waited
+}
+
+/// While the title is held for its pipelines (the mass build of a first start):
+/// workers past the first two wait BEFORE taking a pipeline from the queue
+/// while little commit headroom remains. Waiting with a pipeline already popped
+/// deadlocked the startup hold on low-memory PCs because workers 0 and 1
+/// drained the queue while the parked workers still held their popped pipelines
+/// in `WAITING` (larp-amd issues 1140, 1142).
+fn wait_for_commit(worker: usize) {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static COMMIT_WAITING: AtomicBool = AtomicBool::new(false);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let _ = wait_for_commit_with(
+        worker,
+        holding_input,
+        || SystemCommit::sample().map(|c| c.headroom()),
+        std::thread::sleep,
+        &ASKED,
+        &COMMIT_WAITING,
+        &SAID,
+    );
+}
+
 fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
@@ -2757,6 +2907,9 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         };
         let mut raised: Option<bool> = None;
         loop {
+            // Wait for commit headroom BEFORE taking a pipeline from the queue
+            // so parked workers never pin an in-flight pipeline ([`wait_for_commit`]).
+            wait_for_commit(slot);
             if let Some((i, steady)) = hold_role
                 && leaves(i, steady, holding_input())
             {
@@ -4609,6 +4762,120 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn budget_take_newest_guards_monotonic_frame_and_prevents_older_frame_reset() {
+        let budget = Duration::from_millis(8);
+        let mut spent = (u64::MAX, Duration::ZERO);
+
+        // First wait on frame 10 takes the full budget.
+        assert_eq!(budget_take_newest(&mut spent, budget, 10), budget);
+        assert_eq!(spent, (10, budget));
+
+        // Frame 11 starts a fresh budget and advances the newest frame.
+        assert_eq!(budget_take_newest(&mut spent, budget, 11), budget);
+        assert_eq!(spent, (11, budget));
+
+        // A trailing thread still on frame 10 gets zero and must NOT reset frame 11's budget.
+        assert_eq!(budget_take_newest(&mut spent, budget, 10), Duration::ZERO);
+        assert_eq!(spent, (11, budget));
+
+        // A second thread on frame 11 still sees frame 11's budget exhausted.
+        assert_eq!(budget_take_newest(&mut spent, budget, 11), Duration::ZERO);
+        assert_eq!(spent, (11, budget));
+
+        // Partial refund on frame 11 is returned only to frame 11, not stolen by frame 10.
+        spent.1 = Duration::from_millis(3);
+        assert_eq!(budget_take_newest(&mut spent, budget, 10), Duration::ZERO);
+        assert_eq!(spent, (11, Duration::from_millis(3)));
+        assert_eq!(budget_take_newest(&mut spent, budget, 11), Duration::from_millis(5));
+        assert_eq!(spent, (11, budget));
+
+        // Frame 12 begins a new budget cleanly.
+        assert_eq!(budget_take_newest(&mut spent, budget, 12), budget);
+        assert_eq!(spent, (12, budget));
+    }
+
+    #[test]
+    fn run_with_frame_budget_does_not_let_older_frame_reset_newer_frame() {
+        let spent_lock = Mutex::new((u64::MAX, Duration::ZERO));
+        let budget = Duration::from_millis(10);
+
+        // Frame 100 begins and keeps 6 ms spent (4 ms unused).
+        run_with_frame_budget(&spent_lock, budget, 100, |_left| {});
+        {
+            let mut spent = spent_lock.lock().unwrap();
+            spent.1 = budget; // simulate frame 100 fully consumed
+        }
+
+        // Trailing frame 99 must not invoke `f` and must leave frame 100 exhausted.
+        let mut ran_old = false;
+        run_with_frame_budget(&spent_lock, budget, 99, |_| {
+            ran_old = true;
+        });
+        assert!(!ran_old, "older frame must get zero budget");
+        assert_eq!(*spent_lock.lock().unwrap(), (100, budget));
+
+        // Another caller on frame 100 still sees zero budget.
+        let mut ran_same = false;
+        run_with_frame_budget(&spent_lock, budget, 100, |_| {
+            ran_same = true;
+        });
+        assert!(!ran_same, "frame 100 budget must remain exhausted after older frame check");
+    }
+
+    #[test]
+    fn low_commit_waits_before_taking_pipeline_so_first_two_workers_drain_queue() {
+        let low = DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1;
+        let mid = DRAWN_LOW_COMMIT_HEADROOM_BYTES + (512 << 20);
+        let enough = DRAWN_RESUME_COMMIT_HEADROOM_BYTES;
+
+        // Hysteresis check: below 4 GiB starts waiting; while waiting, stays paused until 6 GiB.
+        assert!(waits_for_commit(false, low));
+        assert!(!waits_for_commit(false, mid));
+        assert!(waits_for_commit(true, mid));
+        assert!(!waits_for_commit(true, enough));
+
+        // Simulate low commit during startup hold: worker 2 waits BEFORE popping,
+        // so workers 0 and 1 can take and finish the entire queue and end the hold
+        // without worker 2 pinning an in-flight pipeline.
+        let hold = AtomicBool::new(true);
+        let asked = AtomicU64::new(0);
+        let waiting = AtomicBool::new(false);
+        let said = AtomicBool::new(false);
+
+        let mut queue = Queue::new();
+        let p0 = pending("pixel", "low-commit-0");
+        let p1 = pending("pixel", "low-commit-1");
+        assert_eq!(queue.push(&p0, QUEUED), Some(true));
+        assert_eq!(queue.push(&p1, QUEUED), Some(true));
+
+        let mut sleeps = 0u32;
+        let waited = wait_for_commit_with(
+            2,
+            || hold.load(Ordering::Relaxed),
+            || Some(low),
+            |_| {
+                sleeps += 1;
+                // While worker 2 sleeps before popping, workers 0 and 1 still have
+                // all queued pipelines available and drain them completely.
+                if sleeps == 1 {
+                    assert!(!wait_for_commit_with(0, || hold.load(Ordering::Relaxed), || Some(low), |_| {}, &asked, &waiting, &said));
+                    assert!(!wait_for_commit_with(1, || hold.load(Ordering::Relaxed), || Some(low), |_| {}, &asked, &waiting, &said));
+                    assert!(queue.pop(0).is_some(), "worker 0 must see p0 unpinned");
+                    assert!(queue.pop(1).is_some(), "worker 1 must see p1 unpinned");
+                    assert!(queue.pop(0).is_none(), "queue fully drained by workers 0 and 1");
+                    hold.store(false, Ordering::Relaxed);
+                }
+            },
+            &asked,
+            &waiting,
+            &said,
+        );
+        assert!(waited, "worker 2 must wait while commit headroom is low");
+        assert_eq!(sleeps, 1, "worker 2 wakes as soon as the hold ends");
+        assert!(!waiting.load(Ordering::Relaxed), "waiting flag clears after wait ends");
     }
 }
 

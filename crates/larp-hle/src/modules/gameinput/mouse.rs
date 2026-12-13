@@ -62,15 +62,50 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
-/// The fewest counts one raw mouse packet moves for the mouse to count as
-/// used (`super::last_input`): a nudged desk does not switch the prompts.
+/// The mouse's motion as a use of the mouse, for the prompts that follow the
+/// device used last: [`PROMPT_MOTION_COUNTS`] raw counts within
+/// [`PROMPT_MOTION_WINDOW`]. Every raw report (or a tiny bump/sensor jitter)
+/// at rest must not steal prompts from a controller in use (larp-amd issue
+/// 1108).
 #[cfg(any(windows, test))]
-const DELIBERATE_MOTION_COUNTS: i32 = 4;
+struct PromptMotion {
+    /// When the counts began to add up.
+    since: Option<Instant>,
+    counts: u32,
+}
 
-/// Whether one raw packet of `dx`, `dy` counts as the player using the mouse.
 #[cfg(any(windows, test))]
-fn deliberate_motion(dx: i32, dy: i32) -> bool {
-    dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
+const PROMPT_MOTION_COUNTS: u32 = 48;
+#[cfg(any(windows, test))]
+const PROMPT_MOTION_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(windows)]
+static PROMPT_MOTION: Mutex<PromptMotion> = Mutex::new(PromptMotion { since: None, counts: 0 });
+
+#[cfg(any(windows, test))]
+impl PromptMotion {
+    /// A raw report of `dx`, `dy` counts at `now`: whether the mouse was used.
+    fn moved(&mut self, dx: i32, dy: i32, now: Instant) -> bool {
+        let step = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+        if step == 0 {
+            return false;
+        }
+        match self.since {
+            Some(since) if now.duration_since(since) <= PROMPT_MOTION_WINDOW => {
+                self.counts = self.counts.saturating_add(step);
+            }
+            _ => {
+                self.since = Some(now);
+                self.counts = step;
+            }
+        }
+        if self.counts < PROMPT_MOTION_COUNTS {
+            return false;
+        }
+        self.since = None;
+        self.counts = 0;
+        true
+    }
 }
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -2954,7 +2989,11 @@ pub fn handle_window_message(
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
-                if deliberate_motion(dx, dy) {
+                if PROMPT_MOTION
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .moved(dx, dy, Instant::now())
+                {
                     super::note_input(super::LastInput::KeyboardMouse);
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
@@ -4156,13 +4195,28 @@ mod tests {
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
     }
 
+    /// A mouse at rest that reports zero or occasional jitter counts is not a
+    /// mouse in use; sustained real motion past the threshold is (larp-amd
+    /// issue 1108).
     #[test]
-    fn only_a_deliberate_mouse_movement_counts_as_using_the_mouse() {
-        assert!(!deliberate_motion(0, 0));
-        assert!(!deliberate_motion(1, -2));
-        assert!(deliberate_motion(-4, 0));
-        assert!(deliberate_motion(2, 2));
-        assert!(deliberate_motion(i32::MIN, i32::MIN));
+    fn the_prompts_take_the_mouse_for_used_only_when_it_moves() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut m = PromptMotion { since: None, counts: 0 };
+        // Stationary zero reports never trigger.
+        assert!(!m.moved(0, 0, at(0)));
+        assert!(!m.moved(0, 0, at(5)));
+        // Sensor jitter: 1 count every 100 ms for ten seconds never reaches 48 in a 250 ms window.
+        assert!((0..100).all(|i| !m.moved(1, 0, at(10 + i * 100))));
+        // A small single desk bump stays below the threshold.
+        assert!(!m.moved(4, -2, at(15_000)));
+        // A real sweep: 8 counts a millisecond reaches 48 on the 6th packet (index 5).
+        let mut m = PromptMotion { since: None, counts: 0 };
+        assert_eq!((0..10).position(|i| m.moved(6, -2, at(20_000 + i))), Some(5));
+        // After triggering, accumulation resets and a tiny follow-up report does not re-trigger.
+        assert!(!m.moved(1, 1, at(20_010)));
+        // Extreme i32::MIN deltas saturate cleanly without overflow.
+        assert!(m.moved(i32::MIN, i32::MIN, at(20_020)));
     }
 
     #[test]
