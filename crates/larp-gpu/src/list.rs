@@ -1977,6 +1977,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if let Some(layout) = dst_bracket {
             let [to_b, back_b] =
                 crate::barriers::around_copy(&dst_copy, layout, crate::barriers::ACCESS_COPY_DEST);
+            list.note_barrier_none(
+                &dst_copy,
+                to_b.sync[0] == crate::barriers::SYNC_NONE,
+                back_b.sync[1] == crate::barriers::SYNC_NONE,
+            );
             to_barriers.push(to_b);
             back_barriers.push(back_b);
             #[cfg(feature = "diagnostics")]
@@ -1985,6 +1990,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if let Some(layout) = src_bracket {
             let [to_b, back_b] =
                 crate::barriers::around_copy(&src_copy, layout, crate::barriers::ACCESS_COPY_SOURCE);
+            list.note_barrier_none(
+                &src_copy,
+                to_b.sync[0] == crate::barriers::SYNC_NONE,
+                back_b.sync[1] == crate::barriers::SYNC_NONE,
+            );
             to_barriers.push(to_b);
             back_barriers.push(back_b);
             #[cfg(feature = "diagnostics")]
