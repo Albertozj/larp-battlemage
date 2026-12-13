@@ -45,7 +45,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        flags: u32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -64,6 +70,9 @@ unsafe extern "C" {
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+
+const INFO_CACHE: u32 = 1;
+const NARROW_SEARCH: u32 = 2;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +94,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    let flags = INFO_CACHE | NARROW_SEARCH;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, flags, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -188,4 +198,111 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::BLOCK;
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
+        fn larp_d3d12ma_pool_for(target: i32, on_small: i32, size: u64) -> i32;
+        fn larp_d3d12ma_block_for_pool(block: u64, pool: i32) -> u64;
+    }
+
+    #[test]
+    fn pool_for_routes_all_five_tiers() {
+        const MIB: u64 = 1 << 20;
+        // SAFETY: pure C helper taking scalar values.
+        unsafe {
+            // Render/depth targets always route to pool 1.
+            assert_eq!(larp_d3d12ma_pool_for(1, 0, 4 << 10), 1);
+            assert_eq!(larp_d3d12ma_pool_for(1, 1, 64 << 10), 1);
+            assert_eq!(larp_d3d12ma_pool_for(1, 0, 21 * MIB), 1);
+
+            // 4 KiB-aligned non-RT small textures route to pool 2.
+            assert_eq!(larp_d3d12ma_pool_for(0, 1, 4 << 10), 2);
+            assert_eq!(larp_d3d12ma_pool_for(0, 1, 64 << 10), 2);
+            assert_eq!(larp_d3d12ma_pool_for(0, 1, 128 << 10), 2);
+
+            // Medium non-RT (<= 1 MiB) routes to pool 0.
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 64 << 10), 0);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, MIB), 0);
+
+            // Large non-RT (1..4 MiB) routes to pool 3.
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, MIB + 1), 3);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 2 * MIB), 3);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 4 * MIB), 3);
+
+            // Xlarge non-RT (> 4 MiB, including ~21 MiB 4K BC7 mip chains) routes to pool 4.
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 4 * MIB + 1), 4);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, 21 * MIB), 4);
+            assert_eq!(larp_d3d12ma_pool_for(0, 0, BLOCK), 4);
+        }
+    }
+
+    #[test]
+    fn block_for_pool_matches_64mib_sizes() {
+        const MIB: u64 = 1 << 20;
+        let expected = [32 * MIB, 64 * MIB, 16 * MIB, 32 * MIB, 64 * MIB];
+        // SAFETY: pure C helper taking scalar values.
+        let actual: [u64; 5] =
+            std::array::from_fn(|pool| unsafe { larp_d3d12ma_block_for_pool(BLOCK, pool as i32) });
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn info_key_equal_checks_every_desc_field() {
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 1024,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let same = base;
+        // SAFETY: both pointers reference initialized D3D12_RESOURCE_DESC values.
+        assert_eq!(unsafe { larp_d3d12ma_info_key_equal(&base, &same) }, 1);
+
+        let variants: [(&str, D3D12_RESOURCE_DESC); 11] = [
+            ("Dimension", D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..base }),
+            ("Alignment", D3D12_RESOURCE_DESC { Alignment: 4096, ..base }),
+            ("Width", D3D12_RESOURCE_DESC { Width: 2048, ..base }),
+            ("Height", D3D12_RESOURCE_DESC { Height: 1024, ..base }),
+            ("DepthOrArraySize", D3D12_RESOURCE_DESC { DepthOrArraySize: 6, ..base }),
+            ("MipLevels", D3D12_RESOURCE_DESC { MipLevels: 1, ..base }),
+            ("Format", D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..base }),
+            (
+                "SampleDesc.Count",
+                D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..base },
+            ),
+            (
+                "SampleDesc.Quality",
+                D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 1 }, ..base },
+            ),
+            ("Layout", D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..base }),
+            ("Flags", D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..base }),
+        ];
+
+        for (field, other) in variants {
+            // SAFETY: both pointers reference initialized D3D12_RESOURCE_DESC values.
+            assert_eq!(
+                unsafe { larp_d3d12ma_info_key_equal(&base, &other) },
+                0,
+                "expected InfoKey mismatch when {field} differs"
+            );
+        }
+    }
 }
