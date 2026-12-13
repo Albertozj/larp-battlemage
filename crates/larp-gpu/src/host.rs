@@ -4200,6 +4200,13 @@ pub(crate) struct HostList {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// Barrier `(copy, sub, layout)` entries carried over from earlier cut parts
+    /// of the same title command list (`HostList::carry_entries_to`), in
+    /// recording order. Kept strictly separate from `entries` so submission-time
+    /// `layouts_submitted`, `foldable_after_steps`, and per-part queries
+    /// (`layout_after`, `collect_entries_for`, `whole_layout_entry`) observe
+    /// only this host list's own barriers.
+    prior_entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -8828,6 +8835,7 @@ impl Host {
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                prior_entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -13289,6 +13297,7 @@ impl HostList {
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.prior_entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -13474,11 +13483,34 @@ impl HostList {
         }
     }
 
+    /// Carries all barrier layout entries recorded earlier in this title
+    /// command list (`self.prior_entries`, then `self.entries`) into
+    /// `next.prior_entries` when a title list is cut onto a fresh host list.
+    /// Locks each mutex sequentially (never holding two list locks at once) and
+    /// leaves `next.entries` strictly for `next`'s own barriers.
+    pub(crate) fn carry_entries_to(&self, next: &HostList) {
+        let mut carried = Vec::new();
+        {
+            let prior = self.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
+            carried.extend(prior.iter().cloned());
+        }
+        {
+            let own = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            carried.extend(own.iter().cloned());
+        }
+        if !carried.is_empty() {
+            next.prior_entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(carried);
+        }
+    }
+
     /// The host layout `copy` is in at this point of the list's recording:
     /// the layouts the lists submitted so far left it in
-    /// ([`crate::resource::HostTexture::layouts`]) with this list's own
-    /// barrier entries of it applied in order. Only a texture of one
-    /// subresource (a presented frame's): `None` for any other.
+    /// ([`crate::resource::HostTexture::layouts`]) with this title list's
+    /// barrier entries (`prior_entries` + `entries`) applied in order. Only a
+    /// texture of one subresource (a presented frame's): `None` for any other.
     pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         if copy.shape() != [1, 1, 1] {
             return None;
@@ -13487,14 +13519,66 @@ impl HostList {
     }
 
     /// The host layout of flattened subresource `subresource` of `copy` at
-    /// this point of the list's recording: the submitted layout with this
-    /// list's own barrier entries covering `subresource` applied in order.
+    /// this point of the list's recording: the submitted layout with earlier
+    /// cut parts' `prior_entries` followed by this part's own `entries`
+    /// covering `subresource` applied in order.
     pub(crate) fn layout_of_now(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         subresource: u32,
     ) -> Option<u32> {
-        self.layout_after(copy, subresource, copy.layout_of(subresource)?)
+        let initial = copy.layout_of(subresource)?;
+        let after_prior = {
+            let prior = self.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
+            if prior.is_empty() {
+                initial
+            } else {
+                let relevant = prior.iter().filter_map(|(held, sub, stated)| {
+                    std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+                });
+                crate::barriers::resolve_subresource_layout(
+                    copy.shape(),
+                    initial,
+                    relevant,
+                    subresource,
+                )?
+            }
+        };
+        self.layout_after(copy, subresource, after_prior)
+    }
+
+    /// The most recent host layout stated for flattened subresource
+    /// `subresource` of `copy` within this title command list (`prior_entries`
+    /// from earlier cut parts followed by this part's own `entries`), or `None`
+    /// if no barrier in this title list covered `subresource`.
+    pub(crate) fn in_list_layout_of(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let shape = copy.shape();
+        let mut layout = None;
+        {
+            let prior = self.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (held, sub, stated) in prior.iter() {
+                if std::sync::Arc::ptr_eq(held, copy)
+                    && crate::barriers::subresource_in_range(shape, *sub, subresource)
+                {
+                    layout = Some(*stated);
+                }
+            }
+        }
+        {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (held, sub, stated) in entries.iter() {
+                if std::sync::Arc::ptr_eq(held, copy)
+                    && crate::barriers::subresource_in_range(shape, *sub, subresource)
+                {
+                    layout = Some(*stated);
+                }
+            }
+        }
+        layout
     }
 
     /// The host layout of flattened subresource `subresource` of `copy`
@@ -13555,13 +13639,23 @@ impl HostList {
 
     /// Per-subresource host layouts of `copy` inside a title command list, for
     /// bracketing an in-list layer copy read while keeping `LAYOUT_SHADER_RESOURCE`
-    /// intact (`larpcity/larp` #5502).
+    /// intact (`larpcity/larp` #5502). Includes carried `prior_entries` from
+    /// earlier cut parts followed by this part's own `entries`.
     pub(crate) fn layouts_for_read_copy(
         &self,
         copy: &crate::resource::HostTexture,
         fallback_layout: u32,
     ) -> Vec<([u32; 6], u32)> {
         let mut in_list = Vec::new();
+        {
+            let prior = self.prior_entries.lock().unwrap_or_else(|e| e.into_inner());
+            in_list.extend(
+                prior
+                    .iter()
+                    .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                    .map(|(_, sub, stated)| (*sub, *stated)),
+            );
+        }
         self.collect_entries_for(copy, &mut in_list);
         layouts_from_in_list(copy, &in_list, fallback_layout)
     }
@@ -21358,6 +21452,7 @@ pub(crate) mod pix_test_support {
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
+            prior_entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -21650,6 +21745,116 @@ mod amd_adapter_tests {
                 ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ],
+        );
+    }
+
+    #[test]
+    fn carry_entries_to_propagates_across_cuts_without_polluting_own_entries() {
+        use super::pix_test_support::mock_host_list;
+        use crate::barriers::{
+            ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
+            LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, Texture, WHOLE,
+        };
+        use crate::resource::HostTexture;
+        const LAYOUT_RENDER_TARGET: u32 = 2;
+
+        fn barrier_to(copy: &HostTexture, sub: [u32; 6], before: u32, after: u32) -> Texture {
+            let [mut b, _] = crate::barriers::around(&copy.texture, sub, before, ACCESS_COPY_SOURCE);
+            b.layout = [before, after];
+            b
+        }
+
+        // 2 mips x 1 slice x 1 plane = 2 subresources; submitted layout is non-read RENDER_TARGET.
+        let copy = HostTexture::mock_for_test([2, 1, 1], LAYOUT_RENDER_TARGET);
+        let untouched = HostTexture::mock_for_test([1, 1, 1], LAYOUT_RENDER_TARGET);
+
+        // Part 0 transitions whole `copy` to SHADER_RESOURCE.
+        let (part0, _log0) = mock_host_list();
+        part0.stated(&copy, &barrier_to(&copy, WHOLE, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE), false, false);
+
+        // Cut part0 -> part1: part1 transitions subresource 1 to UNORDERED_ACCESS.
+        let (mut part1, _log1) = mock_host_list();
+        part1.title = true;
+        part1.set_work(0);
+        part0.carry_entries_to(&part1);
+
+        // `part1` has no own entries yet: foldable_after_steps and entries-only
+        // queries remain unaffected, while layout_of_now / layouts_for_read_copy
+        // / in_list_layout_of see part0's carried SHADER_RESOURCE.
+        assert!(part1.foldable_after_steps());
+        assert_eq!(part1.whole_layout_entry(&copy), None);
+        let mut own_only = Vec::new();
+        part1.collect_entries_for(&copy, &mut own_only);
+        assert!(own_only.is_empty());
+        assert_eq!(part1.layout_after(&copy, 0, LAYOUT_COMMON), Some(LAYOUT_COMMON));
+
+        assert_eq!(part1.layout_of_now(&copy, 0), Some(LAYOUT_SHADER_RESOURCE));
+        assert_eq!(part1.layout_of_now(&copy, 1), Some(LAYOUT_SHADER_RESOURCE));
+        assert_eq!(part1.in_list_layout_of(&copy, 0), Some(LAYOUT_SHADER_RESOURCE));
+        assert_eq!(
+            part1.layouts_for_read_copy(&copy, LAYOUT_COMMON),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]
+        );
+        // Untouched texture with stale non-read submitted layout still falls
+        // back to `fallback_layout` (preserving `is_read_layout` guard).
+        assert_eq!(part1.in_list_layout_of(&untouched, 0), None);
+        assert_eq!(
+            part1.layouts_for_read_copy(&untouched, LAYOUT_SHADER_RESOURCE),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]
+        );
+
+        // Now part1 records its own barrier on subresource 1 -> UNORDERED_ACCESS,
+        // then cuts to part2.
+        part1.stated(
+            &copy,
+            &barrier_to(&copy, [1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS),
+            true,
+            false,
+        );
+        let (mut part2, _log2) = mock_host_list();
+        part2.title = true;
+        part2.set_work(0);
+        part1.carry_entries_to(&part2);
+
+        // part2 sees part0's WHOLE SHADER_RESOURCE then part1's sub 1 UAV,
+        // while keeping part2.entries strictly empty (foldable).
+        assert!(part2.foldable_after_steps());
+        assert_eq!(part2.whole_layout_entry(&copy), None);
+        assert_eq!(part2.layout_of_now(&copy, 0), Some(LAYOUT_SHADER_RESOURCE));
+        assert_eq!(part2.layout_of_now(&copy, 1), Some(LAYOUT_UNORDERED_ACCESS));
+        assert_eq!(
+            part2.layouts_for_read_copy(&copy, LAYOUT_COMMON),
+            vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_UNORDERED_ACCESS),
+            ]
+        );
+
+        // Recording a barrier in part2 overrides carried prior_entries.
+        part2.stated(
+            &copy,
+            &barrier_to(&copy, [0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE),
+            false,
+            false,
+        );
+        assert_eq!(part2.layout_of_now(&copy, 0), Some(LAYOUT_COPY_SOURCE));
+        assert_eq!(part2.layout_of_now(&copy, 1), Some(LAYOUT_UNORDERED_ACCESS));
+        assert_eq!(
+            part2.layouts_for_read_copy(&copy, LAYOUT_COPY_DEST),
+            vec![
+                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+                ([1, 0, 0, 0, 0, 0], LAYOUT_UNORDERED_ACCESS),
+            ]
+        );
+
+        // `clear()` wipes both `entries` and `prior_entries`.
+        part2.clear();
+        assert_eq!(part2.in_list_layout_of(&copy, 0), None);
+        assert_eq!(part2.in_list_layout_of(&copy, 1), None);
+        assert_eq!(part2.layout_of_now(&copy, 0), Some(LAYOUT_RENDER_TARGET));
+        assert_eq!(
+            part2.layouts_for_read_copy(&copy, LAYOUT_SHADER_RESOURCE),
+            vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]
         );
     }
 }
@@ -22068,6 +22273,7 @@ mod list7_tests {
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
+            prior_entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),

@@ -135,11 +135,11 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
-const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
+pub(crate) const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
@@ -148,7 +148,7 @@ const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
-const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
+pub(crate) const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
 const LAYOUT_DISPLAYED: u32 = 31;
@@ -727,8 +727,9 @@ fn copy_bracket_layout_sync_access(layout: u32, generic_read_fallback: bool) -> 
     }
 }
 
-fn around_copy_raw(
+fn around_copy_sub_raw(
     resource: *mut core::ffi::c_void,
+    sub: [u32; 6],
     layout: u32,
     access: u32,
     generic_read_fallback: bool,
@@ -736,7 +737,7 @@ fn around_copy_raw(
     let to = match access {
         ACCESS_COPY_DEST => LAYOUT_COPY_DEST,
         ACCESS_COPY_SOURCE => LAYOUT_COPY_SOURCE,
-        _ => unreachable!("around_copy_raw expects ACCESS_COPY_DEST or ACCESS_COPY_SOURCE"),
+        _ => unreachable!("around_copy_sub_raw expects ACCESS_COPY_DEST or ACCESS_COPY_SOURCE"),
     };
     let (sync, held) = copy_bracket_layout_sync_access(layout, generic_read_fallback);
     [
@@ -745,7 +746,7 @@ fn around_copy_raw(
             access: [held, access],
             layout: [layout, to],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
         Texture {
@@ -753,10 +754,37 @@ fn around_copy_raw(
             access: [access, held],
             layout: [to, layout],
             resource,
-            sub: WHOLE,
+            sub,
             flags: 0,
         },
     ]
+}
+
+#[cfg(test)]
+fn around_copy_raw(
+    resource: *mut core::ffi::c_void,
+    layout: u32,
+    access: u32,
+    generic_read_fallback: bool,
+) -> [Texture; 2] {
+    around_copy_sub_raw(resource, WHOLE, layout, access, generic_read_fallback)
+}
+
+/// Two symmetric Enhanced Barriers bracketing `sub` of `texture` from
+/// `layout` into `LAYOUT_COPY_DEST` / `LAYOUT_COPY_SOURCE` and back, using
+/// narrow `(Sync, Access)` compatible with `layout`.
+pub(crate) fn around_copy_sub(
+    texture: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    layout: u32,
+    access: u32,
+) -> [Texture; 2] {
+    let fb = if matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
+        generic_read_needs_fallback(texture)
+    } else {
+        false
+    };
+    around_copy_sub_raw(texture.texture.as_raw(), sub, layout, access, fb)
 }
 
 /// Two symmetric Enhanced Barriers bracketing `WHOLE` of `texture` from
@@ -766,12 +794,7 @@ pub(crate) fn around_copy(
     layout: u32,
     access: u32,
 ) -> [Texture; 2] {
-    let fb = if matches!(layout, LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
-        generic_read_needs_fallback(texture)
-    } else {
-        false
-    };
-    around_copy_raw(texture.texture.as_raw(), layout, access, fb)
+    around_copy_sub(texture, WHOLE, layout, access)
 }
 
 /// Diagnostics (the pass recorder's and the capture's copies inside a
@@ -1497,7 +1520,7 @@ impl Wait {
             Wait::RtAfter => Global {
                 sync: [
                     SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COMPUTE_SHADING | SYNC_COPY,
-                    SYNC_ALL,
+                    SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COPY,
                 ],
                 access: [
                     ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
@@ -2710,7 +2733,7 @@ mod tests {
             Global {
                 sync: [
                     SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COMPUTE_SHADING | SYNC_COPY,
-                    SYNC_ALL,
+                    SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_RTAS_POSTBUILD | SYNC_COPY,
                 ],
                 access: [
                     ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
@@ -2723,6 +2746,8 @@ mod tests {
                 ],
             }
         );
+        assert_eq!(Wait::RtAfter.global().sync[1] & SYNC_ALL, 0);
+        assert!(Wait::RtAfter.global().global_takes());
 
         let rt_waits = [
             Wait::RtBeforeBuild,
@@ -3053,6 +3078,23 @@ mod tests {
         assert_eq!(to_read.access, [ACCESS_DEPTH_STENCIL_READ, ACCESS_COPY_DEST]);
         assert_eq!(back_read.sync, [SYNC_COPY, SYNC_DEPTH_STENCIL]);
         assert_eq!(back_read.access, [ACCESS_COPY_DEST, ACCESS_DEPTH_STENCIL_READ]);
+
+        let sub = [3, 0, 0, 0, 0, 0];
+        let [to_srv, back_srv] = around_copy_sub_raw(
+            core::ptr::null_mut(),
+            sub,
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_COPY_SOURCE,
+            false,
+        );
+        assert_eq!(to_srv.sub, sub);
+        assert_eq!(to_srv.sync, [SYNC_ALL_SHADING, SYNC_COPY]);
+        assert_eq!(to_srv.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE]);
+        assert_eq!(to_srv.layout, [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE]);
+        assert_eq!(back_srv.sub, sub);
+        assert_eq!(back_srv.sync, [SYNC_COPY, SYNC_ALL_SHADING]);
+        assert_eq!(back_srv.access, [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(back_srv.layout, [LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE]);
     }
 
     #[test]
