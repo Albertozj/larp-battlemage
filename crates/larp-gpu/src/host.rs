@@ -1228,7 +1228,8 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let skips = take_early_skips();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1244,7 +1245,7 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: busy {:.2}, live {:.2}",
         h.0,
         h.1,
         o.0,
@@ -1257,6 +1258,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(skips[0]),
+        n(skips[1]),
     );
 }
 
@@ -2742,6 +2745,271 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
 
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
+}
+
+// Dedicated uploads are normally retired against a started submission. Early
+// copies have none yet, so hold both endpoints through the copy fence instead.
+type EarlyBuffers = (u64, Vec<ID3D12Resource>);
+static EARLY_BUFFERS: Mutex<Vec<EarlyBuffers>> = Mutex::new(Vec::new());
+
+fn release_early(host: &Host) {
+    // SAFETY: query only, with the host fence alive. A later append can
+    // safely wait for the next sweep if this snapshot misses it.
+    let completed = unsafe { host.copy_fence.GetCompletedValue() };
+    let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let ready = held.partition_point(|(at, _)| *at <= completed);
+    let expired: Vec<_> = held.drain(..ready).collect();
+    drop(held);
+    drop(expired);
+}
+
+// Only registration and the periodic report touch the shared list.
+#[derive(Default)]
+struct EarlySkips {
+    busy: std::sync::atomic::AtomicU64,
+    live: std::sync::atomic::AtomicU64,
+}
+
+static EARLY_SKIPS: Mutex<Vec<std::sync::Arc<EarlySkips>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static EARLY_FEED_SKIPS: std::sync::Arc<EarlySkips> = {
+        let counts = std::sync::Arc::new(EarlySkips::default());
+        EARLY_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).push(counts.clone());
+        counts
+    };
+}
+
+fn take_early_skips() -> [u64; 2] {
+    let mut total = [0; 2];
+    EARLY_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|counts| {
+        let active = std::sync::Arc::strong_count(counts) > 1;
+        total[0] += counts.busy.swap(0, Ordering::Relaxed);
+        total[1] += counts.live.swap(0, Ordering::Relaxed);
+        active
+    });
+    total
+}
+
+pub(crate) fn heap_early() {
+    if let Some(host) = host_if_initialized() {
+        host.try_feed_early(crate::heapfeed::take_for_send);
+    }
+}
+
+impl Host {
+    fn try_feed_early(
+        &self,
+        take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    ) {
+        let Ok(_lock) = self.submitted.try_lock() else {
+            EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
+            return;
+        };
+        // The copy queue waiting for graphics here can form a cycle. Leave
+        // writes staged until normal submission if any older reader is live.
+        let prior = started();
+        if prior > finished() {
+            EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
+            return;
+        }
+        let number = prior + 1;
+        let Some((queued, buffer)) = take(number) else { return };
+        let copies: Vec<_> = queued.iter().map(|q| CopyRef {
+            class: CopyClass::Heap,
+            to: &buffer,
+            from: &q.buffer,
+            offset: q.offset,
+            at: q.at,
+            len: q.len,
+        }).collect();
+        self.copy_send_refs(number, &copies);
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let mut held = vec![buffer];
+        held.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
+        EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
+        drop(_lock);
+        release_early(self);
+    }
+}
+
+#[cfg(test)]
+fn check_feed_debug_layer(h: &Host) {
+    if !d3d12_debug_on() {
+        return;
+    }
+    let queue = h.messages.as_ref().expect("D3D12 Debug Layer unavailable");
+    // SAFETY: the adapter and queue are live. Each message is read into
+    // aligned storage sized by the queue, while the storage remains live.
+    unsafe {
+        let desc = h.adapter.as_ref().unwrap().GetDesc1().unwrap();
+        let name = String::from_utf16_lossy(&desc.Description);
+        assert_eq!(queue.GetNumMessagesDiscardedByMessageCountLimit(), 0);
+        let count = queue.GetNumStoredMessages();
+        for i in 0..count {
+            let mut size = 0;
+            queue.GetMessage(i, None, &mut size).unwrap();
+            let mut buffer = vec![0u64; size.div_ceil(8)];
+            let msg = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+            queue.GetMessage(i, Some(msg), &mut size).unwrap();
+            let msg = &*msg;
+            if msg.Severity.0 <= D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                // Local commit 671e421 probes SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK)
+                // on native Windows Intel during Host::create(); D3D12 logs ID 1223 when Windows
+                // Developer Mode is off. Ignore only that expected startup probe message.
+                if is_intel() && msg.ID == D3D12_MESSAGE_ID(1223) {
+                    continue;
+                }
+                let text = std::slice::from_raw_parts(msg.pDescription, msg.DescriptionByteLength);
+                panic!("D3D12 {:?}: {}", msg.ID, String::from_utf8_lossy(text));
+            }
+        }
+        eprintln!("{}: D3D12 Debug Layer, {count} messages, 0 warnings/errors", name.trim_end_matches('\0'));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+fn written_triggers_early_feed_at_512_kib() {
+    alone_in_process::alone(
+        module_path!(),
+        "written_triggers_early_feed_at_512_kib",
+        &[],
+        written_triggers_early_feed_at_512_kib_body,
+    );
+}
+
+#[cfg(test)]
+fn written_triggers_early_feed_at_512_kib_body() {
+    use crate::heapfeed::{self, Event};
+    let Some(h) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    // The global fed heap retains the address for the rest of the process.
+    let bytes = vec![0x5a; 512 << 10].leak();
+    let start = bytes.as_ptr() as usize;
+    heapfeed::hooked();
+    assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(bytes)));
+    // Discard the initial fill so only written() contributes to the trigger.
+    drop(heapfeed::take_for_send(1).unwrap());
+    let before = h.copy_sent.load(Ordering::Acquire);
+    for round in 0..2 {
+        let split = bytes.len() - 8192;
+        heapfeed::written(start, split, Event::WriteBack);
+        assert_eq!(heapfeed::queued_bytes(), split as u64);
+        assert_eq!(h.copy_sent.load(Ordering::Acquire), before + round);
+        heapfeed::written(start + split, 8192, Event::WriteBack);
+        assert_eq!(heapfeed::queued_bytes(), 0);
+        assert!(heapfeed::take_for_send(1).is_none());
+        assert_eq!(h.copy_sent.load(Ordering::Acquire), before + round + 1);
+    }
+    let sent = h.copy_sent.load(Ordering::Acquire);
+    assert_eq!(sent, before + 2);
+    let start = std::time::Instant::now();
+    // SAFETY: the host owns the copy fence throughout the wait.
+    while unsafe { h.copy_fence.GetCompletedValue() } < sent {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::yield_now();
+    }
+    release_early(h);
+    check_feed_debug_layer(h);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 adapter, run in isolation"]
+fn early_feed_versions_survive_a_delayed_graphics_read() {
+    alone_in_process::alone(
+        module_path!(),
+        "early_feed_versions_survive_a_delayed_graphics_read",
+        &[],
+        early_feed_versions_survive_a_delayed_graphics_read_body,
+    );
+}
+
+#[cfg(test)]
+fn early_feed_versions_survive_a_delayed_graphics_read_body() {
+    let Some(h) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    let queue = crate::queues::GRAPHICS;
+    let size = crate::heapfeed::EARLY_BYTES;
+    let dst = h.uav_buffer(Pool::FedHeap, size).unwrap();
+    let gate: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    let done: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    let send = |byte: u8| {
+        let (src, ptr) = h.upload_buffer(Pool::FedHeap, size).unwrap();
+        // SAFETY: this new upload is mapped for the entire requested size.
+        unsafe { ptr.write_bytes(byte, size as usize) };
+        crate::heapfeed::try_early(size, || {
+            h.try_feed_early(|_| Some((vec![crate::heapfeed::test_upload(src, size)], dst.clone())));
+        });
+    };
+    crate::heapfeed::try_early(size - 1, || panic!("below threshold"));
+    {
+        let _busy = h.submitted.lock().unwrap();
+        h.try_feed_early(|_| panic!("must not drain while locked"));
+    }
+    assert_eq!(take_early_skips(), [1, 0]);
+    let mut reads = Vec::new();
+    for version in 1..=2 {
+        let prev = h.copy_sent.load(Ordering::Acquire);
+        send(version as u8 * 0x11);
+        assert!(h.copy_sent.load(Ordering::Acquire) > prev);
+        let submitted = h.submitted.lock().unwrap();
+        let read = h.read_back_buffer(Pool::FedHeap, size).unwrap();
+        let (lease, list) = h.small_list().unwrap();
+        // SAFETY: the gate delays execution, and all resources and command
+        // allocators remain alive through the graphics completion signal.
+        unsafe {
+            list.CopyBufferRegion(&read, 0, &dst, 0, size);
+            list.Close().unwrap();
+            h.behind_copies(queue);
+            let q = &h.queues[queue];
+            q.Wait(&gate, version).unwrap();
+            q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            q.Signal(&done, version).unwrap();
+            let stamp = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+            drop(submitted);
+            h.try_feed_early(|_| panic!("overwrote a live consumer"));
+            assert!(done.GetCompletedValue() < version);
+            gate.Signal(version).unwrap();
+            let start = std::time::Instant::now();
+            while done.GetCompletedValue() < version {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            FINISHED.store(stamp, Ordering::SeqCst);
+        }
+        reads.push((read, lease, list));
+    }
+    for (i, (read, _, _)) in reads.iter().enumerate() {
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: both GPU writes have retired, and the mapping spans size.
+        unsafe {
+            read.Map(0, None, Some(&mut ptr)).unwrap();
+            let data = std::slice::from_raw_parts(ptr.cast::<u8>(), size as usize);
+            assert!(data.iter().all(|&b| b == (i as u8 + 1) * 0x11));
+            read.Unmap(0, None);
+        }
+    }
+    assert_eq!(take_early_skips(), [0, 2]);
+    release_early(h);
+    check_feed_debug_layer(h);
+}
+
+#[cfg(test)]
+#[test]
+fn early_feed_skips_without_host() {
+    alone_in_process::alone(module_path!(), "early_feed_skips_without_host", &[], || {
+        assert!(HOST.set(None).is_ok());
+        written_triggers_early_feed_at_512_kib_body();
+        early_feed_versions_survive_a_delayed_graphics_read_body();
+    });
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
@@ -11633,6 +11901,7 @@ impl Host {
     /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
     /// while flights stay in the air.
     fn sweep(&self, late: bool) {
+        release_early(self);
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -21327,5 +21596,49 @@ mod list7_tests {
         let l7 = host_list.list7();
         assert_eq!(l.as_raw(), l_state.as_raw());
         assert_eq!(l7.as_raw(), l7_state.as_raw());
+    }
+}
+
+/// One test run alone in a process of its own: the test binary started again
+/// for that test, for tests that read or change process-wide state other tests
+/// of the binary also touch.
+#[cfg(test)]
+mod alone_in_process {
+    /// Set, to the test's name, in the process [`start`] starts.
+    const MARKER: &str = "TEST_ALONE_OF";
+
+    /// Where the process is the one [`start`] made for the test `name` of
+    /// `module` (a `module_path!()`), runs `body`; where there is no marker,
+    /// starts that process with `envs` set; a process with the marker set for
+    /// another test (or by the caller) fails, so that isolation is never
+    /// skipped.
+    pub(super) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+        match std::env::var(MARKER) {
+            Ok(of) if of == name => body(),
+            Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
+            Err(_) => start(module, name, envs),
+        }
+    }
+
+    /// Starts the test binary for the test `name` of `module` alone, with
+    /// `envs` set, and checks it passed.
+    pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
+        let path = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1", "--include-ignored", "--nocapture"])
+            .env(MARKER, name)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if said.contains("skipped: no host GPU here") {
+            eprintln!("skipped: no host GPU here");
+        }
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
 }
