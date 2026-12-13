@@ -309,6 +309,14 @@ pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::
     unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
 }
 
+/// A new `ID3D12GraphicsCommandList7` of `kind`, closed, on no allocator
+/// ([`open`] opens it).
+pub(crate) fn closed_list7(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList7> {
+    use windows::core::Interface;
+    // SAFETY: plain object creation.
+    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+}
+
 const USED: usize = 0;
 const RESET: usize = 1;
 const LISTS: usize = 2;

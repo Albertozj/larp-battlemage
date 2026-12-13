@@ -89,7 +89,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -1138,7 +1138,7 @@ impl View {
 /// run, and that run's marks for the card's time.
 struct OwnList {
     allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
+    list: ID3D12GraphicsCommandList7,
     sent: u64,
     zones: crate::cardzones::OwnerLanded,
 }
@@ -1463,7 +1463,7 @@ impl Presenting {
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+        record: impl FnOnce(&ID3D12GraphicsCommandList7, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
@@ -1477,7 +1477,7 @@ impl Presenting {
                 let made = unsafe {
                     (|| -> windows::core::Result<OwnList> {
                         let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
+                        let list: ID3D12GraphicsCommandList7 =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
                         Ok(OwnList {

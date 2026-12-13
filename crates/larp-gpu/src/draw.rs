@@ -5043,7 +5043,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
-            crate::capture::probe_cells(list.list(), texture)?
+            crate::capture::probe_cells(list.list7(), texture)?
         };
         Some((crate::capture::last_op(), target, before))
     }
@@ -5055,7 +5055,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
-        let Some(after) = crate::capture::probe_cells(list.list(), texture) else { return };
+        let Some(after) = crate::capture::probe_cells(list.list7(), texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }
@@ -5775,41 +5775,39 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let _keeping = self.mesh_run_start(list);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list_state().cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    if self.mesh_repin(list) {
-                        // SAFETY: an open list with everything set.
-                        unsafe { l6.DispatchMesh(x, 1, 1) };
-                        list.mesh_drew();
-                        if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
-                            list.leave_mesh();
-                        }
-                        self.count_mesh_draw(list);
-                        #[cfg(feature = "diagnostics")]
-                        crate::passrec::after(list, recorded);
-                        #[cfg(feature = "diagnostics")]
-                        self.cells_after(list, cells);
-                        #[cfg(feature = "diagnostics")]
-                        self.note_views(list, false, None);
-                        DRAWN.fetch_add(1, Ordering::Relaxed);
-                        true
-                    } else {
-                        false
-                    }
+        let ran = if self.prepare_for(list, false, true) {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            if self.mesh_repin(list) {
+                // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
+                unsafe { list.list7_state().DispatchMesh(x, 1, 1) };
+                list.mesh_drew();
+                if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
+                    list.leave_mesh();
                 }
-                Err(_) => false,
-            };
+                self.count_mesh_draw(list);
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                #[cfg(feature = "diagnostics")]
+                self.cells_after(list, cells);
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, false, None);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);

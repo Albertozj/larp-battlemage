@@ -597,7 +597,16 @@ pub(crate) fn submissions() -> (u64, u64) {
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
 /// allocator it records from (`crate::allocators`).
-type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
+type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList7);
+
+/// A copy-queue list of ours sent ahead of a submission, open, with its
+/// allocator lease and cached `ID3D12GraphicsCommandList7` interface (if the
+/// driver exposes enhanced barriers on copy lists).
+type CopySmall = (
+    crate::allocators::Lease,
+    ID3D12GraphicsCommandList,
+    Option<ID3D12GraphicsCommandList7>,
+);
 
 /// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
 /// readback objects' bytes up to their copies, [`Host::small_send`]; the
@@ -609,7 +618,7 @@ type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
 type SmallList = (
     u64,
     Option<crate::allocators::Lease>,
-    ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7,
     Vec<std::sync::Arc<crate::shadow::Shadow>>,
 );
 static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
@@ -618,7 +627,12 @@ static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 /// it went ahead of and the lease of the allocator it was recorded from:
 /// given back, and the list used again, once that submission has finished
 /// ([`FINISHED`]), which its queue ran behind the list's copies.
-type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
+type CopyList = (
+    u64,
+    Option<crate::allocators::Lease>,
+    ID3D12GraphicsCommandList,
+    Option<ID3D12GraphicsCommandList7>,
+);
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
@@ -630,9 +644,9 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list): Small) {
+fn keep_copy(number: u64, (lease, list, list7): CopySmall) {
     lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, list7));
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -3895,7 +3909,7 @@ pub(crate) struct HostList {
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
-    behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    behind: OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -8370,12 +8384,34 @@ impl Host {
         }
     }
 
-    /// [`Host::closed_list`] for a host list's prelude or list behind,
-    /// counted as a prelude ([`LISTS`]).
+    /// A closed `ID3D12GraphicsCommandList7` of `kind` (`crate::allocators`)
+    /// on no allocator.
+    #[track_caller]
+    fn closed_list7(&self, kind: usize) -> Option<ID3D12GraphicsCommandList7> {
+        crate::made::at(if kind == crate::allocators::COPY { "copy list" } else { "list" }, 0);
+        match crate::allocators::closed_list7(kind, &self.device) {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "host lists: no list of our own");
+                None
+            }
+        }
+    }
+
+    /// [`Host::closed_list`] for a host list's prelude, counted as a prelude
+    /// ([`LISTS`]).
     #[track_caller]
     fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         self.closed_list(crate::allocators::DIRECT)
+    }
+
+    /// [`Host::closed_list7`] for a host list's list behind, counted as a
+    /// prelude ([`LISTS`]).
+    #[track_caller]
+    fn behind_list(&self) -> Option<ID3D12GraphicsCommandList7> {
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        self.closed_list7(crate::allocators::DIRECT)
     }
 
     /// A host list, open on one of this thread's allocators or closed on
@@ -8503,7 +8539,7 @@ impl Host {
         };
         let list = match kept {
             Some(list) => list,
-            None => self.closed_list(crate::allocators::DIRECT)?,
+            None => self.closed_list7(crate::allocators::DIRECT)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
             Ok(lease) => Some((lease, list)),
@@ -8523,16 +8559,12 @@ impl Host {
     fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
         let (lease, list) = self.small_list()?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
-        let recorded = crate::barriers::sync_on(&list).is_ok();
-        // (A list not sent is not closed for the card's times: they are
-        // not read.)
-        if recorded {
-            crate::cardzones::layer_close(&list);
-        }
+        crate::barriers::sync_on(&list);
+        crate::cardzones::layer_close(&list);
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
         let closed = unsafe { list.Close() }.is_ok();
-        let out = if recorded && closed { list.cast().ok() } else { None };
+        let out = if closed { list.cast().ok() } else { None };
         keep_small(number, (lease, list), Vec::new());
         out
     }
@@ -8780,27 +8812,34 @@ impl Host {
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
-    fn copy_list(&self) -> Option<Small> {
+    fn copy_list(&self) -> Option<CopySmall> {
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            for (_, lease, _, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
                 }
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            pool.iter().position(|(n, ..)| *n <= finished).map(|i| {
+                let (_, _, list, list7) = pool.swap_remove(i);
+                (list, list7)
+            })
         };
         drop(dropped_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::COPY)?,
+        let (list, list7) = match kept {
+            Some(pair) => pair,
+            None => {
+                let list = self.closed_list(crate::allocators::COPY)?;
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+                (list, list7)
+            }
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
-            Ok(lease) => Some((lease, list)),
+            Ok(lease) => Some((lease, list, list7)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
                 None
@@ -8865,12 +8904,12 @@ impl Host {
                 local[2 * c.class as usize + 1] += len;
             });
         };
-        let mut first_list: Option<Small> = None;
+        let mut first_list: Option<CopySmall> = None;
         if opt && count > 1 {
-            let Some((lease, list)) = self.copy_list() else {
+            let Some((lease, list, list7)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
-            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+            if let Some(list7_ref) = list7.as_ref() {
                 let global = D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -8890,7 +8929,7 @@ impl Host {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         for r_idx in 0..count {
                             if r_idx > 0 {
-                                list7.Barrier(&[group]);
+                                list7_ref.Barrier(&[group]);
                             }
                             emit_run(&list, r_idx, &mut local);
                         }
@@ -8902,7 +8941,7 @@ impl Host {
                 if let Err(e) = sent {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
-                keep_copy(number, (lease, list));
+                keep_copy(number, (lease, list, list7));
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8913,10 +8952,10 @@ impl Host {
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
-            first_list = Some((lease, list));
+            first_list = Some((lease, list, list7));
         }
         for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
+            let Some((lease, list, list7)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
@@ -8933,7 +8972,7 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            keep_copy(number, (lease, list));
+            keep_copy(number, (lease, list, list7));
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -13096,11 +13135,11 @@ impl HostList {
         self.leave_mesh();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(self.list(), &[write]);
+            crate::barriers::record_textures(self.list7(), &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             record_plane_pass(self.list(), &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(self.list(), &[back]);
+            crate::barriers::record_textures(self.list7(), &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }
@@ -13772,8 +13811,8 @@ impl HostList {
     /// submission this list ends (`record` fills it) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList7)) -> Option<ID3D12CommandList> {
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.behind_list())).as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
@@ -13999,7 +14038,8 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.cmd.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        // `HostList` already caches `cmd7: ID3D12GraphicsCommandList7`, which
+        // inherits `ID3D12GraphicsCommandList2::WriteBufferImmediate`.
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -14009,25 +14049,22 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let l = self.list();
-        let Ok(list2) = l.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
+        let l = self.list7();
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the buffer
+        // is the list's own and in the common state at the start of every recording.
         unsafe {
             l.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            l.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             l.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -18224,7 +18261,7 @@ impl Host {
                 read.extend(there);
                 unread.extend(from);
             }
-            crate::barriers::record_textures(list, &read);
+            crate::barriers::record_textures(copy.list7(), &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -18270,7 +18307,7 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_textures(copy.list7(), &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
@@ -21078,5 +21115,105 @@ mod object_send_coalesce_tests {
         let keep = run_coalesce(&uploads);
         assert_eq!(keep, vec![vec![false, true, true], vec![]]);
         assert_eq!(surviving_sequence(&uploads, &keep), vec![(0x1000, 1), (0x1000, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod list7_tests {
+    use super::*;
+
+    /// Compile-time and runtime verification that `HostList::list7()` and
+    /// `HostList::list7_state()` expose the cached `ID3D12GraphicsCommandList7`
+    /// (which inherits `1`/`2`/`4`/`6` methods directly via `Deref`), preserve
+    /// `mesh_bound` state semantics, and share COM identity with `list()` /
+    /// `list_state()`.
+    #[test]
+    fn list7_and_list7_state_expose_cached_list7_and_preserve_state_semantics() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: probe for a D3D12 device; skip gracefully if unavailable.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else {
+            return;
+        };
+        let Ok(cmd7) = crate::allocators::closed_list7(crate::allocators::DIRECT, &device) else {
+            return;
+        };
+        let cmd_ref: &ID3D12GraphicsCommandList = &cmd7;
+        let cmd = cmd_ref.clone();
+
+        // Confirm Deref inheritance chain covers 1/2/4/6/7 without QueryInterface.
+        let _: &ID3D12GraphicsCommandList1 = &cmd7;
+        let _: &ID3D12GraphicsCommandList2 = &cmd7;
+        let _: &ID3D12GraphicsCommandList4 = &cmd7;
+        let _: &ID3D12GraphicsCommandList6 = &cmd7;
+
+        let host_list = HostList {
+            cmd,
+            cmd7,
+            deferred: Mutex::default(),
+            held_lately: Default::default(),
+            scratch: Mutex::default(),
+            named: Mutex::default(),
+            entries: Mutex::default(),
+            away: Mutex::default(),
+            has_away: std::sync::atomic::AtomicBool::new(false),
+            has_barrier: std::sync::atomic::AtomicBool::new(false),
+            title: false,
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            twins: Mutex::default(),
+            pass_state: std::sync::atomic::AtomicBool::new(false),
+            mesh_bound: std::sync::atomic::AtomicBool::new(true),
+            mesh_pipeline: std::sync::atomic::AtomicUsize::new(0x1000),
+            mesh_root: std::sync::atomic::AtomicUsize::new(0x2000),
+            mesh_drawn: std::sync::atomic::AtomicBool::new(false),
+            mesh_keeping: std::sync::atomic::AtomicBool::new(false),
+            mesh_rests: std::sync::atomic::AtomicU64::new(0),
+            mesh_root_rests: std::sync::atomic::AtomicU64::new(0),
+            uses_changed: std::sync::atomic::AtomicU64::new(0),
+            texture_writes: std::sync::atomic::AtomicU64::new(0),
+            prelude: OnceLock::new(),
+            behind: OnceLock::new(),
+            leases: Mutex::new([None, None, None]),
+            pipelines: Mutex::default(),
+            budget: OnceLock::new(),
+            card_budget: OnceLock::new(),
+            indirect_args: Mutex::default(),
+            card_constants: Mutex::default(),
+            card_reads: Mutex::default(),
+            repeat: std::sync::atomic::AtomicU8::new(0),
+            hudless: std::sync::atomic::AtomicU64::new(0),
+            card_fills: Mutex::default(),
+            card_declared: Mutex::default(),
+            card_closed: Mutex::default(),
+            id: std::sync::atomic::AtomicU64::new(fresh_id()),
+            refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+            _alive: Counted::new(),
+            queries: crate::query::OnList::default(),
+            zones: crate::cardzones::OnList::default(),
+            notes: Notes::default(),
+            pix_depth: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "diagnostics")]
+            stamps: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            barrier_marks: Mutex::default(),
+        };
+
+        // Pure state accessors must not trigger mesh_rest::guard().
+        let l_state = host_list.list_state();
+        let l7_state = host_list.list7_state();
+        assert!(host_list.mesh_bound.load(Ordering::Relaxed));
+        assert_eq!(
+            l_state.cast::<windows::core::IUnknown>().unwrap().as_raw(),
+            l7_state.cast::<windows::core::IUnknown>().unwrap().as_raw(),
+        );
+
+        // Guarded accessors return the exact same underlying list interfaces
+        // (with mesh_drawn == false, guard() does not record on the closed list).
+        let l = host_list.list();
+        let l7 = host_list.list7();
+        assert_eq!(l.as_raw(), l_state.as_raw());
+        assert_eq!(l7.as_raw(), l7_state.as_raw());
     }
 }

@@ -979,7 +979,7 @@ static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None)
 /// changed ([`cells_of_draw`]): the draw that put something where nothing
 /// should be is then named in `frame-<n>-cells.txt`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<u64> {
+pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource) -> Option<u64> {
     if !dumped(crate::queue::presented() + 1) {
         return None;
     }
@@ -1152,7 +1152,7 @@ fn dump_one(
     // and the dump's list takes it to where a copy reads it and back.
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
-        let l = list.list();
+        let l = list.list7();
         crate::barriers::record_textures(l, &there);
         let read = read_back(&host.device, l, texture);
         // The stencil plane of a depth-stencil target, which the title's

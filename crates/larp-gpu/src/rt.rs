@@ -594,8 +594,8 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let enhanced = use_enhanced_rt_barriers();
     let list = host.new_list().ok()?;
-    let l4 = list.list().cast::<ID3D12GraphicsCommandList4>().ok()?;
-    // SAFETY: an open list of ours and live buffers.
+    let l7 = list.list7();
+    // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList4) of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
@@ -604,7 +604,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         list.note_own("layer: ray-tracing build, the empty top level");
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        l7.BuildRaytracingAccelerationStructure(&desc, None);
     }
     if enhanced {
         crate::barriers::wait(&list, crate::barriers::Wait::RtAfter);
@@ -2368,10 +2368,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list().cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
+        let l7 = l.list7();
         let (resource, gpu) = (block, dest);
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
@@ -2396,12 +2393,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             l.noted_barrier();
             // SAFETY: an open list; source structure lives while the list holds it.
-            unsafe { l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]) };
+            unsafe { l7.ResourceBarrier(&[uav_barrier_for(&from_resource)]) };
         }
-        // SAFETY: an open list; both structures live while the list holds them.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList4); both structures live while the list holds them.
         unsafe {
             l.note_own("layer: ray-tracing structure copy (the builder's copy call)");
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            l7.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
@@ -2428,9 +2425,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
             unsafe {
                 if from_range.is_some() && range.is_some() {
-                    l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
+                    l7.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
                 } else {
-                    l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+                    l7.ResourceBarrier(&[uav_barrier_for(&resource)]);
                 }
             }
         }
@@ -3118,7 +3115,7 @@ mod indexed_table_tests {
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list().cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let l7 = l.list7();
     let enhanced = use_enhanced_rt_barriers();
     let temp_state = rt_temp_buffer_state(enhanced);
     place_transforms(l, &mut jobs);
@@ -3575,7 +3572,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
         // SAFETY: an open list; the post-build buffer is new, in the common state.
-        unsafe { l4.ResourceBarrier(&before) };
+        unsafe { l7.ResourceBarrier(&before) };
     }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
@@ -3615,7 +3612,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 crate::barriers::wait(l, crate::barriers::Wait::RtBlasToTlas);
             } else {
                 // SAFETY: an open list.
-                unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+                unsafe { l7.ResourceBarrier(&[uav_barrier()]) };
             }
         }
         desc.ScratchAccelerationStructureData = s_addr;
@@ -3624,15 +3621,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
         });
         l.note_own("layer: ray-tracing structure build (the builder's build call)");
-        // SAFETY: an open list; the structures, scratch and inputs live while the list holds
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList4); the structures, scratch and inputs live while the list holds
         // them; the geometry descriptions live through the calls.
-        unsafe { l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref)) };
+        unsafe { l7.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref)) };
     }
     if enhanced {
         crate::barriers::wait(l, crate::barriers::Wait::RtAfter);
     } else {
         // SAFETY: an open list.
-        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { l7.ResourceBarrier(&[uav_barrier()]) };
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);

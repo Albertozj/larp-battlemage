@@ -937,7 +937,7 @@ fn texture(
         bottom: copy.boxed[1] + copy.boxed[3],
         back: depth,
     };
-    let l = list.list();
+    let l = list.list7();
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
     let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);

@@ -88,7 +88,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
     D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
     D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT;
 use windows::core::Interface;
@@ -642,16 +642,13 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
-/// One `Barrier` call of the texture barriers `barriers` into `list`, a
+/// One `Barrier` call of the texture barriers `barriers` into `list7`, a
 /// list of the layer's own (nothing for none).
-pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
+pub(crate) fn record_textures(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
     }
-    match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
-        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
-    }
+    record(list7, &[], barriers);
 }
 
 /// The barriers that take the whole of a depth texture from the common
@@ -1636,12 +1633,9 @@ pub(crate) fn sync_wait(list: &HostList) {
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into
-/// `list`, a list of ours; the error of its cast to
-/// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
-/// have the interface, `crate::host` `enhanced_barriers`).
-pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
-    Ok(())
+/// `list7`, a list of ours.
+pub(crate) fn sync_on(list7: &ID3D12GraphicsCommandList7) {
+    record(list7, &[FULL], &[]);
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
@@ -2691,7 +2685,7 @@ mod tests {
             D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
             D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device,
+            D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
         };
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -2711,9 +2705,9 @@ mod tests {
                 Ok(l) => l,
                 Err(_) => return,
             };
-        if list.cast::<ID3D12GraphicsCommandList7>().is_err() {
+        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
             return;
-        }
+        };
 
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -2767,15 +2761,15 @@ mod tests {
                 sub: WHOLE,
                 flags: 0,
             };
-            record_textures(&list, &[enter]);
-            record_textures(&list, &[to_copy]);
-            record_textures(&list, &[back]);
-            record_textures(&list, &[leave]);
+            record_textures(&list7, &[enter]);
+            record_textures(&list7, &[to_copy]);
+            record_textures(&list7, &[back]);
+            record_textures(&list7, &[leave]);
         }
 
         let [to_undef, back_undef] = around_copy_dest_raw(raw, WHOLE, LAYOUT_UNDEFINED, false);
-        record_textures(&list, &[to_undef]);
-        record_textures(&list, &[back_undef]);
+        record_textures(&list7, &[to_undef]);
+        record_textures(&list7, &[back_undef]);
 
         unsafe { list.Close() }.expect("D3D12 list.Close() failed after narrow copy_dest barriers");
     }

@@ -1992,7 +1992,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         }
         if !to_barriers.is_empty() {
             list.noted_barrier();
-            crate::barriers::record_textures(list.list(), &to_barriers);
+            crate::barriers::record_textures(list.list7(), &to_barriers);
             #[cfg(feature = "diagnostics")]
             {
                 crate::passes::by(crate::barriers::stats::SITE_COPY_BEFORE);
@@ -2022,7 +2022,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         unsafe { list.list().CopyResource(&dst_copy.texture, &src_copy.texture) };
         if !back_barriers.is_empty() {
             list.noted_barrier();
-            crate::barriers::record_textures(list.list(), &back_barriers);
+            crate::barriers::record_textures(list.list7(), &back_barriers);
             #[cfg(feature = "diagnostics")]
             {
                 crate::passes::by(crate::barriers::stats::SITE_COPY_AFTER);
@@ -2433,11 +2433,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -2449,14 +2446,15 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) and live
+        // textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            let l = list.list();
+            let l = list.list7();
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 l.ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = l.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -2464,7 +2462,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                l.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
