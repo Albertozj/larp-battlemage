@@ -1,0 +1,151 @@
+@import "tailwindcss";
+@import "./styles/themes.css";
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-canvas);
+  color: var(--text);
+  font-family: ui-sans-system, "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  font-size: 14px;
+  overflow: hidden;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+/* Theme-aware primitives (colors come only from CSS vars in themes.css) */
+.l-card {
+  background: var(--bg-card);
+  border: var(--border-width) solid var(--border);
+  border-radius: 6px;
+}
+.l-card-2 {
+  background: var(--bg-card-2);
+  border: var(--border-width) solid var(--border);
+  border-radius: 6px;
+}
+.l-input,
+.l-select {
+  background: var(--bg-input);
+  border: var(--border-width) solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 13px;
+  min-height: 32px;
+}
+.l-input:disabled,
+.l-select:disabled {
+  opacity: 0.45;
+}
+.l-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: center;
+  background: var(--bg-hover);
+  border: var(--border-width) solid var(--border-strong);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  min-height: 32px;
+  white-space: nowrap;
+}
+.l-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.l-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.l-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.l-btn-primary:hover:not(:disabled) {
+  background: var(--accent-2);
+  border-color: var(--accent-2);
+}
+.l-btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.l-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+}
+.l-btn-ghost:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.l-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: var(--border-width) solid var(--border-strong);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.l-pill-now { color: var(--ok); border-color: var(--ok); }
+.l-pill-reset { color: var(--info); border-color: var(--info); }
+.l-pill-start { color: var(--warn); border-color: var(--warn); }
+.l-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+  flex: none;
+}
+.l-dot-ok { background: var(--ok); }
+.l-dot-warn { background: var(--warn); }
+.l-dot-bad { background: var(--danger); }
+.l-dot-off { background: var(--text-faint); }
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+input[type="range"] {
+  accent-color: var(--accent);
+}
+input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+[data-theme="high-contrast"] :focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* Keyboard/gamepad focus highlight target (search jumps + gamepad nav) */
+.l-flash {
+  outline: 2px solid var(--warn) !important;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

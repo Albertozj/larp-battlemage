@@ -1,0 +1,125 @@
+export function fmtBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+/** Total play seconds -> "Xh Ym" */
+export function fmtPlaytime(totalSecs: number): string {
+  const s = Math.max(0, Math.floor(totalSecs || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+export function fmtEpoch(epochSecs: number | null | undefined): string {
+  if (!epochSecs) return "—";
+  const d = new Date(epochSecs * 1000);
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function fmtKb(kib: number): string {
+  if (kib >= 1024) return `${(kib / 1024).toFixed(1)} MiB`;
+  return `${Math.round(kib)} KiB`;
+}
+
+export function humanizeKey(key: string): string {
+  return key
+    .replace(/[_-]+/g, " ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .trim()
+    .replace(/^\w/, (c) => c.toUpperCase());
+}
+
+export function errText(e: unknown): string {
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+export function round16(v: number): number {
+  const r = Math.round(v / 16) * 16;
+  return r < 16 ? 16 : r;
+}
+
+export interface ResReadout {
+  outW: number;
+  outH: number;
+  renderW: number;
+  renderH: number;
+  percent: number; // linear scale percent, e.g. 59
+  label: string;
+}
+
+/**
+ * Exact Output -> Render readout.
+ * Output: `resolution` setting (e.g. 1920x1080), else Series S 1920x1080 /
+ * Series X 3840x2160. Render: upscaler mode factor (Native 1, Ultra Quality
+ * 0.77, Quality 2/3, Balanced 0.58, Performance 0.5, Ultra Performance 1/3,
+ * each side rounded to a multiple of 16); with the title's own upscaler
+ * (`off`) the `scaling_mode` fraction is used.
+ */
+export function computeResReadout(opts: {
+  resolution: string | undefined;
+  consoleProfile: string | undefined;
+  upscaler: string | undefined;
+  upscalerMode: string | undefined;
+  scalingMode: string | undefined;
+}): ResReadout {
+  let outW = 0;
+  let outH = 0;
+  const res = (opts.resolution ?? "").match(/(\d+)\s*[x×]\s*(\d+)/i);
+  if (res) {
+    outW = parseInt(res[1], 10);
+    outH = parseInt(res[2], 10);
+  }
+  if (!outW || !outH) {
+    if ((opts.consoleProfile ?? "").toLowerCase().includes("series-s")) {
+      outW = 1920;
+      outH = 1080;
+    } else {
+      outW = 3840;
+      outH = 2160;
+    }
+  }
+
+  const modeFactors: Record<string, number> = {
+    native: 1,
+    "ultra quality": 0.77,
+    quality: 2 / 3,
+    balanced: 0.58,
+    performance: 0.5,
+    "ultra performance": 1 / 3,
+  };
+  let factor = 1;
+  const upscaler = (opts.upscaler ?? "off").toLowerCase();
+  if (upscaler === "off" || upscaler === "") {
+    const sm = (opts.scalingMode ?? "").match(/(\d+)\s*\/\s*(\d+)/);
+    factor = sm ? parseInt(sm[1], 10) / Math.max(1, parseInt(sm[2], 10)) : 1;
+  } else {
+    factor = modeFactors[(opts.upscalerMode ?? "").toLowerCase()] ?? 1;
+  }
+
+  const renderW = round16(outW * factor);
+  const renderH = round16(outH * factor);
+  const percent = Math.round((100 * renderW) / outW);
+  return {
+    outW,
+    outH,
+    renderW,
+    renderH,
+    percent,
+    label: `Output ${outW} × ${outH} → Render ${renderW} × ${renderH} (${percent}%)`,
+  };
+}

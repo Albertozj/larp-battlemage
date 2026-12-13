@@ -1,0 +1,160 @@
+/* Kelvaroq-tier themes. Selected via [data-theme="..."] on <html>;
+   persisted through ipc.saveUiPrefs (see App.tsx). */
+
+:root,
+[data-theme="obsidian-emerald"] {
+  --bg-canvas: #0d1219;
+  --bg-sidebar: #0a0e14;
+  --bg-card: #111824;
+  --bg-card-2: #0f1622;
+  --bg-input: #0a0f16;
+  --bg-hover: #16202f;
+  --border: #1e293b;
+  --border-strong: #2b3a4f;
+  --text: #e2e8f0;
+  --text-muted: #94a3b8;
+  --text-faint: #64748b;
+  --accent: #22c55e;
+  --accent-2: #4ade80;
+  --accent-text: #052e16;
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --ok: #22c55e;
+  --info: #38bdf8;
+  --focus: #4ade80;
+  --hero-1: #fdba74;
+  --hero-2: #f59e0b;
+  --hero-3: #475569;
+  --play-grad-a: #fda4af;
+  --play-grad-b: #fb923c;
+  --play-grad-c: #facc15;
+  --border-width: 1px;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}
+
+[data-theme="graphite"] {
+  --bg-canvas: #14181d;
+  --bg-sidebar: #101317;
+  --bg-card: #1b2129;
+  --bg-card-2: #171d24;
+  --bg-input: #11151a;
+  --bg-hover: #232b35;
+  --border: #2c3542;
+  --border-strong: #3d4a5c;
+  --text: #e5e9ef;
+  --text-muted: #a8b3c2;
+  --text-faint: #7c8a9c;
+  --accent: #34d399;
+  --accent-2: #6ee7b7;
+  --accent-text: #022c22;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --ok: #34d399;
+  --info: #93c5fd;
+  --focus: #6ee7b7;
+  --hero-1: #a5b4fc;
+  --hero-2: #64748b;
+  --hero-3: #334155;
+  --play-grad-a: #7dd3fc;
+  --play-grad-b: #34d399;
+  --play-grad-c: #a5b4fc;
+  --border-width: 1px;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  color-scheme: dark;
+}
+
+[data-theme="daylight"] {
+  --bg-canvas: #f1f5f9;
+  --bg-sidebar: #e2e8f0;
+  --bg-card: #ffffff;
+  --bg-card-2: #f8fafc;
+  --bg-input: #ffffff;
+  --bg-hover: #e8eef5;
+  --border: #cbd5e1;
+  --border-strong: #94a3b8;
+  --text: #0f172a;
+  --text-muted: #334155;
+  --text-faint: #475569;
+  --accent: #15803d;
+  --accent-2: #16a34a;
+  --accent-text: #ffffff;
+  --warn: #b45309;
+  --danger: #b91c1c;
+  --ok: #15803d;
+  --info: #0369a1;
+  --focus: #15803d;
+  --hero-1: #fed7aa;
+  --hero-2: #f59e0b;
+  --hero-3: #64748b;
+  --play-grad-a: #fb923c;
+  --play-grad-b: #f59e0b;
+  --play-grad-c: #eab308;
+  --border-width: 1px;
+  --shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
+  color-scheme: light;
+}
+
+[data-theme="high-contrast"] {
+  --bg-canvas: #000000;
+  --bg-sidebar: #000000;
+  --bg-card: #000000;
+  --bg-card-2: #0a0a0a;
+  --bg-input: #000000;
+  --bg-hover: #1a1a00;
+  --border: #ffffff;
+  --border-strong: #ffff00;
+  --text: #ffffff;
+  --text-muted: #e8e8e8;
+  --text-faint: #d4d4d4;
+  --accent: #00ff88;
+  --accent-2: #00ff88;
+  --accent-text: #000000;
+  --warn: #ffff00;
+  --danger: #ff5252;
+  --ok: #00ff88;
+  --info: #00e5ff;
+  --focus: #ffff00;
+  --hero-1: #ffff00;
+  --hero-2: #00e5ff;
+  --hero-3: #ffffff;
+  --play-grad-a: #ffff00;
+  --play-grad-b: #ffea00;
+  --play-grad-c: #00e5ff;
+  --border-width: 2px;
+  --shadow: none;
+  color-scheme: dark;
+}
+
+[data-theme="colorblind"] {
+  /* Okabe-Ito palette: blue #0072B2, orange #E69F00, bluish-green #009E73,
+     vermillion #D55E00. Status always pairs icon + text label. */
+  --bg-canvas: #101820;
+  --bg-sidebar: #0b1118;
+  --bg-card: #16222e;
+  --bg-card-2: #121c26;
+  --bg-input: #0b1118;
+  --bg-hover: #1e2f3f;
+  --border: #2e4a63;
+  --border-strong: #4a7396;
+  --text: #f0f4f8;
+  --text-muted: #c3d2e0;
+  --text-faint: #9db4c8;
+  --accent: #009e73;
+  --accent-2: #56b4e9;
+  --accent-text: #ffffff;
+  --warn: #e69f00;
+  --danger: #d55e00;
+  --ok: #009e73;
+  --info: #0072b2;
+  --focus: #e69f00;
+  --hero-1: #56b4e9;
+  --hero-2: #0072b2;
+  --hero-3: #009e73;
+  --play-grad-a: #e69f00;
+  --play-grad-b: #009e73;
+  --play-grad-c: #0072b2;
+  --border-width: 1px;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}

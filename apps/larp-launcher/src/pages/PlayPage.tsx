@@ -1,0 +1,493 @@
+import { useEffect, useRef, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  Activity,
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  Play,
+  Square,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
+import { useLauncher } from "../context";
+import { ipc, type ConfiguredPaths, type LaunchMode, type PathValidationKind } from "../ipc-contract";
+import { errText, fmtBytes, fmtEpoch, fmtPlaytime } from "../lib/format";
+import { Card } from "../components/ui";
+import { ProfilesPanel, SaveSlotsPanel, SnapshotsPanel } from "../components/Saves";
+
+const LAUNCH_MODES: { id: LaunchMode; label: string }[] = [
+  { id: "normal", label: "Normal" },
+  { id: "cardTimes", label: "Profile (LARP_CARD_TIMES=1)" },
+  { id: "debugDred30s", label: "30s D3D12 Debug + DRED" },
+];
+
+interface PathField {
+  key: keyof ConfiguredPaths;
+  label: string;
+  kind: PathValidationKind;
+  pickDir: boolean;
+  hint: string;
+}
+
+const PATH_FIELDS: PathField[] = [
+  {
+    key: "gameDir",
+    label: "Game Folder",
+    kind: "gameDir",
+    pickDir: true,
+    hint: "Contains game_scarlett_master.exe",
+  },
+  { key: "larpExe", label: "larp.exe", kind: "larpExe", pickDir: false, hint: "The LARP proxy executable" },
+  { key: "dataDir", label: "Data Folder", kind: "dataDir", pickDir: true, hint: "Title data (settings & saves live here)" },
+  { key: "cacheDir", label: "Cache Folder", kind: "cacheDir", pickDir: true, hint: "Shader / pipeline cache" },
+  { key: "presentmonExe", label: "PresentMon exe", kind: "presentmonExe", pickDir: false, hint: "Optional, for frame-time capture" },
+];
+
+export default function PlayPage() {
+  const ctx = useLauncher();
+  const [mode, setMode] = useState<LaunchMode>("normal");
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const logRef = useRef<HTMLDivElement>(null);
+
+  // Paths setup (local editable copy)
+  const [paths, setPaths] = useState<ConfiguredPaths>({
+    gameDir: "",
+    larpExe: "",
+    dataDir: "",
+    cacheDir: "",
+    presentmonExe: "",
+  });
+  const [validations, setValidations] = useState<Partial<Record<PathValidationKind, string>>>({});
+  useEffect(() => {
+    if (ctx.state) {
+      const p = ctx.state.paths;
+      setPaths({
+        gameDir: p.gameDir ?? "",
+        larpExe: p.larpExe ?? "",
+        dataDir: p.dataDir ?? "",
+        cacheDir: p.cacheDir ?? "",
+        presentmonExe: p.presentmonExe ?? "",
+      });
+    }
+  }, [ctx.state]);
+
+  useEffect(() => {
+    if (autoScroll && logRef.current) {
+      logRef.current.scrollTop = logRef.current.scrollHeight;
+    }
+  }, [ctx.logs, autoScroll, logOpen]);
+
+  const running = ctx.running;
+  const telemetry = ctx.state?.telemetry;
+  const manifest = ctx.resolved?.manifest;
+  const title = manifest?.displayName ?? "LARP";
+  const consoleLabel =
+    ctx.state?.launch.consoleOverride ??
+    ctx.snap?.menu["console"] ??
+    "series-x";
+  const consoleIsSeriesS = consoleLabel.toLowerCase().includes("series-s");
+
+  const recommendedDiffers = ctx.recommendedRows.some((r) => r.current !== r.target);
+  const lowFps = telemetry?.lastSessionFps != null && telemetry.lastSessionFps < 25;
+  const showOptimize = !bannerDismissed && (lowFps || recommendedDiffers);
+
+  const validate = async (field: PathField, value: string) => {
+    if (!value.trim()) {
+      setValidations((v) => ({ ...v, [field.kind]: "" }));
+      return;
+    }
+    try {
+      const r = await ipc.validatePathInput(field.kind, value);
+      setValidations((v) => ({
+        ...v,
+        [field.kind]: r.ok ? "✓ OK" : `✗ ${r.error ?? "Invalid path"}`,
+      }));
+    } catch (e) {
+      setValidations((v) => ({ ...v, [field.kind]: `✗ ${errText(e)}` }));
+    }
+  };
+
+  const pick = async (field: PathField) => {
+    try {
+      const picked = field.pickDir
+        ? await open({ directory: true, multiple: false })
+        : await open({
+            multiple: false,
+            filters: [{ name: "Executable", extensions: ["exe"] }],
+          });
+      if (!picked || Array.isArray(picked)) return;
+      setPaths((p) => ({ ...p, [field.key]: picked }));
+      void validate(field, picked);
+    } catch (e) {
+      ctx.notify(`Folder picker failed: ${errText(e)}`);
+    }
+  };
+
+  const savePaths = async () => {
+    const clean: ConfiguredPaths = {
+      gameDir: (paths.gameDir ?? "").trim() || null,
+      larpExe: (paths.larpExe ?? "").trim() || null,
+      dataDir: (paths.dataDir ?? "").trim() || null,
+      cacheDir: (paths.cacheDir ?? "").trim() || null,
+      presentmonExe: (paths.presentmonExe ?? "").trim() || null,
+    };
+    try {
+      await ctx.savePathsNow(clean);
+      ctx.notify("Paths saved. Resolved folders refreshed.");
+    } catch (e) {
+      ctx.notify(`Save paths failed: ${errText(e)}`);
+    }
+  };
+
+  const setLaunch = async (patch: Partial<NonNullable<typeof ctx.state>["launch"]>) => {
+    if (!ctx.state) return;
+    try {
+      const next = { ...ctx.state.launch, ...patch };
+      await ipc.saveLaunchPrefs(next);
+      await ctx.refreshBootstrap();
+    } catch (e) {
+      ctx.notify(`Launch option failed: ${errText(e)}`);
+    }
+  };
+
+  const measure = async () => {
+    try {
+      const r = await ipc.startPresentmonCapture();
+      ctx.notify(`PresentMon capture started (PID ${r.pid}) → ${r.outputCsv}`);
+    } catch (e) {
+      ctx.notify(`PresentMon failed: ${errText(e)}`);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* Hero banner */}
+      <section
+        className="l-card relative overflow-hidden"
+        style={{
+          background:
+            "linear-gradient(120deg, var(--hero-1), var(--hero-2) 45%, var(--hero-3))",
+          borderColor: "var(--border-strong)",
+        }}
+      >
+        {ctx.splash && (
+          <img
+            src={ctx.splash}
+            alt=""
+            className="absolute inset-0 w-full h-full object-cover"
+          />
+        )}
+        <div
+          className="absolute inset-0"
+          style={{
+            background:
+              "linear-gradient(90deg, rgba(5,8,12,0.88) 0%, rgba(5,8,12,0.62) 46%, rgba(5,8,12,0.18) 100%)",
+          }}
+        />
+        <div className="relative p-5 flex flex-col gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            {ctx.logo && <img src={ctx.logo} alt="" className="w-10 h-10 object-contain" />}
+            <span
+              className="l-badge"
+              style={{ color: "var(--accent-2)", borderColor: "var(--accent)", background: "rgba(0,0,0,0.45)" }}
+            >
+              <span className="l-dot l-dot-ok" /> ● Shaders ready
+              {ctx.cacheInfo && ctx.cacheInfo.totalBytes > 0
+                ? ` · Cache ${fmtBytes(ctx.cacheInfo.totalBytes)}`
+                : ""}
+            </span>
+            {running && (
+              <span className="l-badge" style={{ color: "#fff", background: "var(--danger)", borderColor: "var(--danger)" }}>
+                RUNNING{ctx.gameStatus.pid ? ` · PID ${ctx.gameStatus.pid}` : ""}
+              </span>
+            )}
+          </div>
+          <div>
+            <h1 className="text-3xl font-black tracking-tight text-white drop-shadow">{title}</h1>
+            <p className="text-sm text-slate-200 tnum break-all">
+              {ctx.resolved?.gameExe ?? ctx.resolved?.gameDir ?? "Game folder not configured yet"}
+            </p>
+            {manifest?.publisher && (
+              <p className="text-xs text-slate-300">{manifest.publisher}</p>
+            )}
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              className="l-btn !text-base !px-8 !py-2.5 font-black"
+              style={
+                running
+                  ? { background: "var(--danger)", borderColor: "var(--danger)", color: "#fff" }
+                  : {
+                      background:
+                        "linear-gradient(100deg, var(--play-grad-a), var(--play-grad-b) 55%, var(--play-grad-c))",
+                      borderColor: "transparent",
+                      color: "#1c1005",
+                    }
+              }
+              onClick={() => void (running ? ctx.stopGame() : ctx.startGame(mode))}
+            >
+              {running ? <Square size={18} /> : <Play size={18} />}
+              {running ? "STOP" : `PLAY (${consoleIsSeriesS ? "Series S" : "Series X"})`}
+            </button>
+            <select
+              className="l-select"
+              value={mode}
+              disabled={running}
+              aria-label="Launch mode"
+              onChange={(e) => setMode(e.target.value as LaunchMode)}
+            >
+              {LAUNCH_MODES.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="l-btn" onClick={() => void measure()}>
+              <Activity size={15} /> Measure (PresentMon)
+            </button>
+          </div>
+          <p className="text-xs text-slate-300">
+            {running
+              ? "Game is running — settings & saves are read-only until it exits (D4 lock)."
+              : "Settings apply on launch; changes marked Start / Reset need a restart to take effect."}
+          </p>
+        </div>
+      </section>
+
+      {/* Smart optimization banner */}
+      {showOptimize && (
+        <div
+          className="l-card px-4 py-3 flex items-center gap-3 flex-wrap"
+          style={{ background: "var(--bg-card)", borderColor: "var(--warn)" }}
+          role="alert"
+        >
+          <Zap size={18} style={{ color: "var(--warn)" }} className="flex-none" />
+          <p className="flex-1 min-w-[220px] text-sm">
+            <strong style={{ color: "var(--warn)" }}>Performance check:</strong>{" "}
+            {lowFps
+              ? `last session averaged ${telemetry?.lastSessionFps?.toFixed(0)} FPS (< 25).`
+              : "your current settings differ from the recommended profile for this PC."}{" "}
+            Review the recommended preset before applying.
+          </p>
+          <button
+            type="button"
+            className="l-btn l-btn-primary"
+            disabled={ctx.disabled}
+            onClick={() => void ctx.openPreset("recommended")}
+          >
+            Optimize…
+          </button>
+          <button
+            type="button"
+            className="l-btn l-btn-ghost !px-2"
+            aria-label="Dismiss optimization banner"
+            onClick={() => setBannerDismissed(true)}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {/* Summary strip */}
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+        <div className="l-card p-3">
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Play time</div>
+          <div className="text-xl font-bold tnum mt-1">{fmtPlaytime(telemetry?.totalPlaySecs ?? 0)}</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>{telemetry?.launches ?? 0} launches</div>
+        </div>
+        <div className="l-card p-3">
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Last played</div>
+          <div className="text-[15px] font-bold mt-1">{fmtEpoch(telemetry?.lastPlayedEpoch)}</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+            {telemetry?.lastSessionFps != null ? `Last session ${telemetry.lastSessionFps.toFixed(0)} FPS` : "No FPS recorded yet"}
+          </div>
+        </div>
+        <div className="l-card p-3">
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Console Profile</div>
+          <div className="text-xl font-bold mt-1">{consoleIsSeriesS ? "Series S" : "Series X"}</div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>{consoleLabel}</div>
+        </div>
+        <div className="l-card p-3">
+          <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Cache / Shaders</div>
+          <div className="text-xl font-bold tnum mt-1">
+            {ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}
+          </div>
+          <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+            {ctx.cacheInfo?.pipelineCache
+              ? `Pipeline ${fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes)} · ${ctx.cacheInfo.pipelineCache.fileCount} files`
+              : "No pipeline cache yet"}
+          </div>
+        </div>
+      </div>
+
+      {/* Bento grid */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 items-start">
+        <div className="flex flex-col gap-4">
+          <Card title="Launch Options">
+            <div className="flex flex-col gap-3">
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>Console</span>
+                <span className="flex gap-1">
+                  {(["series-x", "series-s"] as const).map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`l-btn !min-h-[28px] ${consoleLabel === c ? "l-btn-primary" : ""}`}
+                      disabled={ctx.disabled}
+                      onClick={() => void setLaunch({ consoleOverride: c })}
+                    >
+                      {c === "series-x" ? "Series X" : "Series S"}
+                    </button>
+                  ))}
+                </span>
+              </label>
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>Stream Budget</span>
+                <select
+                  className="l-select"
+                  disabled={ctx.disabled}
+                  value={ctx.state?.launch.streamBudgetOverride == null ? "" : String(ctx.state.launch.streamBudgetOverride)}
+                  aria-label="Stream budget"
+                  onChange={(e) =>
+                    void setLaunch({
+                      streamBudgetOverride: e.target.value === "" ? null : Number(e.target.value),
+                    })
+                  }
+                >
+                  <option value="">Uncapped</option>
+                  {[2000, 3000, 4000, 5000, 6000].map((n) => (
+                    <option key={n} value={n}>
+                      {n} MB
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center justify-between gap-3 text-sm cursor-pointer">
+                <span>Skip to IIS</span>
+                <input
+                  type="checkbox"
+                  className="w-5 h-5"
+                  checked={ctx.state?.launch.skipToIis ?? false}
+                  disabled={ctx.disabled}
+                  onChange={(e) => void setLaunch({ skipToIis: e.target.checked })}
+                />
+              </label>
+            </div>
+          </Card>
+
+          <Card
+            title="Paths Setup"
+            subtitle="Validated live with the SavesGuard path checker."
+            right={
+              <button type="button" className="l-btn l-btn-primary" onClick={() => void savePaths()}>
+                Save paths
+              </button>
+            }
+          >
+            <div className="flex flex-col gap-2.5">
+              {PATH_FIELDS.map((f) => (
+                <div key={f.key}>
+                  <label className="text-xs font-semibold block mb-1" htmlFor={`path-${f.key}`}>
+                    {f.label}
+                    <span className="font-normal ml-1" style={{ color: "var(--text-faint)" }}>{f.hint}</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id={`path-${f.key}`}
+                      className="l-input flex-1 min-w-0 tnum"
+                      value={paths[f.key] ?? ""}
+                      placeholder={f.key === "gameDir" ? "C:\\Games\\…" : ""}
+                      onChange={(e) =>
+                        setPaths((p) => ({ ...p, [f.key]: e.target.value }))
+                      }
+                      onBlur={(e) => void validate(f, e.target.value)}
+                    />
+                    <button type="button" className="l-btn flex-none" onClick={() => void pick(f)} aria-label={`Browse ${f.label}`}>
+                      <FolderOpen size={15} />
+                    </button>
+                  </div>
+                  {validations[f.kind] && (
+                    <p
+                      className="text-xs mt-1"
+                      style={{ color: validations[f.kind]?.startsWith("✓") ? "var(--ok)" : "var(--danger)" }}
+                    >
+                      {validations[f.kind]}
+                    </p>
+                  )}
+                  {f.key === "gameDir" && ctx.resolved?.gameExe && (
+                    <p className="text-xs mt-1 tnum break-all" style={{ color: "var(--text-muted)" }}>
+                      {ctx.resolved.gameExe}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </Card>
+
+          <ProfilesPanel />
+        </div>
+
+        <SaveSlotsPanel />
+
+        <div className="flex flex-col gap-4">
+          <SnapshotsPanel />
+        </div>
+      </div>
+
+      {/* Live log drawer */}
+      <section className="l-card">
+        <button
+          type="button"
+          className="w-full flex items-center justify-between px-4 py-3 font-bold text-sm"
+          onClick={() => setLogOpen((o) => !o)}
+          aria-expanded={logOpen}
+        >
+          <span className="flex items-center gap-2">
+            {logOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+            Live Log
+            <span className="tnum font-normal text-xs" style={{ color: "var(--text-muted)" }}>
+              {ctx.logs.length} lines
+            </span>
+          </span>
+          {logOpen && (
+            <span className="flex items-center gap-3" onClick={(e) => e.stopPropagation()}>
+              <label className="flex items-center gap-1.5 text-xs font-normal cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoScroll}
+                  onChange={(e) => setAutoScroll(e.target.checked)}
+                />
+                Auto-scroll
+              </label>
+              <span
+                role="button"
+                tabIndex={0}
+                className="l-btn !min-h-[26px] !py-1"
+                onClick={() => ctx.clearLogs()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") ctx.clearLogs();
+                }}
+              >
+                <Trash2 size={13} /> Clear
+              </span>
+            </span>
+          )}
+        </button>
+        {logOpen && (
+          <div
+            ref={logRef}
+            className="px-4 pb-3 h-56 overflow-y-auto tnum text-xs leading-relaxed whitespace-pre-wrap break-all"
+            style={{ color: "var(--text-muted)" }}
+          >
+            {ctx.logs.length ? ctx.logs.join("\n") : "No log lines yet — launch the game or run diagnostics."}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
