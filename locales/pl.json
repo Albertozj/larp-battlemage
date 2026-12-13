@@ -564,6 +564,8 @@
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
-        "status.waits_frame_reset": "Oczekuje na reset klatki gry."
+        "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
+        "status.xess_answers": "XeSS aktywny.",
+        "status.xess_version_answers": "XeSS {0} aktywny."
     }
 }
