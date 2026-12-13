@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{LAYOUT, Page, UNTESTED_TABS, When, untested_tab};
 
 use crate::modules::gameinput::mouse;
 
@@ -74,87 +74,6 @@ struct Section {
 struct Tab {
     name: &'static str,
     sections: Vec<Section>,
-}
-
-/// The tested options' places: tab, then its sections and their keys. A
-/// key that is not an option is passed over; `*style` is the menu's style.
-const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
-    (
-        "look.tab.display",
-        &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
-            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
-            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
-            ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
-            ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
-        ],
-    ),
-    (
-        "look.tab.controls",
-        &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
-        ],
-    ),
-    (
-        "look.tab.hud",
-        &[
-            ("look.section.indicators", &["+advisor"]),
-            (
-                "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
-            ),
-            ("look.section.panel_small", &["+panel_small_detail"]),
-        ],
-    ),
-    (
-        "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
-    ),
-    (
-        "look.tab.upscaling",
-        &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
-        ],
-    ),
-    (
-        "look.tab.frames",
-        &[
-            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
-            ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex", "antilag2"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
-        ],
-    ),
-];
-
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
-
-fn untested_tab(key: &str) -> usize {
-    if key.contains("shadow") || key.starts_with("rt_") {
-        1
-    } else if key.starts_with("water") || key.starts_with("volumetrics") {
-        3
-    } else if key.starts_with("tex_")
-        || key.contains("lod")
-        || key.contains("texture")
-        || key.contains("mip")
-        || key.contains("cull")
-        || key.contains("decoration")
-        || key == "object_detail_distance"
-    {
-        2
-    } else {
-        0
-    }
 }
 
 /// The tabs with the options there are, every option in one of them.

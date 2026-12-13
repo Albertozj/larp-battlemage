@@ -93,6 +93,8 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        // SAFETY: as above.
+        crate::capture::snapshot_key(unsafe { GetAsyncKeyState(0x7B) } as u16 & 0x8000 != 0);
     }
 }
 
@@ -165,7 +167,7 @@ pub(super) fn generation_from(
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
 /// AMD's (one added to each), and whether a proxy swap chain (`xefg` / `slfg`) presents the
 /// generated frames (our presents then count only the title's).
-pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+pub(crate) fn generation() -> (u32, &'static str, bool, bool) {
     generation_from(
         crate::xefg::presents(),
         crate::xefg::shown_per_frame(),
@@ -203,6 +205,7 @@ pub(crate) use sampler::frame;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
+/// Sums use `f64` so long sessions never drift.
 pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
     let count = times.len();
     if count < 100 {
@@ -215,22 +218,232 @@ pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f
     samples.select_nth_unstable_by(one - 1, descending);
     let tail = &mut samples[..one];
     tail.sort_unstable_by(descending);
-    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+    let sum1: f64 = tail.iter().map(|&v| f64::from(v)).sum();
+    let sum01: f64 = tail[..tenth].iter().map(|&v| f64::from(v)).sum();
+    Some([(sum1 / one as f64) as f32, (sum01 / tenth as f64) as f32, tail[0]])
+}
+
+/// Lock-free title frame-time ring (16 KiB BSS, zero locks/allocs on present).
+/// Updated on every [`frame`] call even while F9 is `Off` or `Small`.
+const RING: usize = 4096;
+static FRAME_MS: [AtomicU32; RING] = [const { AtomicU32::new(0) }; RING];
+static HEAD: AtomicU64 = AtomicU64::new(0);
+static LAST_NS: AtomicU64 = AtomicU64::new(0);
+
+const TARGET_30_MS: f64 = 34.48;
+const TARGET_60_MS: f64 = 17.24;
+const RING_WINDOW_MS: f64 = 60_000.0;
+const RING_RATE_MS: f64 = 1_000.0;
+
+/// Records one title frame's elapsed time (ms) into the lock-free ring.
+fn record_ring() {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now_ns = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1;
+    let prev = LAST_NS.swap(now_ns, Ordering::AcqRel);
+    if prev == 0 || now_ns <= prev {
+        return;
+    }
+    let ms = (now_ns - prev) as f64 / 1_000_000.0;
+    if !(ms.is_finite() && ms > 0.0) {
+        return;
+    }
+    let slot = HEAD.load(Ordering::Relaxed);
+    FRAME_MS[(slot as usize) & (RING - 1)].store((ms as f32).to_bits(), Ordering::Relaxed);
+    HEAD.store(slot + 1, Ordering::Release);
+}
+
+/// Reads the newest up to `RING` valid frame times (ms), newest first.
+pub(super) fn read_ring_newest_first() -> Vec<f32> {
+    let head = HEAD.load(Ordering::Acquire);
+    let n = (head as usize).min(RING);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let idx = head.wrapping_sub(1 + i as u64) as usize & (RING - 1);
+        let bits = FRAME_MS[idx].load(Ordering::Relaxed);
+        if bits == 0 {
+            continue;
+        }
+        let ms = f32::from_bits(bits);
+        if ms.is_finite() && ms > 0.0 {
+            out.push(ms);
+        }
+    }
+    out
+}
+
+/// Summary computed from up to 60 s (`<= 4096` frames) of the lock-free ring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RingStats {
+    pub(crate) count: usize,
+    pub(crate) window_ms: f64,
+    pub(crate) fps_1s: Option<f64>,
+    pub(crate) frame_ms_1s: Option<f64>,
+    pub(crate) lows: Option<[f32; 3]>,
+    pub(crate) held_30_pct: Option<f64>,
+    pub(crate) held_60_pct: Option<f64>,
+    pub(crate) hitches: usize,
+}
+
+/// Pure telemetry aggregator scanning `newest_first` frame times (ms) up to 60 s
+/// (`<= RING` samples).
+pub(crate) fn compute_ring_stats(newest_first: impl IntoIterator<Item = f32>) -> RingStats {
+    let mut samples = Vec::new();
+    let mut window_ms = 0.0f64;
+    let mut n_1s = 0usize;
+    let mut sum_1s = 0.0f64;
+    let mut held_30_ms = 0.0f64;
+    let mut held_60_ms = 0.0f64;
+
+    for ms in newest_first.into_iter().take(RING) {
+        if !(ms.is_finite() && ms > 0.0) {
+            continue;
+        }
+        if !samples.is_empty() && window_ms >= RING_WINDOW_MS {
+            break;
+        }
+        let ms64 = f64::from(ms);
+        if sum_1s < RING_RATE_MS {
+            n_1s += 1;
+            sum_1s += ms64;
+        }
+        window_ms += ms64;
+        if ms64 <= TARGET_30_MS {
+            held_30_ms += ms64;
+        }
+        if ms64 <= TARGET_60_MS {
+            held_60_ms += ms64;
+        }
+        samples.push(ms);
+    }
+
+    let count = samples.len();
+    let (fps_1s, frame_ms_1s) = if n_1s > 0 && sum_1s > 0.0 {
+        (Some(n_1s as f64 * 1000.0 / sum_1s), Some(sum_1s / n_1s as f64))
+    } else {
+        (None, None)
+    };
+    let lows = frame_lows(samples.iter().copied());
+    let (held_30_pct, held_60_pct) = if count >= 10 && window_ms > 0.0 {
+        (
+            Some((held_30_ms / window_ms * 100.0).clamp(0.0, 100.0)),
+            Some((held_60_ms / window_ms * 100.0).clamp(0.0, 100.0)),
+        )
+    } else {
+        (None, None)
+    };
+    let hitches = if count > 0 {
+        let mut sorted = samples;
+        sorted.sort_unstable_by(f32::total_cmp);
+        let median = f64::from(sorted[sorted.len() / 2]);
+        let threshold = (1.5 * median).max(25.0);
+        sorted.iter().filter(|&&ms| f64::from(ms) > threshold).count()
+    } else {
+        0
+    };
+
+    RingStats {
+        count,
+        window_ms,
+        fps_1s,
+        frame_ms_1s,
+        lows,
+        held_30_pct,
+        held_60_pct,
+        hitches,
+    }
+}
+
+/// Snapshot of the last up to 60 s (`<= 4096` frames) from the lock-free ring.
+pub(crate) fn ring_stats() -> RingStats {
+    compute_ring_stats(read_ring_newest_first())
+}
+
+/// Explicit honest FG status line under the Medium panel header, omitted when `each <= 1`.
+pub(super) fn fg_status_line(each: u32, backend: &str, title_fps: Option<f64>) -> Option<String> {
+    if each <= 1 {
+        return None;
+    }
+    let real = title_fps.map_or_else(|| "-".to_owned(), |fps| format!("{fps:.0}"));
+    Some(format!("Real {real} · Shown {each}x ({backend}, framesPresented)"))
 }
 
 #[cfg(test)]
-#[test]
-fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
-    for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
-        let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
-        let got = frame_lows(times.iter().copied());
-        if n < 100 {
-            assert_eq!(got, None);
-            continue;
+mod ring_tests {
+    use super::*;
+
+    #[test]
+    fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
+        for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
+            let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
+            let got = frame_lows(times.iter().copied());
+            if n < 100 {
+                assert_eq!(got, None);
+                continue;
+            }
+            times.sort_by(|a, b| b.total_cmp(a));
+            let mean = |k: usize| (times[..k].iter().map(|&v| f64::from(v)).sum::<f64>() / k as f64) as f32;
+            assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
         }
-        times.sort_by(|a, b| b.total_cmp(a));
-        let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
-        assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+    }
+
+    #[test]
+    fn target_held_requires_ten_frames_and_is_time_weighted() {
+        let small = compute_ring_stats(vec![16.0; 9]);
+        assert_eq!(small.held_30_pct, None);
+        assert_eq!(small.held_60_pct, None);
+
+        // 9 frames at 10.0 ms (90 ms total, <= 17.24 and <= 34.48) + 1 frame at 110.0 ms (> 34.48)
+        // Total window = 200.0 ms -> time-weighted held = 90 / 200 = 45.0% (NOT 90% frame-count!).
+        let mut samples = vec![10.0f32; 9];
+        samples.push(110.0);
+        let stats = compute_ring_stats(samples);
+        assert!((stats.held_30_pct.unwrap() - 45.0).abs() < 1e-6);
+        assert!((stats.held_60_pct.unwrap() - 45.0).abs() < 1e-6);
+        // Median is 10.0 ms -> threshold = max(15.0, 25.0) = 25.0 -> 1 hitch (110.0 ms).
+        assert_eq!(stats.hitches, 1);
+
+        // 10 frames at 20.0 ms -> <= 34.48 (100% 30 fps) and > 17.24 (0% 60 fps), 0 hitches.
+        let stats30 = compute_ring_stats(vec![20.0; 10]);
+        assert!((stats30.held_30_pct.unwrap() - 100.0).abs() < 1e-6);
+        assert!((stats30.held_60_pct.unwrap() - 0.0).abs() < 1e-6);
+        assert_eq!(stats30.hitches, 0);
+    }
+
+    #[test]
+    fn ring_stats_caps_at_sixty_seconds_and_ring_size() {
+        // 5000 frames of 10 ms = 50 s, but capped at RING (4096) frames = 40.96 s.
+        let capped_ring = compute_ring_stats(vec![10.0; 5000]);
+        assert_eq!(capped_ring.count, RING);
+
+        // 1000 frames of 100 ms = 100 s, capped at 60 s (600 frames).
+        let capped_time = compute_ring_stats(vec![100.0; 1000]);
+        assert_eq!(capped_time.count, 600);
+        assert!((capped_time.window_ms - 60_000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hitch_threshold_uses_max_of_1_5x_median_and_25ms() {
+        // Median = 10 ms -> threshold = 25 ms (so 20 ms is NOT a hitch, 26 ms IS a hitch).
+        let mut s1 = vec![10.0f32; 18];
+        s1.push(20.0);
+        s1.push(26.0);
+        assert_eq!(compute_ring_stats(s1).hitches, 1);
+
+        // Median = 30 ms -> threshold = 45 ms (so 40 ms is NOT a hitch, 46 ms IS a hitch).
+        let mut s2 = vec![30.0f32; 18];
+        s2.push(40.0);
+        s2.push(46.0);
+        assert_eq!(compute_ring_stats(s2).hitches, 1);
+    }
+
+    #[test]
+    fn fg_status_line_omits_when_not_generating() {
+        assert_eq!(fg_status_line(0, "", Some(60.0)), None);
+        assert_eq!(fg_status_line(1, "XeSS", Some(60.0)), None);
+        assert_eq!(
+            fg_status_line(2, "XeSS", Some(60.0)).as_deref(),
+            Some("Real 60 · Shown 2x (XeSS, framesPresented)")
+        );
     }
 }
 
@@ -256,8 +469,6 @@ mod sampler {
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
-    /// The frames the lows and the longest frame are of: the last minute's.
-    const LOWS_OVER_MS: f32 = 60_000.0;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -269,10 +480,6 @@ mod sampler {
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
-        /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
-        /// and their sum.
-        minute: VecDeque<f32>,
-        minute_ms: f32,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
@@ -291,6 +498,7 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
+        super::record_ring();
         super::poll_key();
         let size = Size::of(toggles());
         if size == Size::Off {
@@ -308,12 +516,16 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.session != session(t)) {
+            let max_bars = graph(COLUMNS);
+            let mut recent = super::read_ring_newest_first();
+            recent.truncate(max_bars);
+            recent.reverse();
+            let mut times = VecDeque::with_capacity(max_bars + 1);
+            times.extend(recent);
             *held = Some(Sampler {
                 session: session(t),
                 last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
+                times,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
@@ -325,11 +537,6 @@ mod sampler {
             s.times.push_back(ms);
             while s.times.len() > graph(s.columns) {
                 s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
             }
         }
         s.last = now;
@@ -468,6 +675,7 @@ mod sampler {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
+            let stats = super::ring_stats();
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -475,10 +683,20 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, proxy_presents) = super::generation();
+            let title_fps = if n > 0 && sum > 0.0 {
+                Some(f64::from(n) * 1000.0 / f64::from(sum))
+            } else {
+                stats.fps_1s
+            };
+            let title_ms = if n > 0 && sum > 0.0 {
+                Some(f64::from(sum) / f64::from(n))
+            } else {
+                stats.frame_ms_1s
+            };
+            let (each, backend, _, proxy_presents) = super::generation();
             let shown = if proxy_presents {
                 // (XeSS-FG / Streamline present generated frames inside their swap chain: title rate times actual shown.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
+                (each > 1).then(|| title_fps.map(|fps| fps * f64::from(each))).flatten()
             } else {
                 match (self.presents.front(), self.presents.back()) {
                     (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
@@ -489,8 +707,8 @@ mod sampler {
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
-            if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+            if let (Some(fps), Some(ms)) = (title_fps, title_ms) {
+                let rate = format!("{fps:.0}");
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
@@ -500,12 +718,18 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                head.push(right(format!("{ms:.1} ms"), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if let Some(fg_line) = super::fg_status_line(each, backend, title_fps) {
+                rows.push(Row {
+                    band: Band::Plain,
+                    spans: vec![span(0, fg_line, Tone::Rgb(GENERATED))],
+                });
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -525,10 +749,10 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
-            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+            // The last minute's frames from the lock-free ring: the slowest
+            // hundredth and thousandth, longest, time-weighted target held,
+            // hitches, and non-consuming dropped-draw integrity counter.
+            if let Some([one, tenth, longest]) = stats.lows {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
@@ -537,6 +761,26 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
+            if let (Some(p30), Some(p60)) = (stats.held_30_pct, stats.held_60_pct) {
+                rows.push(line(
+                    larp_core::i18n::text("perf.target_held"),
+                    format!("30 fps {p30:.0}% · 60 fps {p60:.0}%"),
+                    Tone::Value,
+                ));
+            } else {
+                rows.push(line(larp_core::i18n::text("perf.target_held"), "-", Tone::Dim));
+            }
+            rows.push(line(
+                larp_core::i18n::text("perf.hitches"),
+                format!("{}", stats.hitches),
+                if stats.hitches > 0 { Tone::Fixed } else { Tone::Dim },
+            ));
+            let dropped = crate::draw::dropped_now();
+            rows.push(line(
+                larp_core::i18n::text("perf.dropped"),
+                format!("{dropped}"),
+                if dropped > 0 { Tone::Fixed } else { Tone::Dim },
+            ));
             // The card's last second, from the frame line.
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
@@ -564,8 +808,15 @@ mod sampler {
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                let figures = crate::cardmem::figures();
+                let target = figures.map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                if figures.is_some_and(|f| g[0][1] > f.target()) {
+                    rows.push(Row {
+                        band: Band::Plain,
+                        spans: vec![span(0, larp_core::i18n::text("perf.vram_over_target"), Tone::Fixed)],
+                    });
+                }
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(

@@ -835,6 +835,282 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
 
+/// Where a start option is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Store {
+    /// The menu's own file, by its key.
+    Menu,
+    /// `controls.ini`, by its key.
+    Controls,
+}
+
+/// A row the layer takes at its next start.
+#[derive(Clone, Copy, Debug)]
+pub struct Start {
+    pub key: &'static str,
+    pub store: Store,
+    /// Its values as kept and the message key of each one's name (or the
+    /// name itself when it has no key); the first is the default (except
+    /// `panel_scale`, see [`default_start_index`]).
+    pub values: &'static [(&'static str, &'static str)],
+    /// The variable or option of the command line that goes first.
+    pub first: Option<&'static str>,
+}
+
+pub const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
+pub const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+
+/// Every start option, by its key in [`LAYOUT`] (`+key`).
+pub const STARTS: &[Start] = &[
+    Start {
+        key: "vehicle_auto_center",
+        store: Store::Controls,
+        values: &[("1", "menu.choice.on"), ("auto", "menu.choice.auto"), ("0", "menu.choice.off")],
+        first: Some("LARP_VEHICLE_AUTO_CENTER"),
+    },
+    Start {
+        key: "sensitivity",
+        store: Store::Controls,
+        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
+        first: Some("LARP_MOUSE_SENS"),
+    },
+    Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
+    Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
+    Start {
+        key: "controls",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
+        first: Some("LARP_CONTROLS"),
+    },
+    Start {
+        key: "prompts",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
+        first: Some("LARP_PROMPTS"),
+    },
+    Start {
+        key: "ds_triggers",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_TRIGGERS"),
+    },
+    Start {
+        key: "ds_trigger_strength",
+        store: Store::Menu,
+        values: &[
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_lightbar",
+        store: Store::Menu,
+        values: &[
+            ("dynamic", "look.lightbar.dynamic"),
+            ("off", "menu.choice.off"),
+            ("blue", "look.lightbar.blue"),
+            ("red", "look.lightbar.red"),
+            ("amber", "look.lightbar.amber"),
+            ("magenta", "look.lightbar.magenta"),
+            ("white", "look.lightbar.white"),
+        ],
+        first: Some("LARP_DS_LIGHTBAR"),
+    },
+    Start {
+        key: "ds_haptics",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_HAPTICS"),
+    },
+    Start {
+        key: "haptics_gain",
+        store: Store::Menu,
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
+    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start {
+        key: "fg_backend",
+        store: Store::Menu,
+        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        first: Some("LARP_FG_BACKEND"),
+    },
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
+    Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
+    Start {
+        key: "panel_shown",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        first: None,
+    },
+    Start {
+        key: "panel_scale",
+        store: Store::Menu,
+        values: &[("50", "50%"), ("60", "60%"), ("70", "70%"), ("80", "80%"), ("90", "90%"), ("100", "100%"), ("110", "110%"), ("120", "120%"), ("130", "130%"), ("140", "140%"), ("150", "150%")],
+        first: Some("LARP_PANEL_SCALE"),
+    },
+    Start {
+        key: "panel_corner",
+        store: Store::Menu,
+        values: &[
+            ("top-left", "look.corner.top_left"),
+            ("top-right", "look.corner.top_right"),
+            ("bottom-left", "look.corner.bottom_left"),
+            ("bottom-right", "look.corner.bottom_right"),
+        ],
+        first: Some("LARP_PANEL_CORNER"),
+    },
+    Start {
+        key: "panel_opacity",
+        store: Store::Menu,
+        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("100", "100%")],
+        first: Some("LARP_PANEL_OPACITY"),
+    },
+    Start {
+        key: "panel_color",
+        store: Store::Menu,
+        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight"), ("emerald", "look.color.emerald")],
+        first: Some("LARP_PANEL_COLOR"),
+    },
+    Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
+    Start {
+        key: "display_mode",
+        store: Store::Menu,
+        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        first: Some("LARP_DISPLAY_MODE"),
+    },
+    Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
+    Start {
+        key: "stream_budget",
+        store: Store::Menu,
+        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        first: Some("--stream-budget"),
+    },
+    Start {
+        key: "card_budget",
+        store: Store::Menu,
+        values: &[("", "menu.value.default"), ("4096", "4096 MB"), ("6144", "6144 MB"), ("8192", "8192 MB"), ("10240", "10240 MB"), ("12288", "12288 MB")],
+        first: Some("--card-budget"),
+    },
+    Start {
+        key: "graphics_preset",
+        store: Store::Menu,
+        values: &[
+            ("performance", "menu.choice.performance"),
+            ("restore", "look.preset.performance.restore"),
+        ],
+        first: None,
+    },
+];
+
+/// The value index a start option has when the file has none: the first (`0`),
+/// except for `panel_scale`, whose default (`"100"`) sits in the middle so that
+/// smaller sizes come before it.
+pub fn default_start_index(s: &Start) -> usize {
+    if s.key == "panel_scale" {
+        s.values.iter().position(|(v, _)| *v == "100").unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// The tested options' places: tab, then its sections and their keys. A
+/// key that is not an option is passed over; `*style` is the menu's style.
+pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+    (
+        "look.tab.display",
+        &[
+            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
+            ("look.section.language", &["language"]),
+            ("look.section.weather", &["weather_fix"]),
+            ("look.section.output", &["+stretch"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+        ],
+    ),
+    (
+        "look.tab.controls",
+        &[
+            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+        ],
+    ),
+    (
+        "look.tab.hud",
+        &[
+            ("look.section.indicators", &["+advisor"]),
+            (
+                "look.section.panels",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+        ],
+    ),
+    (
+        "look.tab.memory",
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+    ),
+    (
+        "look.tab.upscaling",
+        &[
+            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+        ],
+    ),
+    (
+        "look.tab.frames",
+        &[
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
+            ("look.section.compat", &["+mfg_unlocker"]),
+            ("look.section.latency", &["reflex", "antilag2"]),
+            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+        ],
+    ),
+];
+
+/// The untested options' tabs, by their keys.
+pub const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+
+pub fn untested_tab(key: &str) -> usize {
+    if key.contains("shadow") || key.starts_with("rt_") {
+        1
+    } else if key.starts_with("water") || key.starts_with("volumetrics") {
+        3
+    } else if key.starts_with("tex_")
+        || key.contains("lod")
+        || key.contains("texture")
+        || key.contains("mip")
+        || key.contains("cull")
+        || key.contains("decoration")
+        || key == "object_detail_distance"
+    {
+        2
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod picture_effect_tests {
     use super::{Kind, SETTINGS, Setting, Target, When};
@@ -974,5 +1250,22 @@ mod renamed_tests {
             got,
             vec![("dlss", 1.0), ("fsr", 2.0), ("mvfg", 3.0), ("ditto", 4.0), ("xess", 5.0)]
         );
+    }
+
+    #[test]
+    fn promoted_starts_layout_and_defaults_stay_intact() {
+        use super::{LAYOUT, STARTS, UNTESTED_TABS, default_start_index, untested_tab};
+        assert_eq!(STARTS.len(), 26);
+        let scale = STARTS.iter().find(|s| s.key == "panel_scale").expect("panel_scale");
+        assert_eq!(scale.values[default_start_index(scale)].0, "100");
+        let color = STARTS.iter().find(|s| s.key == "panel_color").expect("panel_color");
+        assert_eq!(default_start_index(color), 0);
+        assert!(color.values.contains(&("emerald", "look.color.emerald")));
+        assert_eq!(LAYOUT.len(), 6);
+        assert_eq!(UNTESTED_TABS.len(), 4);
+        assert_eq!(untested_tab("rt_local_shadows"), 1);
+        assert_eq!(untested_tab("water_quality"), 3);
+        assert_eq!(untested_tab("texture_level_bias"), 2);
+        assert_eq!(untested_tab("tree_quality"), 0);
     }
 }

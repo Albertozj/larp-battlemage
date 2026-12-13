@@ -484,15 +484,33 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows the next size or hides the panel.
-/// The title is not given the key.
+/// The performance panel's key, F9 (`larp_gpu::overlay::perf`), and the
+/// crash/debug snapshot key, F12 (`larp_gpu::capture`): neither is passed to
+/// the title.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
-    // (The panel also reads the key itself now and then, for when the title does not poll.)
+    const F12: u8 = 0x7B;
+    // (The panel also reads both keys itself now and then, for when the title does not poll.)
     larp_gpu::overlay::perf::key(keys.iter().any(|k| k.virtual_key == F9));
-    keys.retain(|k| k.virtual_key != F9);
+    larp_gpu::capture::snapshot_key(keys.iter().any(|k| k.virtual_key == F12));
+    keys.retain(|k| k.virtual_key != F9 && k.virtual_key != F12);
     keys
+}
+
+#[cfg(test)]
+#[test]
+fn perf_key_strips_f9_and_f12_without_touching_f6() {
+    let input = vec![
+        KeyState { virtual_key: 0x75, ..Default::default() }, // F6 (cursor capture)
+        KeyState { virtual_key: 0x78, ..Default::default() }, // F9
+        KeyState { virtual_key: 0x7B, ..Default::default() }, // F12
+        KeyState { virtual_key: b'W', ..Default::default() },
+    ];
+    let out = perf_key(input);
+    let vks: Vec<u8> = out.iter().map(|k| k.virtual_key).collect();
+    assert_eq!(vks, vec![0x75, b'W']);
+    // Release F9 and F12 edges so static state stays clean.
+    let _ = perf_key(Vec::new());
 }
 
 /// The diagnostics keys: F7 (frame capture), F8 (pass recorder).

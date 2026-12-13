@@ -1712,3 +1712,605 @@ mod probe_shape_tests {
         }
     }
 }
+
+// =========================================================================
+// Race-free F12 (`VK_F12`, 0x7B) crash/debug snapshot (BMP + .txt sidecar)
+// =========================================================================
+
+static SNAPSHOT_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SNAPSHOT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SNAPSHOT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Registers the directory where F12 snapshots (`snap-*.bmp` and `.txt`) are written.
+/// Called once at startup by the runner (`data/<TitleId>/snapshots`).
+pub fn set_snapshot_dir(dir: PathBuf) {
+    let _ = SNAPSHOT_DIR.set(dir);
+}
+
+/// F12 seen held or not (by gameinput or foreground-gated `perf::poll_key`):
+/// rising edge queues one snapshot on the next host present.
+pub fn snapshot_key(held: bool) {
+    if SNAPSHOT_HELD.swap(held, std::sync::atomic::Ordering::AcqRel) != held && held {
+        SNAPSHOT_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Consumes a queued F12 snapshot trigger once per frame on the present thread.
+pub(crate) fn take_snapshot() -> bool {
+    SNAPSHOT_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+struct SnapshotTelemetry {
+    utc: (i32, u32, u32, u32, u32, u32),
+    frame: u64,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+    paper_white: f32,
+    ring: crate::overlay::perf::RingStats,
+    dropped: u64,
+    fg_each: u32,
+    fg_backend: &'static str,
+    fg_proxy: bool,
+    commit_bytes: u64,
+    vram_used: Option<u64>,
+    vram_target: Option<u64>,
+    vram_budget: Option<u64>,
+    dlss_status: String,
+    dlssfg_status: String,
+    xefg_status: String,
+}
+
+/// Maps the already-fenced readback buffer on the present thread, copies raw
+/// rows (respecting `footprint.Offset`) into an owned `Vec<u8>`, unmaps
+/// immediately, and spawns a worker thread to encode the BMP and write the
+/// `.txt` telemetry sidecar. Zero COM pointers cross threads.
+pub(crate) fn save_snapshot_read_back(
+    frame: u64,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let Some(dir) = SNAPSHOT_DIR.get().cloned() else {
+        tracing::warn!(frame, "snapshot: snapshot directory not registered; skipping F12 snapshot");
+        return;
+    };
+    let f = footprint.Footprint;
+    let offset = footprint.Offset as usize;
+    let pitch = f.RowPitch as usize;
+    let height = f.Height as usize;
+    let Some(len) = pitch.checked_mul(height) else {
+        return;
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: `Host::present` executed `&p.copy` synchronously (`slot = None`)
+    // and waited on the GPU fence before calling this function.
+    let raw = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            tracing::warn!(frame, "snapshot: failed to map readback buffer");
+            return;
+        }
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>().add(offset), len).to_vec();
+        buffer.Unmap(0, None);
+        bytes
+    };
+
+    let (fg_each, fg_backend, _, fg_proxy) = crate::overlay::perf::generation();
+    let vram = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| (g[0][1], g[0][0]));
+    let vram_target = crate::cardmem::figures().map(|fig| fig.target());
+    let telemetry = SnapshotTelemetry {
+        utc: utc_now_parts(),
+        frame,
+        width: f.Width,
+        height: f.Height,
+        format: f.Format,
+        hdr_active: crate::hdr::hdr_active(),
+        paper_white: crate::hdr::paper_white(),
+        ring: crate::overlay::perf::ring_stats(),
+        dropped: crate::draw::dropped_now(),
+        fg_each,
+        fg_backend,
+        fg_proxy,
+        commit_bytes: crate::host::private_bytes(),
+        vram_used: vram.map(|v| v.0),
+        vram_target,
+        vram_budget: vram.map(|v| v.1),
+        dlss_status: crate::dlss::status(),
+        dlssfg_status: crate::dlssfg::status(),
+        xefg_status: crate::xefg::menu_status(),
+    };
+
+    let _ = std::thread::Builder::new()
+        .name("larp-f12-snapshot".to_owned())
+        .spawn(move || {
+            if let Err(e) = larp_core::ensure_outside_repo(&dir) {
+                tracing::warn!(path = %dir.display(), error = %e, "snapshot: refusing to write inside repo");
+                return;
+            }
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                tracing::warn!(path = %dir.display(), error = %e, "snapshot: failed to create snapshot folder");
+                return;
+            }
+            let (year, month, day, hour, min, sec) = telemetry.utc;
+            let stem = format!(
+                "snap-{year:04}{month:02}{day:02}-{hour:02}{min:02}{sec:02}-f{}",
+                telemetry.frame
+            );
+            let conversion = match encode_snapshot_bmp(
+                telemetry.width,
+                telemetry.height,
+                pitch,
+                telemetry.format,
+                telemetry.hdr_active,
+                telemetry.paper_white,
+                &raw,
+            ) {
+                Some((bmp, label)) => {
+                    let bmp_path = dir.join(format!("{stem}.bmp"));
+                    if let Err(e) = std::fs::write(&bmp_path, bmp) {
+                        tracing::warn!(path = %bmp_path.display(), error = %e, "snapshot: failed to write BMP");
+                    } else {
+                        tracing::info!(frame = telemetry.frame, path = %bmp_path.display(), "snapshot: saved F12 snapshot");
+                    }
+                    label
+                }
+                None => {
+                    tracing::warn!(
+                        frame = telemetry.frame,
+                        format = telemetry.format.0,
+                        "snapshot: unsupported swapchain format for BMP; writing sidecar only"
+                    );
+                    "unsupported"
+                }
+            };
+            let txt_path = dir.join(format!("{stem}.txt"));
+            let sidecar = format_snapshot_sidecar(&telemetry, conversion);
+            if let Err(e) = std::fs::write(&txt_path, sidecar) {
+                tracing::warn!(path = %txt_path.display(), error = %e, "snapshot: failed to write sidecar");
+            }
+        });
+}
+
+fn utc_now_parts() -> (i32, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    utc_parts_from_unix_secs(secs)
+}
+
+fn utc_parts_from_unix_secs(secs: u64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as u32;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u32, d as u32, hour, min, sec)
+}
+
+fn dxgi_format_name(format: DXGI_FORMAT) -> &'static str {
+    match format {
+        DXGI_FORMAT_B8G8R8A8_UNORM => "DXGI_FORMAT_B8G8R8A8_UNORM",
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => "DXGI_FORMAT_B8G8R8A8_UNORM_SRGB",
+        DXGI_FORMAT_R8G8B8A8_UNORM => "DXGI_FORMAT_R8G8B8A8_UNORM",
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => "DXGI_FORMAT_R8G8B8A8_UNORM_SRGB",
+        DXGI_FORMAT_R10G10B10A2_UNORM => "DXGI_FORMAT_R10G10B10A2_UNORM",
+        DXGI_FORMAT_R16G16B16A16_FLOAT => "DXGI_FORMAT_R16G16B16A16_FLOAT",
+        _ => "DXGI_FORMAT_OTHER",
+    }
+}
+
+/// Inverse of ST.2084 PQ EOTF (`overlay.rs:738-765`): normalized PQ `[0, 1]` -> nits `[0, 10000]`.
+fn pq_to_nits(pq: f32) -> f32 {
+    const PQ_M1: f32 = 0.159_301_76;
+    const PQ_M2: f32 = 78.843_75;
+    const PQ_C1: f32 = 0.835_937_5;
+    const PQ_C2: f32 = 18.851_563;
+    const PQ_C3: f32 = 18.687_5;
+    let p = pq.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
+    let num = (p - PQ_C1).max(0.0);
+    let den = (PQ_C2 - PQ_C3 * p).max(1e-12);
+    (num / den).powf(1.0 / PQ_M1) * 10_000.0
+}
+
+/// Exact inverse of `BT709_TO_BT2020` in `overlay.rs:740-744`.
+fn bt2020_to_bt709(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [
+        1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b,
+        -0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b,
+        -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b,
+    ]
+}
+
+/// Smooth C1 Reinhard highlight roll-off: preserves linear SDR up to `0.8` and
+/// rolls off highlights (including `> 1.0`) smoothly into `(0.8, 1.0)`.
+fn reinhard_rolloff(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x <= KNEE {
+        return x;
+    }
+    let over = x - KNEE;
+    KNEE + HEADROOM * (over / (HEADROOM + over))
+}
+
+fn linear_to_srgb_u8(x: f32) -> u8 {
+    let x = x.clamp(0.0, 1.0);
+    let s = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// IEEE 754 binary16 (`f16`) -> `f32` decoder (zero external crates).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = u32::from(bits & 0x3FF);
+    let f_bits = match exp {
+        0 => {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e: i32 = -14;
+                while (m & 0x400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3FF;
+                sign | (((e + 127) as u32) << 23) | (m << 13)
+            }
+        }
+        0x1F => sign | (0xFF << 23) | (mant << 13),
+        _ => sign | ((u32::from(exp) + 112) << 23) | (mant << 13),
+    };
+    f32::from_bits(f_bits)
+}
+
+/// Converts raw readback rows in any of the 4 swapchain formats into a bottom-up
+/// 24-bit `BI_RGB` BMP (`(w * 3 + 3) & !3` row padding), returning `(bmp_bytes, conversion_label)`.
+fn encode_snapshot_bmp(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    hdr_active: bool,
+    paper_white: f32,
+    raw: &[u8],
+) -> Option<(Vec<u8>, &'static str)> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (src_bpp, label): (usize, &'static str) = match format {
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => (4, "B8G8R8A8 -> BGR24"),
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => (4, "R8G8B8A8 -> BGR24"),
+        DXGI_FORMAT_R10G10B10A2_UNORM if hdr_active => (4, "R10G10B10A2_UNORM (HDR10 PQ -> BT.709 Reinhard sRGB)"),
+        DXGI_FORMAT_R10G10B10A2_UNORM => (4, "R10G10B10A2_UNORM (SDR 10-bit -> 8-bit)"),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => (8, "R16G16B16A16_FLOAT (scRGB -> Reinhard sRGB)"),
+        _ => return None,
+    };
+    if pitch < w.checked_mul(src_bpp)? || raw.len() < pitch.checked_mul(h)? {
+        return None;
+    }
+
+    let dst_stride = (w * 3 + 3) & !3;
+    let pixel_bytes = dst_stride.checked_mul(h)?;
+    let file_size = 54usize.checked_add(pixel_bytes)?;
+    let mut out = vec![0u8; file_size];
+
+    // BITMAPFILEHEADER (14 bytes)
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
+
+    // BITMAPINFOHEADER (40 bytes), positive height = bottom-up BI_RGB
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(height as i32).to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24u16.to_le_bytes());
+    out[30..34].copy_from_slice(&0u32.to_le_bytes());
+    out[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+
+    let pw = paper_white.max(1.0);
+    let scrgb_scale = 80.0 / paper_white.max(80.0);
+
+    for dy in 0..h {
+        let sy = h - 1 - dy;
+        let src_row = &raw[sy * pitch..sy * pitch + w * src_bpp];
+        let dst_row = &mut out[54 + dy * dst_stride..54 + dy * dst_stride + w * 3];
+
+        match format {
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                }
+            }
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM if hdr_active => {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                    let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    let r2020 = pq_to_nits((v & 0x3FF) as f32 / 1023.0);
+                    let g2020 = pq_to_nits(((v >> 10) & 0x3FF) as f32 / 1023.0);
+                    let b2020 = pq_to_nits(((v >> 20) & 0x3FF) as f32 / 1023.0);
+                    let [r709, g709, b709] = bt2020_to_bt709(r2020, g2020, b2020);
+                    d[0] = linear_to_srgb_u8(reinhard_rolloff((b709 / pw).max(0.0)));
+                    d[1] = linear_to_srgb_u8(reinhard_rolloff((g709 / pw).max(0.0)));
+                    d[2] = linear_to_srgb_u8(reinhard_rolloff((r709 / pw).max(0.0)));
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM => {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                    let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    let r = (((v & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let g = ((((v >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let b = ((((v >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                    d[0] = b;
+                    d[1] = g;
+                    d[2] = r;
+                }
+            }
+            DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                for (s, d) in src_row.chunks_exact(8).zip(dst_row.chunks_exact_mut(3)) {
+                    let r = f16_to_f32(u16::from_le_bytes([s[0], s[1]])) * scrgb_scale;
+                    let g = f16_to_f32(u16::from_le_bytes([s[2], s[3]])) * scrgb_scale;
+                    let b = f16_to_f32(u16::from_le_bytes([s[4], s[5]])) * scrgb_scale;
+                    d[0] = linear_to_srgb_u8(reinhard_rolloff(if b.is_finite() { b.max(0.0) } else { 0.0 }));
+                    d[1] = linear_to_srgb_u8(reinhard_rolloff(if g.is_finite() { g.max(0.0) } else { 0.0 }));
+                    d[2] = linear_to_srgb_u8(reinhard_rolloff(if r.is_finite() { r.max(0.0) } else { 0.0 }));
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    Some((out, label))
+}
+
+fn format_snapshot_sidecar(t: &SnapshotTelemetry, conversion: &str) -> String {
+    use std::fmt::Write;
+    let (year, month, day, hour, min, sec) = t.utc;
+    let mut s = String::with_capacity(1024);
+    let _ = writeln!(s, "timestamp_utc={year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z");
+    let _ = writeln!(s, "frame={}", t.frame);
+    let _ = writeln!(s, "sync_frame=1");
+    let _ = writeln!(s, "overlay_included=false");
+    let _ = writeln!(
+        s,
+        "dimensions={}x{}\ndxgi_format={} ({})\nconversion={conversion}",
+        t.width, t.height, dxgi_format_name(t.format), t.format.0
+    );
+    let _ = writeln!(s, "hdr_active={}\npaper_white_nits={:.1}", t.hdr_active, t.paper_white);
+
+    let r = &t.ring;
+    let _ = writeln!(s, "ring_samples={}\nring_window_ms={:.1}", r.count, r.window_ms);
+    match (r.fps_1s, r.frame_ms_1s) {
+        (Some(fps), Some(ms)) => {
+            let _ = writeln!(s, "game_fps={fps:.2}\ngame_frame_ms={ms:.2}");
+        }
+        _ => {
+            let _ = writeln!(s, "game_fps=-\ngame_frame_ms=-");
+        }
+    }
+    match r.lows {
+        Some([one, tenth, longest]) => {
+            let _ = writeln!(s, "low_1pct_fps={:.2}\nlow_1pct_ms={one:.2}", 1000.0 / f64::from(one.max(0.001)));
+            let _ = writeln!(s, "low_01pct_fps={:.2}\nlow_01pct_ms={tenth:.2}", 1000.0 / f64::from(tenth.max(0.001)));
+            let _ = writeln!(s, "longest_ms={longest:.2}");
+        }
+        None => {
+            let _ = writeln!(s, "low_1pct_fps=-\nlow_1pct_ms=-\nlow_01pct_fps=-\nlow_01pct_ms=-\nlongest_ms=-");
+        }
+    }
+    match (r.held_30_pct, r.held_60_pct) {
+        (Some(p30), Some(p60)) => {
+            let _ = writeln!(s, "target_held_30_pct={p30:.2}\ntarget_held_60_pct={p60:.2}");
+        }
+        _ => {
+            let _ = writeln!(s, "target_held_30_pct=-\ntarget_held_60_pct=-");
+        }
+    }
+    let _ = writeln!(s, "hitches={}", r.hitches);
+    let _ = writeln!(s, "dropped_draws={}", t.dropped);
+    let _ = writeln!(
+        s,
+        "fg_each={}\nfg_backend={}\nfg_proxy={}",
+        t.fg_each,
+        if t.fg_backend.is_empty() { "none" } else { t.fg_backend },
+        t.fg_proxy
+    );
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let _ = writeln!(s, "commit_mb={:.1}", mb(t.commit_bytes));
+    let _ = writeln!(
+        s,
+        "vram_used_mb={}\nvram_target_mb={}\nvram_budget_mb={}",
+        t.vram_used.map_or_else(|| "-".to_owned(), |b| format!("{:.1}", mb(b))),
+        t.vram_target.map_or_else(|| "-".to_owned(), |b| format!("{:.1}", mb(b))),
+        t.vram_budget.map_or_else(|| "-".to_owned(), |b| format!("{:.1}", mb(b))),
+    );
+    let _ = writeln!(s, "dlss_status={}", t.dlss_status);
+    let _ = writeln!(s, "dlssfg_status={}", t.dlssfg_status);
+    let _ = writeln!(s, "xefg_status={}", t.xefg_status);
+    s
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn utc_parts_handles_epoch_and_leap_day() {
+        assert_eq!(utc_parts_from_unix_secs(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(utc_parts_from_unix_secs(1_709_164_800), (2024, 2, 29, 0, 0, 0));
+        assert_eq!(utc_parts_from_unix_secs(1_735_689_599), (2024, 12, 31, 23, 59, 59));
+    }
+
+    #[test]
+    fn f16_decoder_handles_zero_normals_subnormals_negatives_and_nonfinite() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xBC00), -1.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0x4000), 2.0);
+        assert!((f16_to_f32(0x0001) - 2.0f32.powi(-24)).abs() < 1e-12);
+        assert!(f16_to_f32(0x7C00).is_infinite());
+        assert!(f16_to_f32(0x7E00).is_nan());
+    }
+
+    #[test]
+    fn bmp_encoder_handles_bgra_rgba_padding_and_bottom_up_order() {
+        // 3x2 image: row stride = (3 * 3 + 3) & !3 = 12 bytes (3 bytes zero padding per row).
+        // Source row pitch = 16 (4 bytes trailing padding per row).
+        let mut rgba = vec![0u8; 16 * 2];
+        // Top row (sy = 0): red, green, blue
+        rgba[0..4].copy_from_slice(&[255, 0, 0, 255]);
+        rgba[4..8].copy_from_slice(&[0, 255, 0, 255]);
+        rgba[8..12].copy_from_slice(&[0, 0, 255, 255]);
+        // Bottom row (sy = 1): white, black, cyan
+        rgba[16..20].copy_from_slice(&[255, 255, 255, 255]);
+        rgba[20..24].copy_from_slice(&[0, 0, 0, 255]);
+        rgba[24..28].copy_from_slice(&[0, 200, 100, 255]);
+
+        let (bmp, label) = encode_snapshot_bmp(3, 2, 16, DXGI_FORMAT_R8G8B8A8_UNORM, false, 150.0, &rgba).unwrap();
+        assert_eq!(label, "R8G8B8A8 -> BGR24");
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(bmp.len(), 54 + 12 * 2);
+        // BMP dy = 0 is source bottom row (sy = 1), BGR order + 3 zero pad bytes
+        assert_eq!(&bmp[54..66], &[255, 255, 255, 0, 0, 0, 100, 200, 0, 0, 0, 0]);
+        // BMP dy = 1 is source top row (sy = 0), BGR order
+        assert_eq!(&bmp[66..78], &[0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 0, 0]);
+
+        // Direct BGRA8 preserves channel bytes without swapping.
+        let (bmp_bgra, _) = encode_snapshot_bmp(3, 2, 16, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, false, 150.0, &rgba).unwrap();
+        assert_eq!(&bmp_bgra[66..75], &[255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn bmp_encoder_handles_r10g10b10a2_sdr_and_hdr10_pq_roundtrip() {
+        // SDR 10-bit: pure red (r=1023, g=0, b=0) -> BGR [0, 0, 255]
+        let word_red: u32 = 0x3FF | (3 << 30);
+        let (bmp_sdr, _) = encode_snapshot_bmp(1, 1, 4, DXGI_FORMAT_R10G10B10A2_UNORM, false, 150.0, &word_red.to_le_bytes()).unwrap();
+        assert_eq!(&bmp_sdr[54..57], &[0, 0, 255]);
+
+        // HDR10 PQ: encode mid-grey SDR white (0.5 linear * 150 nits = 75 nits) into PQ, verify round-trip!
+        let nits = 75.0f32;
+        let q = (nits / 10_000.0).powf(0.159_301_76);
+        let pq = ((0.835_937_5 + 18.851_563 * q) / (1.0 + 18.687_5 * q)).powf(78.843_75);
+        let c10 = (pq * 1023.0).round() as u32;
+        let word_grey = c10 | (c10 << 10) | (c10 << 20);
+        let (bmp_hdr, _) = encode_snapshot_bmp(1, 1, 4, DXGI_FORMAT_R10G10B10A2_UNORM, true, 150.0, &word_grey.to_le_bytes()).unwrap();
+        // 0.5 linear -> sRGB ~ 0.735 * 255 = 188
+        let expected = linear_to_srgb_u8(0.5);
+        for ch in &bmp_hdr[54..57] {
+            assert!((*ch as i32 - expected as i32).abs() <= 2, "got {ch}, expected ~{expected}");
+        }
+    }
+
+    #[test]
+    fn bmp_encoder_handles_scrgb_f16_clamping_and_rolloff() {
+        // 2 pixels: pixel 0 = (-0.5, 0.5, 1.0) at paper_white=80 -> linear (0.0, 0.5, 1.0)
+        //           pixel 1 = (10.0, 10.0, 10.0) highlight -> monotonically brighter than 1.0, <= 255
+        let mut raw = Vec::new();
+        for bits in [0xB800u16, 0x3800, 0x3C00, 0x3C00, 0x4900, 0x4900, 0x4900, 0x3C00] {
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+        let (bmp, _) = encode_snapshot_bmp(2, 1, 16, DXGI_FORMAT_R16G16B16A16_FLOAT, true, 80.0, &raw).unwrap();
+        let p0 = &bmp[54..57]; // [B, G, R]
+        let p1 = &bmp[57..60];
+        assert_eq!(p0[2], 0); // clamped negative R
+        assert_eq!(p0[1], linear_to_srgb_u8(0.5));
+        assert!(p0[0] > p0[1] && p0[0] < 255); // 1.0 rolled off cleanly near white
+        assert!(p1[0] > p0[0]); // 10.0 brighter than 1.0, never overflows
+    }
+
+    #[test]
+    fn snapshot_key_triggers_once_per_rising_edge() {
+        snapshot_key(false);
+        let _ = take_snapshot();
+        snapshot_key(true);
+        assert!(take_snapshot());
+        // Still held: must not re-trigger.
+        snapshot_key(true);
+        assert!(!take_snapshot());
+        // Release then press again: triggers once.
+        snapshot_key(false);
+        assert!(!take_snapshot());
+        snapshot_key(true);
+        assert!(take_snapshot());
+        snapshot_key(false);
+    }
+
+    #[test]
+    fn sidecar_includes_required_fields() {
+        let t = SnapshotTelemetry {
+            utc: (2026, 12, 13, 23, 45, 1),
+            frame: 42,
+            width: 2560,
+            height: 1440,
+            format: DXGI_FORMAT_R10G10B10A2_UNORM,
+            hdr_active: true,
+            paper_white: 200.0,
+            ring: crate::overlay::perf::compute_ring_stats(vec![16.0; 120]),
+            dropped: 3,
+            fg_each: 2,
+            fg_backend: "XeSS",
+            fg_proxy: true,
+            commit_bytes: 4u64 << 30,
+            vram_used: Some(7u64 << 30),
+            vram_target: Some(8u64 << 30),
+            vram_budget: Some(11u64 << 30),
+            dlss_status: "XeSS 2.1".to_owned(),
+            dlssfg_status: "XeSS 2x".to_owned(),
+            xefg_status: "Intel XeSS generates: 2x".to_owned(),
+        };
+        let txt = format_snapshot_sidecar(&t, "R10G10B10A2_UNORM (HDR10 PQ -> BT.709 Reinhard sRGB)");
+        for needle in [
+            "timestamp_utc=2026-12-13T23:45:01Z",
+            "frame=42",
+            "sync_frame=1",
+            "overlay_included=false",
+            "dimensions=2560x1440",
+            "DXGI_FORMAT_R10G10B10A2_UNORM",
+            "hdr_active=true",
+            "paper_white_nits=200.0",
+            "target_held_30_pct=100.00",
+            "target_held_60_pct=100.00",
+            "hitches=0",
+            "dropped_draws=3",
+            "fg_each=2",
+            "fg_backend=XeSS",
+            "dlss_status=XeSS 2.1",
+            "dlssfg_status=XeSS 2x",
+            "xefg_status=Intel XeSS generates: 2x",
+        ] {
+            assert!(txt.contains(needle), "missing {needle:?} in:\n{txt}");
+        }
+    }
+}

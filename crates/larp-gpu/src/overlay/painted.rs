@@ -51,13 +51,26 @@ pub(super) fn frame(presents: u64) {
     if super::perf::size() != super::perf::Size::Small {
         return;
     }
-    let r = held.get_or_insert_with(|| Recorder {
-        start: Instant::now(),
-        minute: VecDeque::new(),
-        counts: (presents, 0.0, 0),
-        last_paint: -1e9,
-        last_frame: None,
-        to_paint: painter(),
+    let r = held.get_or_insert_with(|| {
+        // Pre-seed from the lock-free ring so toggling Off/Medium -> Small shows
+        // immediate 1%/0.1% lows instead of waiting 100-1000 frames.
+        let mut minute = VecDeque::new();
+        let mut age = 0.0f64;
+        for ms in super::perf::read_ring_newest_first() {
+            if !minute.is_empty() && age >= MINUTE_MS {
+                break;
+            }
+            minute.push_front((-age, ms));
+            age += f64::from(ms);
+        }
+        Recorder {
+            start: Instant::now(),
+            minute,
+            counts: (presents, 0.0, 0),
+            last_paint: -1e9,
+            last_frame: None,
+            to_paint: painter(),
+        }
     });
     let at = Instant::now();
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
@@ -113,12 +126,18 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
+        let low01_fps = if self.minute.len() >= 1000 {
+            lows.map(|[_, tenth, _]| 1000.0 / f64::from(tenth))
+        } else {
+            None
+        };
         let (times, _, amd, proxy_presents) = generation;
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
+            low01_fps,
             generation: (times, amd),
             // Through XeSS-FG or Streamline our presents are the title's: the generated ones are
             // presented inside the proxy swap chain (`times` is the actual `framesPresented`).
@@ -256,7 +275,14 @@ mod tests {
         assert!(recorder_with(100).snapshot(1000.0, 0).counted);
         let mut r = recorder_with(200);
         r.minute[0].1 = 90.0;
-        assert_eq!(r.snapshot(2000.0, 0).low1_fps, 20.0);
+        let s200 = r.snapshot(2000.0, 0);
+        assert_eq!(s200.low1_fps, 20.0);
+        assert_eq!(s200.low01_fps, None);
+        assert_eq!(recorder_with(999).snapshot(2000.0, 0).low01_fps, None);
+        let mut r1000 = recorder_with(1000);
+        r1000.minute[0].1 = 50.0;
+        let s1000 = r1000.snapshot(2000.0, 0);
+        assert_eq!(s1000.low01_fps, Some(20.0));
     }
 
     #[test]
@@ -309,6 +335,7 @@ mod tests {
                 fps: 60.0,
                 frame_ms: 16.7,
                 low1_fps: 56.0,
+                low01_fps: Some(48.0),
                 generation: (2, false),
                 screen_fps: 120.0,
                 counted: true,

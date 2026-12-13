@@ -32,6 +32,10 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         if s.counted {
             parts.push(("1%".into(), 400, O_LABEL));
             parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
+            if let Some(low01) = s.low01_fps {
+                parts.push(("0.1%".into(), 400, O_LABEL));
+                parts.push((format!("{low01:.0}"), 600, O_WHITE));
+            }
         }
     }
     let size = 18.0;
@@ -46,6 +50,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
                 && parts[i - 1].1 == 400
                 && parts[i - 1].0 != "FG"
                 && parts[i - 1].0 != "1%"
+                && parts[i - 1].0 != "0.1%"
             {
                 14.0
             } else {

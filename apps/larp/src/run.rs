@@ -79,6 +79,8 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let snapshots = cfg.data_subdir(&format!("{:08X}", title.id))?.join("snapshots");
+    larp_gpu::capture::set_snapshot_dir(snapshots);
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -1083,6 +1085,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "violet" => Some("violet"),
             "brown" => Some("brown"),
             "midnight" => Some("midnight"),
+            "emerald" => Some("emerald"),
             _ => None,
         }),
     ];
