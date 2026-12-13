@@ -2089,21 +2089,30 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        // Else placed with other copies (`crate::copyheaps` 256 KiB heaps on
+        // constrained/non-tight native Windows AMD GPUs or as overflow fallback
+        // before committed allocations; `crate::ownedslab` 16 MiB slabs
+        // elsewhere), zeroed as a committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
+        let place_copyheap = || {
+            crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
+        };
+        let mut place_slab = || {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
             slab = Some(placed);
             Some(buffer)
-        });
+        };
+        let pooled = if crate::cardmem::prefer_copyheaps_first() {
+            pooled.or_else(place_copyheap).or_else(&mut place_slab)
+        } else {
+            pooled.or_else(&mut place_slab).or_else(place_copyheap)
+        };
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
-                .or_else(|| host()?.owned_title_buffer(size, None))?,
+            None => host()?.owned_title_buffer(size, None)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -4142,6 +4151,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         crate::descriptor::stage::changed,
         crate::host::retire,
     );
+}
+
+/// Whether `buffer` is the copy of a title buffer that holds `address`. Makes
+/// none.
+pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .any(|(_, e)| e.end > address && e.shadow.as_ref().is_some_and(|s| s.buffer == *buffer))
 }
 
 /// The title buffer holding `address`, as (start, length), without making

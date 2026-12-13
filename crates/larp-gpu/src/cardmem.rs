@@ -309,65 +309,232 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// title's resources share pages (`crate::poolheap`), as far as is known
+/// now: on a UMA host, on a card whose budget is under [`share_under`], and
+/// from the first placement of the pool whose members need it
+/// ([`share_pool_of`]). `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes`
+/// or `false`/`off`/`no`) says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
+    share_pool_why().is_some()
+}
+
+/// As [`share_pool`], with the reason.
+pub(crate) fn share_pool_why() -> Option<&'static str> {
+    by_card().or_else(|| BY_NEED.get().copied())
+}
+
+fn parse_bool_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let text = value?.to_str()?.trim();
+    if text.eq_ignore_ascii_case("1")
+        || text.eq_ignore_ascii_case("true")
+        || text.eq_ignore_ascii_case("on")
+        || text.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if text.eq_ignore_ascii_case("0")
+        || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("off")
+        || text.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn share_asked() -> Option<bool> {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        std::sync::LazyLock::new(|| parse_bool_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
+    *ASKED
+}
+
+fn by_card() -> Option<&'static str> {
+    static DECIDED: std::sync::OnceLock<Option<&str>> = std::sync::OnceLock::new();
+    if let Some(&why) = DECIDED.get() {
+        return why;
+    }
+    let asked = share_asked();
+    let uma = asked.is_none() && crate::host::is_uma_if_ready();
+    let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
+    let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
+    *DECIDED.get_or_init(|| {
+        match decision.source {
+            ShareSource::Override => tracing::info!(
+                "alias pool: host memory sharing {} (LARP_ALIAS_SHARE)",
+                if decision.share { "on" } else { "off" }
+            ),
+            ShareSource::Uma => {
+                tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
+            }
+            ShareSource::Budget { budget, threshold } => tracing::info!(
+                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){}; \
+                 LARP_ALIAS_SHARE=1 or 0 sets it",
+                if decision.share { "on" } else { "off" },
+                budget >> 20,
+                threshold >> 20,
+                crate::host::on_wine(),
+                if !decision.share && shares_by_need(may_share_by_need(), budget, u64::MAX).is_some() {
+                    format!("; a pool whose members would take over {SHARE_OVER}% of that budget still shares")
+                } else {
+                    String::new()
+                }
+            ),
+        }
+        decision.share.then(|| decision.source.why())
     })
+}
+
+/// Whether [`share_pool`] may still become true by what a placement of the
+/// pool needs ([`share_pool_of`]): discrete NVIDIA card on native Windows
+/// only (Intel B580 and AMD unaffected). Not before there are figures to go by.
+pub(crate) fn may_share_by_need() -> bool {
+    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    may_share_by_need_on(
+        share_asked(),
+        figures().is_some(),
+        crate::host::on_wine(),
+        crate::host::host_if_initialized().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia())),
+    )
+}
+
+fn may_share_by_need_on(asked: Option<bool>, has_figures: bool, wine: bool, discrete_nvidia: bool) -> bool {
+    asked.is_none() && has_figures && !wine && discrete_nvidia
+}
+
+/// Whether the members of a placement of the pool share memory, whose host
+/// copies come to `own` bytes with memory of their own each: the reason, if
+/// they do. Once one shares, every later one does.
+pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
+    share_pool_why().or_else(|| {
+        let why = shares_by_need(may_share_by_need(), budget?, own)?;
+        Some(*BY_NEED.get_or_init(|| why))
+    })
+}
+
+static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
+    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
+        .then_some("memory of their own each would take too much of the card's budget")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareSource {
+    Override,
+    Uma,
+    Budget { budget: u64, threshold: u64 },
+}
+
+impl ShareSource {
+    fn why(self) -> &'static str {
+        match self {
+            ShareSource::Override => "LARP_ALIAS_SHARE",
+            ShareSource::Uma => "the card's memory is the system's",
+            ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareDecision {
+    share: bool,
+    source: ShareSource,
+}
+
+fn share_decision(asked: Option<bool>, uma: bool, budget: Option<u64>, wine: bool) -> Option<ShareDecision> {
+    if let Some(share) = asked {
+        return Some(ShareDecision { share, source: ShareSource::Override });
+    }
+    if uma {
+        return Some(ShareDecision { share: true, source: ShareSource::Uma });
+    }
+    let budget = budget?;
+    let threshold = share_under(wine);
+    Some(ShareDecision { share: budget < threshold, source: ShareSource::Budget { budget, threshold } })
+}
+
+/// Explicit `LARP_PACK_COPIES=1|0` override, read once.
+pub(crate) fn pack_copies_forced() -> Option<bool> {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| parse_bool_override(std::env::var_os("LARP_PACK_COPIES").as_deref()));
+    *ASKED
 }
 
 /// Whether the small host copies are packed into heaps they share
 /// (`crate::copyheaps`): on an AMD card whose budget is under
-/// [`SHARE_UNDER`], on Windows ([`packs_on`]), where a committed buffer of
-/// 64 KiB takes 256 KiB. Packing saves memory and nothing else, so other
-/// cards make each copy committed. `LARP_PACK_COPIES=1` or `0` says it for
-/// the run, whatever the card.
+/// [`COPY_PACK_UNDER`], on native Windows ([`packs_on`]), where a committed
+/// buffer of 64 KiB takes 256 KiB. Packing saves memory and nothing else, so
+/// other cards make each copy committed. `LARP_PACK_COPIES=1` or `0` says it
+/// for the run, whatever the card.
 pub(crate) fn pack_copies() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
     // By the first figures there are, and then for the run, as
     // [`share_pool`].
     static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+    pack_copies_forced().unwrap_or_else(|| match BY_CARD.get() {
         Some(&pack) => pack,
         None => figures().is_some_and(|f| {
             *BY_CARD.get_or_init(|| {
-                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
+                packs_on(
+                    crate::host::host_if_initialized().is_some_and(|h| h.is_amd()),
+                    crate::host::on_wine(),
+                    f.budget,
+                )
             })
         }),
     })
 }
 
+/// Whether 256 KiB `copyheaps` packing should take priority over 16 MiB
+/// `ownedslab` slabs: true when forced (`LARP_PACK_COPIES=1`), on constrained
+/// native Windows AMD cards (`< 10 GiB` budget, where 16 MiB slabs fragment
+/// scarce VRAM), or when `ownedslab` lacks D3D12 Tight Alignment (always true
+/// here, so native Windows AMD `< 17 GiB` packs `<= 192 KiB` copies in 256 KiB
+/// heaps first; Intel B580, NVIDIA, Wine, and AMD `>= 17 GiB` are unaffected).
+pub(crate) fn prefer_copyheaps_first() -> bool {
+    prefer_copyheaps_first_for(pack_copies_forced(), pack_copies(), figures().map(|f| f.budget), false)
+}
+
+fn prefer_copyheaps_first_for(forced: Option<bool>, packed: bool, budget: Option<u64>, tight_align: bool) -> bool {
+    if forced == Some(true) {
+        return true;
+    }
+    if !packed {
+        return false;
+    }
+    let tight_budget = budget.is_some_and(|b| b < SHARE_UNDER);
+    tight_budget || !tight_align
+}
+
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
+/// [`COPY_PACK_UNDER`], on Windows' own driver. Under Wine the calls go to
 /// vkd3d-proton, whose small committed buffers were not measured, so there
 /// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
 fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < SHARE_UNDER
+    amd && !wine && budget < COPY_PACK_UNDER
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
+/// The budget under which the alias pool's host copies share memory natively
+/// ([`share_pool`]): kept at 10 GiB so 12–16 GB Intel/AMD GPUs avoid Tier-2
+/// aliasing hazards.
 const SHARE_UNDER: u64 = 10 << 30;
+/// Under Wine/Proton, cards up to 16 GB share by budget.
+const SHARE_UNDER_WINE: u64 = 16 << 30;
+/// Percentage of the budget past which a 12–16 GB discrete NVIDIA card on
+/// native Windows shares the alias pool by need ([`shares_by_need`]).
+const SHARE_OVER: u64 = 25;
+/// Upper budget bound for share-by-need: stops at 16 GiB so 20–24 GB cards
+/// keep dedicated memory per target.
+const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
+/// The budget under which small host copies pack into shared 256 KiB heaps on
+/// native Windows AMD cards (`crate::copyheaps`, [`pack_copies`]): covers
+/// 8–16 GB AMD GPUs (whose DXGI budget sits under 17 GiB) to eliminate AMD's
+/// 256 KiB minimum committed allocation bloat.
+const COPY_PACK_UNDER: u64 = 17 << 30;
+
+fn share_under(wine: bool) -> u64 {
+    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -535,25 +702,86 @@ mod tests {
     }
 
     #[test]
-    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+    fn copies_are_packed_only_on_an_amd_card_under_17_gib() {
         let gb = |n: u64| n << 30;
-        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        // 8–16 GB native Windows AMD cards: packed.
         assert!(packs_on(true, false, gb(6) + (512 << 20)));
         assert!(packs_on(true, false, gb(10) - 1));
-        // A larger AMD card, and any other vendor's: as before.
-        assert!(!packs_on(true, false, gb(10)));
-        assert!(!packs_on(true, false, gb(15)));
+        assert!(packs_on(true, false, gb(15)));
+        assert!(packs_on(true, false, COPY_PACK_UNDER - 1));
+        // >= 17 GiB AMD cards, Intel B580, and NVIDIA: unshared/unpacked.
+        assert!(!packs_on(true, false, COPY_PACK_UNDER));
+        assert!(!packs_on(true, false, gb(24)));
         assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(12)));
+        assert!(!packs_on(false, false, gb(15)));
         assert!(!packs_on(false, false, gb(23)));
     }
 
     #[test]
     fn copies_are_not_packed_by_default_under_wine() {
         let gb = |n: u64| n << 30;
-        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
+        // The same AMD cards under vkd3d-proton: not measured there, so
         // as before.
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
-        assert!(!packs_on(true, true, gb(10) - 1));
+        assert!(!packs_on(true, true, gb(15)));
         assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
+    fn prefer_copyheaps_first_gates_on_forced_pack_and_budget() {
+        let gb = |n: u64| n << 30;
+        // Forced on overrides everything; unpacked (Intel/NV/Wine/AMD >= 17 GiB) stays false.
+        assert!(prefer_copyheaps_first_for(Some(true), false, Some(gb(24)), true));
+        assert!(!prefer_copyheaps_first_for(None, false, Some(gb(8)), false));
+        assert!(!prefer_copyheaps_first_for(Some(false), false, Some(gb(8)), false));
+        // Packed native Windows AMD: constrained (< 10 GiB) or non-tight-aligned prefers copyheaps.
+        assert!(prefer_copyheaps_first_for(None, true, Some(gb(8)), true));
+        assert!(prefer_copyheaps_first_for(None, true, Some(gb(15)), false));
+        assert!(!prefer_copyheaps_first_for(None, true, Some(gb(15)), true));
+    }
+
+    #[test]
+    fn share_by_need_gates_on_discrete_native_windows_nvidia_only() {
+        // Discrete native Windows NVIDIA without override and with figures: eligible.
+        assert!(may_share_by_need_on(None, true, false, true));
+        // Intel B580 and AMD (discrete_nvidia == false): never share by need.
+        assert!(!may_share_by_need_on(None, true, false, false));
+        // Wine, missing figures, or explicit LARP_ALIAS_SHARE override: never share by need.
+        assert!(!may_share_by_need_on(None, true, true, true));
+        assert!(!may_share_by_need_on(None, false, false, true));
+        assert!(!may_share_by_need_on(Some(false), true, false, true));
+        assert!(!may_share_by_need_on(Some(true), true, false, true));
+    }
+
+    #[test]
+    fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
+        let mb = |n: u64| n << 20;
+        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
+        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(15200), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
+        assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
+        assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+    }
+
+    #[test]
+    fn a_sharing_decision_gives_its_reason_in_words() {
+        let gib = |n: u64| n << 30;
+        let why = |asked, uma, budget, wine| {
+            share_decision(asked, uma, budget, wine).filter(|d| d.share).map(|d| d.source.why())
+        };
+        assert_eq!(why(Some(true), false, None, false), Some("LARP_ALIAS_SHARE"));
+        assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), false), None);
+        assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 }
