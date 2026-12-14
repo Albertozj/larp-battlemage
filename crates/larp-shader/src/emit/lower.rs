@@ -2445,7 +2445,6 @@ pub(super) fn host_is_amd() -> bool {
 }
 
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
 /// default that follows it: `LARP_NO_LIVE_QUADS` under Windows (`super::live_quads_host`).
@@ -2457,16 +2456,6 @@ pub fn set_host_intel(on: bool) {
 /// Whether [`set_host_intel`] said the host GPU is Intel.
 pub(super) fn host_is_intel() -> bool {
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Tells the translator whether the host GPU supports `D3D12_OPTIONS4::Native16BitShaderOpsSupported`.
-pub fn set_host_native_f16(supported: bool) {
-    HOST_NATIVE_F16.store(supported, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether [`set_host_native_f16`] said the host GPU supports native 16-bit shader ops.
-pub(super) fn host_native_f16() -> bool {
-    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The forms of a translation that are for an Intel card under Windows only (Intel's driver
@@ -2484,9 +2473,10 @@ pub const INTEL_RAY_ORDERED: u32 = 8;
 /// only valid when [`INTEL_LDS_WAVE_FENCE`] is also set (cleared by [`normalize_intel_forms`]
 /// otherwise so cache keys never diverge on identical DXIL).
 pub const INTEL_LDS_WAVE_FENCE_COALESCED: u32 = 16;
-/// See [`native_f16`]: native SM 6.2+ `fptrunc float to half` RTNE for `f16_bits`,
-/// hard-clamped by `D3D12_OPTIONS4::Native16BitShaderOpsSupported`.
-pub const INTEL_NATIVE_F16: u32 = 32;
+/// See [`exact_f16`]: conversion-free exact FP32/I32 `f16_bits` lowering (`f16_bits_rne`
+/// for RNE and NaN-payload-preserving `f16_bits_rtz_split` for RTZ), with no SM 6.2 native
+/// 16-bit shader ops.
+pub const INTEL_EXACT_F16: u32 = 32;
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2532,24 +2522,6 @@ fn lds_wave_fence_for(asked: Option<LdsWaveFenceMode>, intel: bool, wine: bool) 
     } else {
         LdsWaveFenceMode::Off
     })
-}
-
-/// Parse `LARP_NATIVE_F16`:
-/// - `1` / `on` / `true` / `yes` -> `Some(true)` (still hard-clamped by `HOST_NATIVE_F16`)
-/// - `0` / `off` / `false` / `no` -> `Some(false)` (instant A/B disable on B580)
-fn parse_native_f16(raw: Option<&str>) -> Option<bool> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-/// Effective [`INTEL_NATIVE_F16`] bit for the given host: default on for Windows Intel
-/// (`intel && !wine`), off on NVIDIA, AMD, and Wine unless requested, and ALWAYS hard-clamped
-/// by hardware `D3D12_OPTIONS4::Native16BitShaderOpsSupported` (`native16_cap`).
-fn native_f16_for(asked: Option<bool>, intel: bool, wine: bool, native16_cap: bool) -> bool {
-    asked.unwrap_or(intel && !wine) && native16_cap
 }
 
 /// Canonicalize `INTEL_*` form bits: clear [`INTEL_LDS_WAVE_FENCE_COALESCED`] whenever
@@ -2609,9 +2581,9 @@ pub fn intel_forms() -> u32 {
     if let Some(forms) = TEST_INTEL_FORMS.get() {
         return normalize_intel_forms(forms);
     }
-    static ASKED: std::sync::OnceLock<([Option<bool>; 3], Option<LdsWaveFenceMode>, Option<bool>)> =
+    static ASKED: std::sync::OnceLock<([Option<bool>; 3], Option<LdsWaveFenceMode>)> =
         std::sync::OnceLock::new();
-    let (asked, lds_asked, f16_asked) = ASKED.get_or_init(|| {
+    let (asked, lds_asked) = ASKED.get_or_init(|| {
         (
             [
                 intel_form_asked("LARP_COMMITTED_GUARD"),
@@ -2619,10 +2591,9 @@ pub fn intel_forms() -> u32 {
                 intel_form_asked("LARP_RAY_ORDERED"),
             ],
             parse_lds_wave_fence(std::env::var("LARP_LDS_WAVE_FENCE").ok().as_deref()),
-            parse_native_f16(std::env::var("LARP_NATIVE_F16").ok().as_deref()),
         )
     });
-    let (intel, wine, native16_cap) = (host_is_intel(), super::on_wine(), host_native_f16());
+    let (intel, wine) = (host_is_intel(), super::on_wine());
     let mut forms = 0u32;
     for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_RAY_ORDERED]
         .into_iter()
@@ -2637,16 +2608,16 @@ pub fn intel_forms() -> u32 {
         LdsWaveFenceMode::Blind => forms |= INTEL_LDS_WAVE_FENCE,
         LdsWaveFenceMode::Coalesced => forms |= INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED,
     }
-    if native_f16_for(*f16_asked, intel, wine, native16_cap) {
-        forms |= INTEL_NATIVE_F16;
+    if intel_form_for(None, intel, wine) {
+        forms |= INTEL_EXACT_F16;
     }
     normalize_intel_forms(forms)
 }
 
-/// `LARP_NATIVE_F16` ([`INTEL_NATIVE_F16`]): use SM 6.2+ native `fptrunc float to half` RTNE
-/// for `!rtz` [`Lower::f16_bits`] instead of the ~50-op software bit-math sequence.
-pub(super) fn native_f16() -> bool {
-    intel_forms() & INTEL_NATIVE_F16 != 0
+/// [`INTEL_EXACT_F16`]: use conversion-free exact FP32/I32 `f16_bits` lowering
+/// ([`Lower::f16_bits_rne`] for RNE, [`Lower::f16_bits_rtz_split`] for RTZ) on Windows Intel.
+pub(super) fn exact_f16() -> bool {
+    intel_forms() & INTEL_EXACT_F16 != 0
 }
 
 /// `LARP_RAY_ORDERED` ([`INTEL_RAY_ORDERED`]): inline ray-query validity checks in
@@ -5887,17 +5858,15 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        // RTZ (`v_cvt_pkrtz_f16_f32`) must never take `fptrunc` RTNE (which turns >= 65520
-        // saturation into +Inf -> bloom NaNs); only `!rtz && native_f16()` emits native f16.
-        if !rtz && native_f16() {
-            // SM 6.2+ native `fptrunc float to half` rounds to nearest even in 1 op (vs ~50).
-            // `UseNativeLowPrecision` and native datalayout are derived post-opt in `Shader::finish`.
-            let c = self.cur;
-            let half_ty = self.s.m.half();
-            let i16_ty = self.s.m.int(16);
-            let h = self.s.m.cast(c, Cast::FpTrunc, f, half_ty);
-            let bits = self.s.m.cast(c, Cast::Bitcast, h, i16_ty);
-            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+        // On Windows Intel (`INTEL_EXACT_F16`), lower non-constant inputs with conversion-free
+        // exact FP32/I32 ops (17-op RNE via plain `fadd`, 18-op NaN-payload-exact RTZ split).
+        // Constants keep the integer path, which the clean-up folds to a single constant.
+        if exact_f16() && self.s.m.float_k(f).is_none() {
+            return if rtz {
+                self.f16_bits_rtz_split(f)
+            } else {
+                self.f16_bits_rne(f)
+            };
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -5967,6 +5936,101 @@ impl<'a> Lower<'a> {
         let payload = self.s.m.bin(c, Bin::And, payload, low10);
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] to nearest even with no conversion instruction (17 DXIL ops against
+    /// the integer path's 42). `s = |f| + C` with `C = 2^(max(e, -14) + 13)` stays in C's
+    /// binade, where one f32 ULP is one f16 ULP at f's exponent (`2^-24` in the f16 denormal
+    /// range) and C is an even multiple of it, so the plain flagless `fadd` rounds `|f|` to
+    /// the f16 grid, ties to even. Bit-exact to the integer path (NaN payloads included) for
+    /// all `2^32` inputs with and without FTZ.
+    fn f16_bits_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let top = k(self, 0x477F_F000);
+        let ac = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, top]); // UMin
+        let k23 = k(self, 23);
+        let n = self.s.m.bin(c, Bin::LShr, ac, k23);
+        let lo = k(self, 113);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, lo]); // UMax
+        let cb = self.s.m.bin(c, Bin::Shl, n, k23);
+        let k13 = k(self, 13 << 23);
+        let cb = self.s.m.bin(c, Bin::Add, cb, k13);
+        let (af, cf) = (self.as_float(ac), self.as_float(cb));
+        // This add must stay a plain, flagless fadd: fast-math flags or a
+        // (a + C) - C fold would break the exact rounding below.
+        let s = self.s.m.bin(c, Bin::Add, af, cf);
+        let s = self.as_int(s);
+        let step = k(self, F16_RNE_STEP);
+        let h = self.s.m.bin(c, Bin::Mul, n, step);
+        let h = self.s.m.bin(c, Bin::Add, h, s);
+        // A NaN keeps the top of its payload, quieted: ((a >> 13) | 0x200) - 0x38000 is
+        // 0x7E00 | a[22:13]. Both arms carry +K, taken off with the sign below.
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let k13 = k(self, 13);
+        let p = self.s.m.bin(c, Bin::LShr, a, k13);
+        let quiet = k(self, 0x200);
+        let p = self.s.m.bin(c, Bin::Or, p, quiet);
+        let nk = k(self, F16_RNE_K.wrapping_sub(0x38000));
+        let nan = self.s.m.bin(c, Bin::Add, p, nk);
+        let h = self.s.m.select(c, is_nan, nan, h);
+        // The half is below 0x8000, so its sign is added.
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sm = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, sm);
+        let mk = k(self, F16_RNE_K.wrapping_neg());
+        let sign = self.s.m.bin(c, Bin::Add, sign, mk);
+        self.s.m.bin(c, Bin::Add, h, sign)
+    }
+
+    /// [`Self::f16_bits`] toward zero with no conversion instruction: from the smallest normal
+    /// half up, the integer path's own `(|f| - 2^-15 bits) >> 13`, clamped to the largest half
+    /// (`0x7BFF`); below it, `|f| * 2^24` (exact power-of-two scaling; an f32 denormal,
+    /// flushed or not, gives a value below 1) truncated by `fptoui`; infinity (`0x7C00`) and
+    /// quieted NaN (`((a >> 13) & 0x3FF) | 0x7E00`, preserving top payload bits) picked last;
+    /// the sign put back. Bit-exact to the integer path for all `2^32` inputs on every host.
+    fn f16_bits_rtz_split(&mut self, f: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let rebase = k(self, 0x3800_0000);
+        let n = self.s.m.bin(c, Bin::Sub, a, rebase);
+        let k13 = k(self, 13);
+        let n = self.s.m.bin(c, Bin::LShr, n, k13);
+        let top = k(self, 0x7BFF);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[n, top]); // UMin
+        let af = self.as_float(a);
+        let scale = self.s.m.f32(0x4B80_0000); // 2^24
+        // Plain, flagless fmul: scaling by exact power-of-two 2^24 must stay IEEE-exact.
+        let s = self.s.m.bin(c, Bin::Mul, af, scale);
+        let d = self.s.m.cast(c, Cast::FpToUi, s, i32t);
+        let normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, normal);
+        let r = self.s.m.select(c, small, d, n);
+        let finite = k(self, 0x7F7F_FFFF);
+        let special = self.s.m.cmp(c, pred::IUGT, a, finite);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet, inf) = (k(self, 0x3FF), k(self, 0x7E00), k(self, 0x7C00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let sp = self.s.m.select(c, is_nan, nan, inf);
+        let r = self.s.m.select(c, special, sp, r);
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sm = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, sm);
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
@@ -16597,6 +16661,11 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// [`Lower::f16_bits_rne`]: `n * STEP + bits(s)` is `bits(s) - n * 2^23 + n * 2^10`.
+const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
+/// [`Lower::f16_bits_rne`]: `bits(C) - (n - 113) * 2^10 - n * (2^23 - 2^10)`.
+const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -17643,10 +17712,10 @@ mod walked_tests {
 #[cfg(test)]
 mod intel_form_tests {
     use super::{
-        INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16,
+        INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
         INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard,
-        intel_form_for, intel_forms, lds_wave_fence_for, lds_wave_fence_mode, lds_wave_fence_on, native_f16,
-        native_f16_for, normalize_intel_forms, parse_lds_wave_fence, parse_native_f16, ray_ordered,
+        exact_f16, intel_form_for, intel_forms, lds_wave_fence_for, lds_wave_fence_mode,
+        lds_wave_fence_on, normalize_intel_forms, parse_lds_wave_fence, ray_ordered,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -17737,58 +17806,30 @@ mod intel_form_tests {
     }
 
     #[test]
-    fn native_f16_env_parsing_host_matrix_and_capability_clamp() {
-        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "Yes"] {
-            assert_eq!(parse_native_f16(Some(on)), Some(true), "parse on: {on:?}");
-        }
-        for off in ["0", " 0 ", "off", "OFF", "false", "FALSE", "no", "No"] {
-            assert_eq!(parse_native_f16(Some(off)), Some(false), "parse off: {off:?}");
-        }
-        for invalid in [None, Some(""), Some(" "), Some("2"), Some("maybe")] {
-            assert_eq!(parse_native_f16(invalid), None, "parse invalid: {invalid:?}");
-        }
-
-        // Unset default: Intel + Windows + cap=true -> ON; AMD/NV/Wine -> OFF; cap=false -> OFF.
-        assert!(native_f16_for(None, true, false, true));
-        assert!(!native_f16_for(None, true, false, false));
-        assert!(!native_f16_for(None, true, true, true), "not under Wine");
-        assert!(!native_f16_for(None, false, false, true), "not on AMD/NVIDIA by default");
-        assert!(!native_f16_for(None, false, true, true));
-
-        // Hard capability clamp: cap=false MUST keep bit 32 OFF even when LARP_NATIVE_F16=1.
-        for (intel, wine) in [(false, false), (false, true), (true, false), (true, true)] {
-            for asked in [None, Some(true), Some(false)] {
-                assert!(
-                    !native_f16_for(asked, intel, wine, false),
-                    "cap=false must clamp bit 32 off (asked={asked:?}, intel={intel}, wine={wine})"
-                );
-            }
-        }
-
-        // Explicit A/B disable (`LARP_NATIVE_F16=0`/`off`/`false`/`no`) clears bit 32 on B580.
-        assert!(!native_f16_for(Some(false), true, false, true));
-        // Explicit opt-in works only when hardware reports Native16BitShaderOpsSupported.
-        for (intel, wine) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert!(native_f16_for(Some(true), intel, wine, true));
-            assert!(!native_f16_for(Some(false), intel, wine, true));
-        }
+    fn exact_f16_host_matrix_and_canonical_bits() {
+        // Default host matrix (via `intel_form_for(None, intel, wine)`): Windows Intel -> ON;
+        // Intel under Wine, NVIDIA, and AMD -> OFF.
+        assert!(intel_form_for(None, true, false), "Windows Intel defaults bit 32 ON");
+        assert!(!intel_form_for(None, true, true), "Intel under Wine defaults bit 32 OFF");
+        assert!(!intel_form_for(None, false, false), "NVIDIA/AMD on Windows default bit 32 OFF");
+        assert!(!intel_form_for(None, false, true), "NVIDIA/AMD under Wine default bit 32 OFF");
 
         // Normalization preserves bit 32 while still clearing orphaned bit 16.
-        assert_eq!(normalize_intel_forms(INTEL_NATIVE_F16), INTEL_NATIVE_F16);
+        assert_eq!(normalize_intel_forms(INTEL_EXACT_F16), INTEL_EXACT_F16);
         assert_eq!(
-            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_NATIVE_F16),
-            INTEL_NATIVE_F16
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_EXACT_F16),
+            INTEL_EXACT_F16
         );
         let all_bits = INTEL_COMMITTED_GUARD
             | INTEL_TABLE_ATOMICS
             | INTEL_LDS_WAVE_FENCE
             | INTEL_RAY_ORDERED
             | INTEL_LDS_WAVE_FENCE_COALESCED
-            | INTEL_NATIVE_F16;
+            | INTEL_EXACT_F16;
         assert_eq!(normalize_intel_forms(all_bits), all_bits);
 
         let was = TEST_INTEL_FORMS.replace(Some(0));
-        assert!(!native_f16());
+        assert!(!exact_f16());
         TEST_INTEL_FORMS.set(Some(
             INTEL_COMMITTED_GUARD
                 | INTEL_TABLE_ATOMICS
@@ -17796,10 +17837,10 @@ mod intel_form_tests {
                 | INTEL_RAY_ORDERED
                 | INTEL_LDS_WAVE_FENCE_COALESCED,
         ));
-        assert!(!native_f16());
-        TEST_INTEL_FORMS.set(Some(INTEL_NATIVE_F16));
-        assert_eq!(intel_forms(), INTEL_NATIVE_F16);
-        assert!(native_f16());
+        assert!(!exact_f16());
+        TEST_INTEL_FORMS.set(Some(INTEL_EXACT_F16));
+        assert_eq!(intel_forms(), INTEL_EXACT_F16);
+        assert!(exact_f16());
         TEST_INTEL_FORMS.set(was);
     }
 }
@@ -18063,11 +18104,11 @@ mod lds_fence_tests {
 }
 
 #[cfg(test)]
-mod native_f16_tests {
+mod exact_f16_tests {
     use super::{
-        INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16,
-        INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, Parts, TEST_HOST_NVIDIA, TEST_HOST_WAVE32, TEST_INTEL_FORMS,
-        lower,
+        F16_RNE_K, F16_RNE_STEP, INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, Parts,
+        TEST_HOST_NVIDIA, TEST_HOST_WAVE32, TEST_INTEL_FORMS, lower,
     };
     use crate::emit::validator;
     use crate::native::{
@@ -18078,8 +18119,6 @@ mod native_f16_tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
     const LEGACY_DL: &str =
         "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
-    const NATIVE_DL: &str =
-        "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
     const NATIVE_16BIT_FLAGS: u64 = (1 << 23) | (1 << 5);
 
     /// Golden BLAKE3 DXIL hashes recorded on unmodified `v0.3-unified` (`235411c`, matching
@@ -18118,6 +18157,7 @@ mod native_f16_tests {
     struct DxilInspect {
         names: Vec<String>,
         casts: Vec<u64>,
+        binop_extra_flags: usize,
         datalayout: String,
         sfi0: u64,
         shader_flags: Option<u64>,
@@ -18187,6 +18227,7 @@ mod native_f16_tests {
         let mut consts: Vec<ConstVal> = Vec::new();
         let mut names = Vec::new();
         let mut casts = Vec::new();
+        let mut binop_extra_flags = 0usize;
         let mut datalayout = String::new();
         let mut mds: Vec<MdEntry> = Vec::new();
         let mut last_named_md = String::new();
@@ -18236,6 +18277,9 @@ mod native_f16_tests {
                             }
                             _ => consts.push(ConstVal::Other),
                         },
+                        Some(12) if code == 2 && ops.len() > 3 => {
+                            binop_extra_flags += 1;
+                        }
                         Some(12) if code == 3 && ops.len() >= 3 => {
                             casts.push(ops[2]);
                         }
@@ -18289,6 +18333,7 @@ mod native_f16_tests {
         DxilInspect {
             names,
             casts,
+            binop_extra_flags,
             datalayout,
             sfi0,
             shader_flags,
@@ -18379,8 +18424,73 @@ mod native_f16_tests {
         dxil
     }
 
+    /// Op-for-op CPU model of the integer `Lower::f16_bits` path (both RNE and RTZ).
+    fn f16_bit_path_model(x: u32, rtz: bool) -> u32 {
+        let sign = (x >> 16) & 0x8000;
+        let a = x & 0x7FFF_FFFF;
+        let rebased = a.wrapping_sub(0x3800_0000);
+        let normal = if rtz {
+            rebased >> 13
+        } else {
+            let lsb = (rebased >> 13) & 1;
+            rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13
+        };
+        let normal = if normal >= 0x7C00 {
+            if rtz { 0x7BFF } else { 0x7C00 }
+        } else {
+            normal
+        };
+        let normal = if a == 0x7F80_0000 { 0x7C00 } else { normal };
+        let e = a >> 23;
+        let s = 126u32.wrapping_sub(e).min(31);
+        let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
+        let q = mant >> s;
+        let den = if rtz {
+            q
+        } else {
+            let s1 = s.wrapping_sub(1) & 31;
+            let half = (mant >> s1) & 1;
+            let rest = u32::from(mant & ((1u32 << s1).wrapping_sub(1)) != 0);
+            q.wrapping_add(half & (rest | (q & 1)))
+        };
+        let r = if a < 0x3880_0000 { den } else { normal };
+        let r = if a > 0x7F80_0000 { ((a >> 13) & 0x3FF) | 0x7E00 } else { r };
+        r | sign
+    }
+
+    /// Op-for-op CPU model of `Lower::f16_bits_rne`; `ftz` flushes `fadd` denormals.
+    fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
+        let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
+        let a = x & 0x7FFF_FFFF;
+        let ac = a.min(0x477F_F000);
+        let n = (ac >> 23).max(113);
+        let cb = (n << 23).wrapping_add(13 << 23);
+        let s = flush((f32::from_bits(flush(ac)) + f32::from_bits(cb)).to_bits());
+        let h = n.wrapping_mul(F16_RNE_STEP).wrapping_add(s);
+        let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
+        let h = if a > 0x7F80_0000 { nan } else { h };
+        h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
+    }
+
+    /// Op-for-op CPU model of NaN-payload-preserving `Lower::f16_bits_rtz_split`; `ftz`
+    /// flushes `fmul` denormals.
+    fn f16_bits_rtz_split_model(x: u32, ftz: bool) -> u32 {
+        let a = x & 0x7FFF_FFFF;
+        let n = (a.wrapping_sub(0x3800_0000) >> 13).min(0x7BFF);
+        let af = f32::from_bits(if ftz && a & 0x7F80_0000 == 0 { 0 } else { a });
+        let d = (af * f32::from_bits(0x4B80_0000)) as u32;
+        let r = if a < 0x3880_0000 { d } else { n };
+        let nan = ((a >> 13) & 0x3FF) | 0x7E00;
+        let r = if a > 0x7F7F_FFFF {
+            if a > 0x7F80_0000 { nan } else { 0x7C00 }
+        } else {
+            r
+        };
+        r | ((x >> 16) & 0x8000)
+    }
+
     #[test]
-    fn native_f16_positive_emits_fptrunc_flags_datalayout_and_matches_golden_when_off() {
+    fn exact_f16_rne_emits_no_fptrunc_or_native_flags_and_matches_golden_when_off() {
         let rtne_words = [
             s_mov_b32(5, 0x80),
             s_load_dwordx4(8, 4)[0],
@@ -18392,19 +18502,18 @@ mod native_f16_tests {
             S_ENDPGM,
         ];
 
-        // Bit 32 ON: emits fptrunc + bitcast + zext, NATIVE_16BIT flags, SFI0 0x4_0000, native datalayout.
-        let on_dxil = lower_f16_cs(&rtne_words, INTEL_NATIVE_F16);
+        // Bit 32 ON: emits conversion-free RNE (`f16_bits_rne`), NEVER `fptrunc`, legacy
+        // datalayout, zero native 16-bit flags, zero fast-math flags.
+        let on_dxil = lower_f16_cs(&rtne_words, INTEL_EXACT_F16);
         let on_info = dxil_inspect(&on_dxil);
-        assert_eq!(on_info.datalayout, NATIVE_DL);
-        assert!(on_info.casts.contains(&7), "expected Cast::FpTrunc (7): {:?}", on_info.casts);
-        assert!(on_info.casts.contains(&11), "expected Cast::Bitcast (11): {:?}", on_info.casts);
-        assert!(on_info.casts.contains(&1), "expected Cast::ZExt (1): {:?}", on_info.casts);
+        assert_eq!(on_info.datalayout, LEGACY_DL);
+        assert!(!on_info.casts.contains(&7), "INTEL_EXACT_F16 must never emit Cast::FpTrunc (7): {:?}", on_info.casts);
         assert!(!on_info.names.iter().any(|n| n == "dx.op.legacyF32ToF16"));
-        let flags = on_info.shader_flags.expect("shader flags metadata");
-        assert_eq!(flags & NATIVE_16BIT_FLAGS, NATIVE_16BIT_FLAGS, "flags={flags:#x}");
-        assert_ne!(on_info.sfi0 & 0x4_0000, 0, "sfi0={:#x}", on_info.sfi0);
+        assert_eq!(on_info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
+        assert_eq!(on_info.sfi0 & 0x4_0000, 0, "SFI0 native low-precision bit must stay 0: {:#x}", on_info.sfi0);
         assert_eq!(on_info.sfi0 & 0x10, 0, "SFI0 min-precision bit 0x10 must stay 0: {:#x}", on_info.sfi0);
-        validate_dxil(&on_dxil, "native f16 RTNE ON");
+        assert_eq!(on_info.binop_extra_flags, 0, "f16_bits_rne must emit plain flagless IEEE ops");
+        validate_dxil(&on_dxil, "exact f16 RNE ON");
 
         // Bit 32 OFF (both 0 and 1|2|4|8|16): exact byte-identity to golden 64ee528d DXIL.
         let other_bits = INTEL_COMMITTED_GUARD
@@ -18419,18 +18528,25 @@ mod native_f16_tests {
                 GOLDEN_RTNE_OFF,
                 "forms={forms} must be byte-identical to golden 64ee528d RTNE DXIL"
             );
+            assert_ne!(on_dxil, off_dxil, "INTEL_EXACT_F16 RNE must differ from integer path");
+            assert!(
+                on_dxil.len() < off_dxil.len(),
+                "f16_bits_rne ({} B) should be smaller than integer path ({} B)",
+                on_dxil.len(),
+                off_dxil.len()
+            );
             let off_info = dxil_inspect(&off_dxil);
             assert_eq!(off_info.datalayout, LEGACY_DL);
             assert!(!off_info.casts.contains(&7), "bit 32 OFF must not emit FpTrunc");
             assert_eq!(off_info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
             assert_eq!(off_info.sfi0 & 0x4_0000, 0);
             assert_eq!(off_info.sfi0 & 0x10, 0);
-            validate_dxil(&off_dxil, "native f16 RTNE OFF");
+            validate_dxil(&off_dxil, "exact f16 RTNE OFF");
         }
     }
 
     #[test]
-    fn native_f16_rtz_guard_never_emits_fptrunc_or_native_flags() {
+    fn exact_f16_rtz_split_emits_fptoui_no_fptrunc_and_matches_golden_when_off() {
         let rtz_words = [
             s_mov_b32(5, 0x80),
             s_load_dwordx4(8, 4)[0],
@@ -18442,31 +18558,45 @@ mod native_f16_tests {
             buffer_store_dword(0, 8, 0)[1],
             S_ENDPGM,
         ];
-        let all_bits = INTEL_COMMITTED_GUARD
+        let other_bits = INTEL_COMMITTED_GUARD
             | INTEL_TABLE_ATOMICS
             | INTEL_LDS_WAVE_FENCE
             | INTEL_RAY_ORDERED
-            | INTEL_LDS_WAVE_FENCE_COALESCED
-            | INTEL_NATIVE_F16;
-        for forms in [0u32, INTEL_NATIVE_F16, all_bits] {
-            let rtz_dxil = lower_f16_cs(&rtz_words, forms);
+            | INTEL_LDS_WAVE_FENCE_COALESCED;
+        let all_bits = other_bits | INTEL_EXACT_F16;
+
+        for forms in [0u32, other_bits] {
+            let off_dxil = lower_f16_cs(&rtz_words, forms);
             assert_eq!(
-                blake3::hash(&rtz_dxil).to_hex().as_str(),
+                blake3::hash(&off_dxil).to_hex().as_str(),
                 GOLDEN_RTZ_OFF,
                 "RTZ v_cvt_pkrtz_f16_f32 with forms={forms} must stay byte-identical to golden RTZ"
             );
-            let info = dxil_inspect(&rtz_dxil);
+            validate_dxil(&off_dxil, "exact f16 RTZ OFF");
+        }
+
+        for forms in [INTEL_EXACT_F16, all_bits] {
+            let on_dxil = lower_f16_cs(&rtz_words, forms);
+            assert_ne!(
+                blake3::hash(&on_dxil).to_hex().as_str(),
+                GOLDEN_RTZ_OFF,
+                "INTEL_EXACT_F16 RTZ must take f16_bits_rtz_split"
+            );
+            let info = dxil_inspect(&on_dxil);
             assert_eq!(info.datalayout, LEGACY_DL);
             assert!(!info.casts.contains(&7), "RTZ must never emit FpTrunc");
+            assert!(info.casts.contains(&3), "f16_bits_rtz_split must emit Cast::FpToUi (3): {:?}", info.casts);
+            assert!(!info.names.iter().any(|n| n == "dx.op.legacyF32ToF16"));
             assert_eq!(info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
             assert_eq!(info.sfi0 & 0x4_0000, 0);
             assert_eq!(info.sfi0 & 0x10, 0);
-            validate_dxil(&rtz_dxil, "RTZ guard");
+            assert_eq!(info.binop_extra_flags, 0, "f16_bits_rtz_split must emit plain flagless IEEE ops");
+            validate_dxil(&on_dxil, "exact f16 RTZ ON");
         }
     }
 
     #[test]
-    fn native_f16_dead_conversion_and_non_fp16_leave_no_native_flags() {
+    fn exact_f16_dead_conversion_and_non_fp16_leave_no_native_flags() {
         let dead_words = [
             s_mov_b32(5, 0x80),
             s_load_dwordx4(8, 4)[0],
@@ -18478,14 +18608,14 @@ mod native_f16_tests {
             buffer_store_dword(0, 8, 0)[1],
             S_ENDPGM,
         ];
-        let dead_dxil = lower_f16_cs(&dead_words, INTEL_NATIVE_F16);
+        let dead_dxil = lower_f16_cs(&dead_words, INTEL_EXACT_F16);
         let dead_info = dxil_inspect(&dead_dxil);
         assert_eq!(dead_info.datalayout, LEGACY_DL);
-        assert!(!dead_info.casts.contains(&7), "dead FpTrunc must be DCE'd: {:?}", dead_info.casts);
+        assert!(!dead_info.casts.contains(&7), "dead conversion must never emit FpTrunc: {:?}", dead_info.casts);
         assert_eq!(dead_info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
         assert_eq!(dead_info.sfi0 & 0x4_0000, 0);
         assert_eq!(dead_info.sfi0 & 0x10, 0);
-        validate_dxil(&dead_dxil, "dead fptrunc DCE");
+        validate_dxil(&dead_dxil, "dead exact f16 DCE");
 
         let non_fp16_words = [
             s_mov_b32(5, 0x80),
@@ -18497,7 +18627,93 @@ mod native_f16_tests {
             S_ENDPGM,
         ];
         let off = lower_f16_cs(&non_fp16_words, 0);
-        let on = lower_f16_cs(&non_fp16_words, INTEL_NATIVE_F16);
+        let on = lower_f16_cs(&non_fp16_words, INTEL_EXACT_F16);
         assert_eq!(off, on, "non-FP16 shader must be byte-for-byte identical");
+    }
+
+    #[test]
+    fn exact_f16_cpu_models_match_integer_path_bit_exact_including_nan_payloads() {
+        // Explicit edge checks: ±0, f32 denormals, f16 subnormals/ties, >= 65520 -> 65504
+        // (RTZ) / ±Inf (RNE), ±Inf, and exact NaN payload preservation.
+        let explicit_edges: &[(u32, u32, u32)] = &[
+            // (f32 bits, expected RNE f16, expected RTZ f16)
+            (0x0000_0000, 0x0000, 0x0000), // +0.0
+            (0x8000_0000, 0x8000, 0x8000), // -0.0
+            (0x0000_0001, 0x0000, 0x0000), // +min f32 denormal
+            (0x007F_FFFF, 0x0000, 0x0000), // +max f32 denormal
+            (0x8000_0001, 0x8000, 0x8000), // -min f32 denormal
+            (0x807F_FFFF, 0x8000, 0x8000), // -max f32 denormal
+            (0x3300_0000, 0x0000, 0x0000), // 2^-25 (tie to even 0)
+            (0x3300_0001, 0x0001, 0x0000), // just above 2^-25
+            (0x337F_FFFF, 0x0001, 0x0000), // just below 2^-24
+            (0x3380_0000, 0x0001, 0x0001), // 2^-24 (min f16 subnormal)
+            (0x387F_C000, 0x03FF, 0x03FF), // max f16 subnormal (1023 * 2^-24)
+            (0x387F_E000, 0x0400, 0x03FF), // tie between max subnormal and min normal (1023.5 * 2^-24)
+            (0x387F_F000, 0x0400, 0x03FF), // above tie (1023.75 * 2^-24)
+            (0x387F_FFFF, 0x0400, 0x03FF), // largest f32 < 2^-14
+            (0x3880_0000, 0x0400, 0x0400), // 2^-14 (min f16 normal)
+            (0x3F80_1000, 0x3C00, 0x3C00), // 1.0 + 0.5 ULP (tie to even)
+            (0x3F80_3000, 0x3C02, 0x3C01), // 1.0 + 1.5 ULP (tie to even)
+            (0x477F_E000, 0x7BFF, 0x7BFF), // 65504.0 (max f16)
+            (0x477F_EFFF, 0x7BFF, 0x7BFF), // largest f32 < 65520.0
+            (0x477F_F000, 0x7C00, 0x7BFF), // 65520.0 -> +Inf (RNE) / 65504 (RTZ)
+            (0x477F_F001, 0x7C00, 0x7BFF), // > 65520.0
+            (0x4780_0000, 0x7C00, 0x7BFF), // 65536.0
+            (0x7F7F_FFFF, 0x7C00, 0x7BFF), // f32::MAX
+            (0xC77F_F000, 0xFC00, 0xFBFF), // -65520.0 -> -Inf (RNE) / -65504 (RTZ)
+            (0xFF7F_FFFF, 0xFC00, 0xFBFF), // -f32::MAX
+            (0x7F80_0000, 0x7C00, 0x7C00), // +Inf
+            (0xFF80_0000, 0xFC00, 0xFC00), // -Inf
+            (0x7FC0_0000, 0x7E00, 0x7E00), // canonical +qNaN
+            (0x7FC0_2000, 0x7E01, 0x7E01), // +qNaN with payload bit 0
+            (0x7F80_2000, 0x7E01, 0x7E01), // +sNaN quieted with payload bit 0
+            (0xFFC0_2000, 0xFE01, 0xFE01), // -qNaN with payload bit 0
+            (0x7F80_0001, 0x7E00, 0x7E00), // +sNaN with low-only payload -> quiet 0x7E00
+            (0x7FFF_FFFF, 0x7FFF, 0x7FFF), // +qNaN all-ones payload
+            (0xFFFF_FFFF, 0xFFFF, 0xFFFF), // -qNaN all-ones payload
+        ];
+        for &(x, want_rne, want_rtz) in explicit_edges {
+            assert_eq!(f16_bit_path_model(x, false), want_rne, "bit_path RNE {x:#010x}");
+            assert_eq!(f16_bit_path_model(x, true), want_rtz, "bit_path RTZ {x:#010x}");
+            for ftz in [false, true] {
+                assert_eq!(
+                    f16_bits_rne_model(x, ftz),
+                    want_rne,
+                    "rne_model {x:#010x} (ftz={ftz})"
+                );
+                assert_eq!(
+                    f16_bits_rtz_split_model(x, ftz),
+                    want_rtz,
+                    "rtz_split_model {x:#010x} (ftz={ftz})"
+                );
+            }
+        }
+
+        // Dense KelboLive grid (3 * 2^20 inputs): every sign, exponent, top 7 mantissa bits,
+        // every f16 tie & neighbour, overflow edges, infinities, and NaN payload prefixes.
+        let mut checked = 0u64;
+        for hi in 0u32..1 << 16 {
+            for m in 0u32..16 {
+                for d in [-1i32, 0, 1] {
+                    let x = (hi << 16).wrapping_add((m << 12).wrapping_add_signed(d) & 0xFFFF);
+                    let want_rne = f16_bit_path_model(x, false);
+                    let want_rtz = f16_bit_path_model(x, true);
+                    for ftz in [false, true] {
+                        let got_rne = f16_bits_rne_model(x, ftz);
+                        assert_eq!(
+                            got_rne, want_rne,
+                            "RNE {x:#010x} (ftz={ftz}): got {got_rne:#06x}, want {want_rne:#06x}"
+                        );
+                        let got_rtz = f16_bits_rtz_split_model(x, ftz);
+                        assert_eq!(
+                            got_rtz, want_rtz,
+                            "RTZ {x:#010x} (ftz={ftz}): got {got_rtz:#06x}, want {want_rtz:#06x}"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 3 << 20);
     }
 }

@@ -89,6 +89,7 @@ pub(crate) struct Ty(u32);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeDef {
     Void,
+    #[cfg_attr(not(test), allow(dead_code))]
     Half,
     Int(u32),
     Float,
@@ -170,6 +171,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    #[cfg_attr(not(test), allow(dead_code))]
     FpTrunc = 7,
     Bitcast = 11,
 }
@@ -347,6 +349,7 @@ impl Module {
         }
         self.ty(TypeDef::Int(bits))
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn half(&mut self) -> Ty {
         self.ty(TypeDef::Half)
     }

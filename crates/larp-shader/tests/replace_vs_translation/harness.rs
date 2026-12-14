@@ -928,7 +928,6 @@ impl Stand {
                 .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
                 .is_ok()
                 && o4.Native16BitShaderOpsSupported.as_bool();
-            emit::set_host_native_f16(native16);
             emit::set_view_heap_limit(NULL_SLOT);
             emit::set_view_title_limit(TITLE_LIMIT);
             assert_eq!(emit::heap_view_slot(), HEAP_VIEW, "the heap view's slot");

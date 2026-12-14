@@ -194,7 +194,6 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     }) {
         larp_shader::emit::set_host_intel(true);
-        larp_shader::emit::set_host_native_f16(true);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -206,8 +205,7 @@ pub fn run(
         );
     }
     if pipelines {
-        let host = Host::new().map_err(anyhow::Error::msg)?;
-        larp_shader::emit::set_host_native_f16(host.native_16bit());
+        Host::new().map_err(anyhow::Error::msg)?;
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));

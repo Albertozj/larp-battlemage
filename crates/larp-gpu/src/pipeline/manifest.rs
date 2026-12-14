@@ -665,14 +665,14 @@ mod tests {
     }
 
     #[test]
-    fn intel_forms_native_f16_changes_the_translation_identity() {
+    fn intel_forms_exact_f16_changes_the_translation_identity() {
         use larp_shader::emit::{
-            INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16,
+            INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
             INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
         };
         let zero = translation_settings_for(0, None, 0);
         assert_eq!(zero, translation_settings_for(0, None, 0));
-        let only_f16 = translation_settings_for(0, None, INTEL_NATIVE_F16);
+        let only_f16 = translation_settings_for(0, None, INTEL_EXACT_F16);
         assert_ne!(zero, only_f16, "setting bit 32 must change manifest translation identity");
 
         let base = INTEL_COMMITTED_GUARD
@@ -681,7 +681,7 @@ mod tests {
             | INTEL_RAY_ORDERED
             | INTEL_LDS_WAVE_FENCE_COALESCED;
         let base_id = translation_settings_for(0, None, base);
-        let base_with_f16 = translation_settings_for(0, None, base | INTEL_NATIVE_F16);
+        let base_with_f16 = translation_settings_for(0, None, base | INTEL_EXACT_F16);
         assert_ne!(zero, base_id);
         assert_ne!(base_id, base_with_f16, "toggling bit 32 must change manifest translation identity");
     }

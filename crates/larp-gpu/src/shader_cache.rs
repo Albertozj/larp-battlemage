@@ -571,16 +571,16 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
 
 #[cfg(test)]
 #[test]
-fn intel_forms_native_f16_toggles_build_key_while_zero_stays_unchanged() {
+fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     use larp_shader::emit::{
-        INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16,
+        INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
         INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
     };
     let zero_a = build_for(0);
     let zero_b = build_for(0);
     assert_eq!(zero_a, zero_b);
 
-    let only_f16 = build_for(INTEL_NATIVE_F16);
+    let only_f16 = build_for(INTEL_EXACT_F16);
     assert_ne!(zero_a, only_f16, "setting bit 32 must change shader_cache build key");
 
     let base = INTEL_COMMITTED_GUARD
@@ -589,7 +589,7 @@ fn intel_forms_native_f16_toggles_build_key_while_zero_stays_unchanged() {
         | INTEL_RAY_ORDERED
         | INTEL_LDS_WAVE_FENCE_COALESCED;
     let base_key = build_for(base);
-    let base_with_f16 = build_for(base | INTEL_NATIVE_F16);
+    let base_with_f16 = build_for(base | INTEL_EXACT_F16);
     assert_ne!(zero_a, base_key);
     assert_ne!(base_key, base_with_f16, "toggling bit 32 on Intel forms must change shader_cache build key");
 }
