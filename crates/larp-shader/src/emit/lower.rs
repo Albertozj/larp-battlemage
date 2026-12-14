@@ -37,7 +37,7 @@ mod perm;
 #[path = "lower/keep_old.rs"]
 mod keep_old;
 #[cfg(test)]
-pub(super) use int_image_load_tests::dxil_selects;
+pub(super) use int_image_load_tests::{dxil_binops, dxil_entry_binops, dxil_selects};
 
 type Why = &'static str;
 
@@ -601,6 +601,10 @@ struct Lower<'a> {
     color_outputs: &'a [Option<usize>; 8],
     interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Entry-block byte offset `((user_data >> 5) << 2)` in `t<SLOT_TABLES>` for a
+    /// `RootType::Table` parameter (`#2805`), populated only when [`scalar_load_fuse`]
+    /// (`INTEL_SCALAR_LOAD_FUSE`) is on.
+    table_byte_bases: HashMap<usize, V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2527,6 +2531,10 @@ pub const INTEL_WAVE64_BALLOT_CACHE: u32 = 128;
 /// VGPR writes when IR analysis (`keep_old::free_writes`) proves no inactive lane can observe
 /// the previous register value before it is overwritten.
 pub const INTEL_KEEP_OLD: u32 = 256;
+/// See [`scalar_load_fuse`]: hoist `RootType::Table` `table_byte_base = (u >> 5) << 2` once
+/// into the entry block (`#2805`) and cache dynamic multi-dword `cbuffer_dword` loads across
+/// at most two 16-byte rows (`C1`, or one row when statically 16B-aligned) on Windows Intel.
+pub const INTEL_SCALAR_LOAD_FUSE: u32 = 512;
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2659,9 +2667,20 @@ pub fn intel_forms() -> u32 {
         LdsWaveFenceMode::Coalesced => forms |= INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED,
     }
     if intel_form_for(None, intel, wine) {
-        forms |= INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE | INTEL_KEEP_OLD;
+        forms |= INTEL_EXACT_F16
+            | INTEL_PERM_UBFE
+            | INTEL_WAVE64_BALLOT_CACHE
+            | INTEL_KEEP_OLD
+            | INTEL_SCALAR_LOAD_FUSE;
     }
     normalize_intel_forms(forms)
+}
+
+/// [`INTEL_SCALAR_LOAD_FUSE`]: hoist `RootType::Table` `SLOT_TABLES` base byte offsets into
+/// the entry block (`#2805`) and cache dynamic multi-dword `cbuffer_dword` 16-byte rows (`C1`)
+/// on Windows Intel.
+pub(super) fn scalar_load_fuse() -> bool {
+    intel_forms() & INTEL_SCALAR_LOAD_FUSE != 0
 }
 
 /// [`INTEL_KEEP_OLD`]: elide guard `select(guard, new, old)` on guarded VGPR writes whose
@@ -3668,6 +3687,7 @@ impl<'a> Lower<'a> {
             color_outputs: &fixed.color_outputs,
             interps: &fixed.interps,
             handles: HashMap::new(),
+            table_byte_bases: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
             constants: HashMap::new(),
@@ -9613,6 +9633,22 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        if constant.is_none() && count >= 2 && scalar_load_fuse() {
+            let known_comp0 = if extra.is_none() {
+                self.op_mod16(inst, soffset, 4)
+                    .map(|m| ((*offset as u32).wrapping_add(m) & 15) >> 2)
+            } else if let Some(ek) = extra.and_then(|x| self.s.m.int_value(x)) {
+                self.op_mod16(inst, soffset, 4)
+                    .map(|m| ((*offset as u32).wrapping_add(ek as u32).wrapping_add(m) & 15) >> 2)
+            } else {
+                None
+            };
+            let dwords = self.cbuffer_dwords(h, addr, count, known_comp0);
+            for (k, x) in dwords.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
@@ -10006,6 +10042,249 @@ impl<'a> Lower<'a> {
             x = self.s.m.select(c, is, e, x);
         }
         x
+    }
+
+    /// `count` consecutive dwords (`count >= 2`) from constant buffer `h` starting at
+    /// dynamic byte address `addr`, sharing at most `(max_comp0 + count + 3) / 4`
+    /// `cbufferLoadLegacy.i32` 16-byte row loads (`INTEL_SCALAR_LOAD_FUSE` / C1).
+    ///
+    /// When `known_comp0` is `Some(c0)` (`(addr >> 2) & 3 == c0` statically), emits
+    /// direct `extractvalue`s with zero `icmp`/`select`s (and 1 row load whenever
+    /// `c0 + count <= 4`). Otherwise emits at most 2 row loads for `count <= 4`
+    /// (`r0 = addr >> 4`, `r1 = select(crosses, r0 + 1, r0)`) so a Root CBV load at the
+    /// final aligned 16-byte row never speculatively reads an unmapped past-end row, and
+    /// selects each dword from the loaded rows by `comp0 = (addr >> 2) & 3`.
+    fn cbuffer_dwords(
+        &mut self,
+        h: V,
+        addr: V,
+        count: u32,
+        known_comp0: Option<u32>,
+    ) -> Vec<V> {
+        debug_assert!(count >= 2);
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let r0 = self.s.m.bin(c, Bin::LShr, addr, four);
+        let max_c0 = known_comp0.unwrap_or(3);
+        let num_rows = (max_c0 + count + 3) / 4;
+
+        let dyn_comp = if known_comp0.is_none() {
+            let two = self.s.m.i32(2);
+            let three = self.s.m.i32(3);
+            let comp0 = self.s.m.bin(c, Bin::LShr, addr, two);
+            let comp0 = self.s.m.bin(c, Bin::And, comp0, three);
+            let c1 = self.s.m.i32(1);
+            let c2 = self.s.m.i32(2);
+            let c3 = self.s.m.i32(3);
+            let is_c = [
+                self.s.m.cmp(c, pred::EQ, comp0, c1),
+                self.s.m.cmp(c, pred::EQ, comp0, c2),
+                self.s.m.cmp(c, pred::EQ, comp0, c3),
+            ];
+            Some((comp0, is_c))
+        } else {
+            None
+        };
+
+        let mut rows = Vec::with_capacity(num_rows as usize);
+        for dr in 0..num_rows {
+            let ri = if dr == 0 {
+                r0
+            } else {
+                let step = self.s.m.i32(dr);
+                let next = self.s.m.bin(c, Bin::Add, r0, step);
+                // Clamp the speculative trailing row index back to `r0` when `comp0` does
+                // not actually cross into `r0 + dr`: Root CBVs carry no hardware size
+                // metadata, so reading an unmapped past-end row would page-fault hardware.
+                let need_c0 = (4 * dr).saturating_sub(count - 1);
+                match (dyn_comp, need_c0) {
+                    (Some((_, is_c)), 3) => self.s.m.select(c, is_c[2], next, r0),
+                    (Some((comp0, _)), 1) => {
+                        let zero = self.s.m.i32(0);
+                        let crosses = self.s.m.cmp(c, pred::NE, comp0, zero);
+                        self.s.m.select(c, crosses, next, r0)
+                    }
+                    (Some((comp0, _)), 2) => {
+                        let two = self.s.m.i32(2);
+                        let crosses = self.s.m.cmp(c, pred::IUGE, comp0, two);
+                        self.s.m.select(c, crosses, next, r0)
+                    }
+                    _ => next,
+                }
+            };
+            let row = self.s.op(
+                c,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                self.s.t.cbuf_ret,
+                59,
+                &[h, ri],
+            );
+            rows.push(row);
+        }
+
+        let mut extracted: Vec<[Option<V>; 4]> = vec![[None; 4]; num_rows as usize];
+        let mut elem = |s: &mut Shader, idx: u32| -> V {
+            let dr = (idx / 4) as usize;
+            let el = (idx % 4) as usize;
+            if let Some(v) = extracted[dr][el] {
+                return v;
+            }
+            let v = s.m.extract(c, rows[dr], el as u32);
+            extracted[dr][el] = Some(v);
+            v
+        };
+
+        let mut out = Vec::with_capacity(count as usize);
+        if let Some(c0) = known_comp0 {
+            for k in 0..count {
+                out.push(elem(&mut self.s, c0 + k));
+            }
+            return out;
+        }
+
+        let (_, is_c) = dyn_comp.expect("dynamic comp0");
+        for k in 0..count {
+            let mut x = elem(&mut self.s, k);
+            for (j, &cond) in is_c.iter().enumerate() {
+                let e = elem(&mut self.s, k + 1 + j as u32);
+                x = self.s.m.select(c, cond, e, x);
+            }
+            out.push(x);
+        }
+        out
+    }
+
+    /// Returns `Some(m)` if `op` (as read by `inst`) is statically proven to satisfy
+    /// `(val & 15) == m`. Used by [`Self::smem`] under `INTEL_SCALAR_LOAD_FUSE` to prove
+    /// whether a dynamic CBV load stays inside a single 16-byte row.
+    fn op_mod16(&self, inst: &Inst, op: &Operand, depth: u8) -> Option<u32> {
+        match *op {
+            Operand::Scalar { code: NULL, .. } => Some(0),
+            Operand::Const(c) => crate::resource::inline(c).map(|k| k & 15),
+            Operand::Literal(k) => Some(k & 15),
+            Operand::Scalar { code, .. } => {
+                let v = inst.read(Reg::S(code))?;
+                self.value_mod16(v, depth)
+            }
+            _ => None,
+        }
+    }
+
+    fn op_const_u32(&self, inst: &Inst, op: &Operand) -> Option<u32> {
+        match *op {
+            Operand::Scalar { code: NULL, .. } => Some(0),
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(k) => Some(k),
+            Operand::Scalar { code, .. } => {
+                let v = inst.read(Reg::S(code))?;
+                let b = *self.def_block.get(&v)?;
+                let def = self.x.p.blocks[b]
+                    .insts
+                    .iter()
+                    .find(|i| i.writes.first().is_some_and(|w| w.1 == v))?;
+                if def.name() == "s_mov_b32"
+                    && let Fields::Sop { src, .. } = &def.fields
+                    && let [s0] = src.as_slice()
+                {
+                    match *s0 {
+                        Operand::Const(c) => crate::resource::inline(c),
+                        Operand::Literal(k) => Some(k),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn value_mod16(&self, v: Value, depth: u8) -> Option<u32> {
+        if depth == 0 {
+            return None;
+        }
+        let b = *self.def_block.get(&v)?;
+        let def = self.x.p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.first().is_some_and(|w| w.1 == v))?;
+        let Fields::Sop { dst, src, imm } = &def.fields else {
+            return None;
+        };
+        match def.name() {
+            "s_mov_b32" => self.op_mod16(def, src.first()?, depth - 1),
+            "s_movk_i32" => imm.map(|k| (k as i16 as i32 as u32) & 15),
+            "s_lshl_b32" => {
+                let shift = self.op_const_u32(def, src.get(1)?)? & 31;
+                if shift >= 4 {
+                    Some(0)
+                } else {
+                    let m = self.op_mod16(def, src.first()?, depth - 1)?;
+                    Some((m << shift) & 15)
+                }
+            }
+            "s_lshl4_add_u32" => self.op_mod16(def, src.get(1)?, depth - 1),
+            "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" => {
+                let sh = u32::from(def.name().as_bytes()[6] - b'0');
+                let ma = self.op_mod16(def, src.first()?, depth - 1)?;
+                let mb = self.op_mod16(def, src.get(1)?, depth - 1)?;
+                Some(((ma << sh) + mb) & 15)
+            }
+            "s_and_b32" => {
+                let a = src.first()?;
+                let b = src.get(1)?;
+                if self.op_const_u32(def, a).is_some_and(|k| (k & 15) == 0)
+                    || self.op_const_u32(def, b).is_some_and(|k| (k & 15) == 0)
+                {
+                    return Some(0);
+                }
+                let ma = self.op_mod16(def, a, depth - 1)?;
+                let mb = self.op_mod16(def, b, depth - 1)?;
+                Some(ma & mb)
+            }
+            "s_mul_i32" => {
+                let a = src.first()?;
+                let b = src.get(1)?;
+                if self.op_const_u32(def, a).is_some_and(|k| (k & 15) == 0)
+                    || self.op_const_u32(def, b).is_some_and(|k| (k & 15) == 0)
+                {
+                    return Some(0);
+                }
+                let ma = self.op_mod16(def, a, depth - 1)?;
+                let mb = self.op_mod16(def, b, depth - 1)?;
+                Some((ma * mb) & 15)
+            }
+            "s_mulk_i32" => {
+                let k = imm.map(|k| k as i16 as i32 as u32)?;
+                if (k & 15) == 0 {
+                    return Some(0);
+                }
+                let ma = self.op_mod16(def, dst.as_ref()?, depth - 1)?;
+                Some((ma * (k & 15)) & 15)
+            }
+            "s_add_u32" | "s_add_i32" => {
+                let ma = self.op_mod16(def, src.first()?, depth - 1)?;
+                let mb = self.op_mod16(def, src.get(1)?, depth - 1)?;
+                Some((ma + mb) & 15)
+            }
+            "s_addk_i32" => {
+                let k = imm.map(|k| k as i16 as i32 as u32)?;
+                let ma = self.op_mod16(def, dst.as_ref()?, depth - 1)?;
+                Some((ma + (k & 15)) & 15)
+            }
+            "s_sub_u32" | "s_sub_i32" => {
+                let ma = self.op_mod16(def, src.first()?, depth - 1)?;
+                let mb = self.op_mod16(def, src.get(1)?, depth - 1)?;
+                Some(ma.wrapping_sub(mb) & 15)
+            }
+            "s_or_b32" => {
+                let ma = self.op_mod16(def, src.first()?, depth - 1)?;
+                let mb = self.op_mod16(def, src.get(1)?, depth - 1)?;
+                Some(ma | mb)
+            }
+            _ => None,
+        }
     }
 
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
@@ -11258,6 +11537,42 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, at, sampler))
     }
 
+    /// The byte offset of a `RootType::Table` parameter's list in `t<SLOT_TABLES>`,
+    /// computed once in the entry block as `((user_data >> 5) << 2)` (`#2805`,
+    /// `INTEL_SCALAR_LOAD_FUSE`).
+    fn table_byte_base(&mut self, param: usize, u: V) -> V {
+        if let Some(&v) = self.table_byte_bases.get(&param) {
+            return v;
+        }
+        let entry = self.s.entry;
+        let five = self.s.m.i32(5);
+        let two = self.s.m.i32(2);
+        let slot = self.s.m.bin(entry, Bin::LShr, u, five);
+        let base_byte = self.s.m.bin(entry, Bin::Shl, slot, two);
+        self.table_byte_bases.insert(param, base_byte);
+        base_byte
+    }
+
+    /// Reads one host view slot dword from `t<SLOT_TABLES>` at byte offset `byte`.
+    fn load_table_slot(&mut self, byte: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
@@ -11269,6 +11584,32 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        if scalar_load_fuse()
+            && root == RootType::Table
+            && !sampler
+            && a.dynamic.is_none()
+            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
+            && (total & 31) == 0
+            && total <= 0x0100_0000
+        {
+            let base_byte = if let Some(&v) = self.table_byte_bases.get(&a.param) {
+                Some(v)
+            } else if let Val::I32(u) = self.user(a.param, 0) {
+                Some(self.table_byte_base(a.param, u))
+            } else {
+                None
+            };
+            if let Some(base_byte) = base_byte {
+                let byte_off = (total >> 5) << 2;
+                let byte = if byte_off == 0 {
+                    base_byte
+                } else {
+                    let k = self.s.m.i32(byte_off);
+                    self.s.m.bin(self.cur, Bin::Add, base_byte, k)
+                };
+                return Ok(self.load_table_slot(byte));
+            }
+        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -17707,10 +18048,27 @@ mod int_image_load_tests {
         ks
     }
 
-    /// The binary operations of the emitted function with LLVM opcode `op` (7 `shl`).
-    fn dxil_binops(dxil: &[u8], op: u64) -> usize {
+    /// The binary operations of the emitted function with LLVM opcode `op` (7 `shl`, 8 `lshr`).
+    pub(in crate::emit) fn dxil_binops(dxil: &[u8], op: u64) -> usize {
         let mut n = 0;
         dxil_records(dxil, |blk, code, ops| n += usize::from(blk == Some(12) && code == 2 && ops.get(2) == Some(&op)));
+        n
+    }
+
+    /// Binary operations with LLVM opcode `op` in the entry basic block of the emitted function
+    /// (before the first block terminator in FUNCTION_BLOCK).
+    pub(in crate::emit) fn dxil_entry_binops(dxil: &[u8], op: u64) -> usize {
+        let mut n = 0;
+        let mut in_entry = true;
+        dxil_records(dxil, |blk, code, ops| {
+            if blk == Some(12) && in_entry {
+                if code == 2 && ops.get(2) == Some(&op) {
+                    n += 1;
+                } else if matches!(code, 10 | 11 | 12 | 15) {
+                    in_entry = false;
+                }
+            }
+        });
         n
     }
 
@@ -17962,10 +18320,11 @@ mod walked_tests {
 mod intel_form_tests {
     use super::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
-        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
-        INTEL_WAVE64_BALLOT_CACHE, LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard, exact_f16,
-        intel_form_for, intel_forms, keep_old_elision, lds_wave_fence_for, lds_wave_fence_mode,
-        lds_wave_fence_on, normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, ray_ordered,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAY_ORDERED,
+        INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE, LdsWaveFenceMode,
+        TEST_INTEL_FORMS, committed_guard, exact_f16, intel_form_for, intel_forms,
+        keep_old_elision, lds_wave_fence_for, lds_wave_fence_mode, lds_wave_fence_on,
+        normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, ray_ordered, scalar_load_fuse,
         wave64_ballot_cache,
     };
 
@@ -18221,6 +18580,53 @@ mod intel_form_tests {
         TEST_INTEL_FORMS.set(Some(INTEL_KEEP_OLD));
         assert_eq!(intel_forms(), INTEL_KEEP_OLD);
         assert!(keep_old_elision());
+        TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn scalar_load_fuse_host_matrix_and_canonical_bits() {
+        // Default host matrix (via `intel_form_for(None, intel, wine)`): Windows Intel -> ON;
+        // Intel under Wine, NVIDIA, and AMD -> OFF.
+        assert!(intel_form_for(None, true, false), "Windows Intel defaults bit 512 ON");
+        assert!(!intel_form_for(None, true, true), "Intel under Wine defaults bit 512 OFF");
+        assert!(!intel_form_for(None, false, false), "NVIDIA/AMD on Windows default bit 512 OFF");
+        assert!(!intel_form_for(None, false, true), "NVIDIA/AMD under Wine default bit 512 OFF");
+
+        // Normalization preserves bit 512 while still clearing orphaned bit 16.
+        assert_eq!(normalize_intel_forms(INTEL_SCALAR_LOAD_FUSE), INTEL_SCALAR_LOAD_FUSE);
+        assert_eq!(
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_SCALAR_LOAD_FUSE),
+            INTEL_SCALAR_LOAD_FUSE
+        );
+        let all_bits = INTEL_COMMITTED_GUARD
+            | INTEL_TABLE_ATOMICS
+            | INTEL_LDS_WAVE_FENCE
+            | INTEL_RAY_ORDERED
+            | INTEL_LDS_WAVE_FENCE_COALESCED
+            | INTEL_EXACT_F16
+            | INTEL_PERM_UBFE
+            | INTEL_WAVE64_BALLOT_CACHE
+            | INTEL_KEEP_OLD
+            | INTEL_SCALAR_LOAD_FUSE;
+        assert_eq!(normalize_intel_forms(all_bits), all_bits);
+
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!scalar_load_fuse());
+        TEST_INTEL_FORMS.set(Some(
+            INTEL_COMMITTED_GUARD
+                | INTEL_TABLE_ATOMICS
+                | INTEL_LDS_WAVE_FENCE
+                | INTEL_RAY_ORDERED
+                | INTEL_LDS_WAVE_FENCE_COALESCED
+                | INTEL_EXACT_F16
+                | INTEL_PERM_UBFE
+                | INTEL_WAVE64_BALLOT_CACHE
+                | INTEL_KEEP_OLD,
+        ));
+        assert!(!scalar_load_fuse());
+        TEST_INTEL_FORMS.set(Some(INTEL_SCALAR_LOAD_FUSE));
+        assert_eq!(intel_forms(), INTEL_SCALAR_LOAD_FUSE);
+        assert!(scalar_load_fuse());
         TEST_INTEL_FORMS.set(was);
     }
 }

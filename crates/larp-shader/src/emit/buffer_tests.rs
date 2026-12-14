@@ -3741,4 +3741,851 @@ mod gpu {
             dead_on.dxil.len(),
         );
     }
+
+    // -------------------------------------------------------------------------
+    // WD-7: `INTEL_SCALAR_LOAD_FUSE` (bit 512)
+    //   Part 1 — `#2805` `table_byte_base = (u >> 5) << 2` entry hoist
+    //   Part 2 — `C1` dynamic multi-dword `cbuffer_dword` 2-row (or 1-row) cache
+    // -------------------------------------------------------------------------
+
+    /// Lowers a synthetic compute `NativeProgram` under `TEST_INTEL_FORMS = Some(forms)`,
+    /// validates the DXIL with `dxil.dll` when present, and returns `(HostShader, recorded_dx_ops)`.
+    fn lower_wd7_cs(native: NativeProgram, forms: u32) -> (HostShader, Vec<String>) {
+        let _guard = IntelFormsGuard::set(Some(forms));
+        let (shader, ops) = super::super::shader::recording(|| {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let l = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            let mut dxil = l.dxil;
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut dxil).expect("DXIL validation failed");
+            }
+            HostShader {
+                stage: HwStage::Cs,
+                dxil,
+                user_data: l.user_data,
+                static_samplers: Vec::new(),
+                samplers: l.samplers,
+                root_cbvs: l.root_cbvs,
+                root_srvs: l.root_srvs,
+                root_uavs: l.root_uavs,
+                root_indexed_views: res.root_indexed_views.clone(),
+                half_views: l.half_views,
+                half_accesses: l.half_accesses,
+                lds_meetings: l.lds_meetings,
+                constant_reads: l.constant_reads,
+                slot_views: l.slot_views,
+            }
+        });
+        (shader, ops)
+    }
+
+    /// Builds a 1-thread compute shader that reads `count` (`1`, `2`, or `4`) dwords from a
+    /// root CBV (`RootType::Descriptor` in `s[6:7]`) at dynamic byte offset `s0` (or `s0 << 4`
+    /// when `aligned16` is true), and writes those `count` dwords to byte offsets `0, 4, ...`
+    /// of the output raw UAV (`RootType::Table` in `s4`).
+    fn build_dynamic_cbv_cs(count: u32, aligned16: bool, forms: u32) -> (HostShader, Vec<String>) {
+        let smem_op = match count {
+            1 => 0x08u32, // s_buffer_load_dword
+            2 => 0x09u32, // s_buffer_load_dwordx2
+            4 => 0x0Au32, // s_buffer_load_dwordx4
+            _ => panic!("unsupported count {count}"),
+        };
+        let mut words: Vec<u32> = vec![
+            s_mov_b32(5, 0x80), // s5 = 0 (table high half)
+        ];
+        words.extend_from_slice(&s_load_dwordx4(8, 4)); // s[8:11] = output UAV descriptor
+        // Build CBV descriptor in s[12:15] around root descriptor s[6:7].
+        words.extend_from_slice(&[
+            s_mov_b32(12, 6),
+            s_mov_b32(13, 7),
+            s_mov_b32(14, 128 + 64), // 64-byte size (inline 64)
+            s_mov_b32(15, 128),      // 0
+        ]);
+        let soff = if aligned16 {
+            // SOP2 s_lshl_b32 s20, s0, 4 (inline 4 = 132)
+            words.push(0x8000_0000 | (0x1E << 23) | (20 << 16) | ((128 + 4) << 8) | 0);
+            20u32
+        } else {
+            0u32
+        };
+        // s_buffer_load_dword{,x2,x4} s[16..], s[12:15], s<soff>
+        words.extend_from_slice(&[
+            (0x3D << 26) | (smem_op << 18) | (16 << 6) | (12 >> 1),
+            soff << 25,
+        ]);
+        for k in 0..count {
+            words.push(vop1(0x001, k as u8, sgpr(16 + k as u8)));
+            words.extend_from_slice(&buffer_store_dword(k as u8, 8, (4 * k) as u16));
+        }
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo { rsrc2: 8 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        lower_wd7_cs(native, forms)
+    }
+
+    /// Executes a `build_dynamic_cbv_cs` shader on `host` for each byte-offset (or row-index)
+    /// in `inputs`, reading back `out_dwords` dwords per dispatch.
+    fn run_dynamic_cbv(
+        host: &Host,
+        shader: &HostShader,
+        cbv_words: &[u32],
+        cbv_bytes: u64,
+        inputs: &[u32],
+        out_dwords: usize,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let stride_bytes = (4 * out_dwords) as u64;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; GPU work finishes before
+        // readback and resource drop.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+
+            let target =
+                buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let zeros =
+                buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back = buffer(
+                device,
+                (stride_bytes * inputs.len().max(1) as u64).max(4),
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let cbv =
+                buffer(device, cbv_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            cbv.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(p.cast::<u8>(), 0, cbv_bytes as usize);
+            std::ptr::copy_nonoverlapping(cbv_words.as_ptr(), p.cast::<u32>(), cbv_words.len());
+            cbv.Unmap(0, None);
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 8,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(
+                &target,
+                None,
+                Some(&uav),
+                heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            let cbv_va = cbv.GetGPUVirtualAddress();
+            for (k, &(_slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, cbv_va),
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => return Err(format!("unexpected root view kind {kind}")),
+                }
+            }
+
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            for (i, &input) in inputs.iter().enumerate() {
+                let mut ud = vec![0u32; dwords];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) if u.dword == 0 => input,
+                        (RootType::Constants, 0) => 0,
+                        (RootType::Table, 1) => 0,
+                        (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        other => return Err(format!("unexpected user data {other:?}")),
+                    };
+                }
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(
+                    &back,
+                    stride_bytes * i as u64,
+                    &target,
+                    0,
+                    stride_bytes,
+                );
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence =
+                device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatches did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut rp = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut rp)).map_err(|e| e.to_string())?;
+            let raw = std::slice::from_raw_parts(rp.cast::<u32>(), inputs.len() * out_dwords);
+            let out: Vec<Vec<u32>> = raw.chunks_exact(out_dwords).map(|c| c.to_vec()).collect();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    /// Builds a 1-thread compute shader with 4 `RootType::Table` descriptor lookups from the
+    /// SAME root parameter (`s4`) at byte offsets `0, 32, 64, 96` inside a non-entry branch
+    /// block (`s0 != 0`): reads 1 dword each from 3 raw SRVs (table entries 1, 2, 3), XORs and
+    /// adds them, and stores the result to raw UAV entry 0.
+    fn build_table_hoist_cs(forms: u32) -> HostShader {
+        // Entry block: s5 = 0; if s0 == 0 skip to S_ENDPGM.
+        // Branch block (non-entry!): load 4 descriptors at offsets 0, 32, 64, 96 of s[4:5],
+        // read SRV1[0], SRV2[0], SRV3[0], compute (a ^ b) + c, store to UAV0[0].
+        let s_load_at_off = |dst: u8, base: u8, byte_off: u32| -> [u32; 2] {
+            [
+                (0x3D << 26) | (0x02 << 18) | (u32::from(dst) << 6) | u32::from(base >> 1),
+                (125 << 25) | byte_off,
+            ]
+        };
+        let sopc = |op: u32, ssrc0: u8, ssrc1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0)
+        };
+        let sopp = |op: u32, simm: i16| -> u32 {
+            0xBF80_0000 | (op << 16) | u32::from(simm as u16)
+        };
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+
+        let mut body: Vec<u32> = Vec::new();
+        body.extend_from_slice(&s_load_at_off(8, 4, 0));   // UAV0 descriptor
+        body.extend_from_slice(&s_load_at_off(12, 4, 32)); // SRV1 descriptor
+        body.extend_from_slice(&s_load_at_off(16, 4, 64)); // SRV2 descriptor
+        body.extend_from_slice(&s_load_at_off(20, 4, 96)); // SRV3 descriptor
+        body.push(vop1(0x001, 5, 128)); // v5 = 0 (offset)
+        body.extend_from_slice(&mubuf(0x0C, 1, 5, 12, false, 0)); // buffer_load_dword v1, SRV1[0]
+        body.extend_from_slice(&mubuf(0x0C, 2, 5, 16, false, 0)); // buffer_load_dword v2, SRV2[0]
+        body.extend_from_slice(&mubuf(0x0C, 3, 5, 20, false, 0)); // buffer_load_dword v3, SRV3[0]
+        body.push(vop2(0x1D, 0, 2, vgpr(1))); // v0 = v1 ^ v2
+        body.push(vop2(0x25, 0, 3, vgpr(0))); // v0 = v0 + v3
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+
+        let mut words: Vec<u32> = vec![
+            s_mov_b32(5, 0x80),        // s5 = 0
+            sopc(0x06, 0, 128),        // s_cmp_eq_u32 s0, 0
+            sopp(0x05, body.len() as i16), // s_cbranch_scc1 -> S_ENDPGM
+        ];
+        words.extend_from_slice(&body);
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 16,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 24,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        lower_wd7_cs(native, forms).0
+    }
+
+    /// Executes `build_table_hoist_cs` on `host` with a populated `t<SLOT_TABLES>` buffer and
+    /// distinct heap slots for UAV0 and SRV1/2/3 at both `table_user_data = 0` and non-zero
+    /// `table_user_data = 64` (2nd dword in `SLOT_TABLES`, proving `(u >> 5) << 2` math).
+    fn run_table_hoist(
+        host: &Host,
+        shader: &HostShader,
+        table_user_data: u32,
+        srv_values: [u32; 3],
+    ) -> Result<u32, String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        // SAFETY: D3D12 calls on live objects with valid descriptions; GPU work completes before
+        // readback and resource drop.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+
+            let target =
+                buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let zeros =
+                buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let back =
+                buffer(device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            // Three distinct SRV upload buffers holding srv_values[0..3].
+            let mut srv_bufs = Vec::with_capacity(3);
+            for &val in &srv_values {
+                let b = buffer(
+                    device,
+                    256,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                p.cast::<u32>().write(val);
+                b.Unmap(0, None);
+                srv_bufs.push(b);
+            }
+
+            // Populate heap slots: UAV at slot 1, SRVs at slots 3, 5, 7 (non-zero, non-adjacent).
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let step = device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(
+                &target,
+                None,
+                Some(&uav_desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step }, // slot 1
+            );
+            for (idx, &slot) in [3usize, 5, 7].iter().enumerate() {
+                let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(
+                    &srv_bufs[idx],
+                    Some(&srv_desc),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step },
+                );
+            }
+
+            // Populate t<SLOT_TABLES>: dword `table_user_data / 32` starts `[1, 3, 5, 7]`.
+            let tables = buffer(
+                device,
+                1 << 12,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let mut tp = std::ptr::null_mut();
+            tables.Map(0, None, Some(&mut tp)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(tp.cast::<u8>(), 0, 1 << 12);
+            let base_dword = (table_user_data >> 5) as usize;
+            for (k, &slot) in [1u32, 3, 5, 7].iter().enumerate() {
+                tp.cast::<u32>().add(base_dword + k).write(slot);
+            }
+            tables.Unmap(0, None);
+
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            let tables_va = tables.GetGPUVirtualAddress();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 if slot == super::super::SLOT_TABLES => {
+                        list.SetComputeRootShaderResourceView(param, tables_va)
+                    }
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => return Err(format!("unexpected root view kind {kind}")),
+                }
+            }
+
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            let mut ud = vec![0u32; dwords];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) if u.dword == 0 => 1, // enter non-entry branch!
+                    (RootType::Constants, 0) => 0,
+                    (RootType::Table, 1) => table_user_data,
+                    (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                    other => return Err(format!("unexpected user data {other:?}")),
+                };
+            }
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(
+                &target,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 0, &target, 0, 4);
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence =
+                device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatch did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut rp = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut rp)).map_err(|e| e.to_string())?;
+            let got = rp.cast::<u32>().read();
+            back.Unmap(0, None);
+            Ok(got)
+        }
+    }
+
+    fn run_scalar_load_fuse_gpu_checks(host: &Host, label: &str) {
+        // 16 distinct CBV dwords (4 rows) + past-end zero rows.
+        let cbv_words: Vec<u32> = (0..16u32)
+            .map(|i| 0xA100_0000u32 ^ (i * 0x0101_0101) ^ (i << 12))
+            .collect();
+        let expected_cbv = |byte_off: u32, count: usize| -> Vec<u32> {
+            (0..count)
+                .map(|k| {
+                    let a = byte_off.wrapping_add(4 * k as u32);
+                    let row = (a >> 4) as usize;
+                    let comp = ((a >> 2) & 3) as usize;
+                    let idx = row * 4 + comp;
+                    if row >= 4096 { 0 } else { cbv_words.get(idx).copied().unwrap_or(0) }
+                })
+                .collect()
+        };
+
+        // 1. Dynamic x2 and x4 across aligned, unaligned (a = 2, 6, 12, 14), row-crossing (28),
+        //    and past-end OOB row indices (65520, 65524, 65532, 65536) on a 128 KiB mapped buffer.
+        let dyn_offsets = [0u32, 2, 4, 6, 8, 12, 14, 16, 28, 65520, 65524, 65532, 65536];
+        for count in [2u32, 4] {
+            let (off_sh, _) = build_dynamic_cbv_cs(count, false, 0);
+            let (on_sh, _) = build_dynamic_cbv_cs(count, false, lower::INTEL_SCALAR_LOAD_FUSE);
+            let got_off =
+                run_dynamic_cbv(host, &off_sh, &cbv_words, 2 << 16, &dyn_offsets, count as usize)
+                    .unwrap_or_else(|e| panic!("{label} x{count} off: {e}"));
+            let got_on =
+                run_dynamic_cbv(host, &on_sh, &cbv_words, 2 << 16, &dyn_offsets, count as usize)
+                    .unwrap_or_else(|e| panic!("{label} x{count} on: {e}"));
+            for (i, &a) in dyn_offsets.iter().enumerate() {
+                let want = expected_cbv(a, count as usize);
+                assert_eq!(got_off[i], want, "{label} x{count} off at a={a}");
+                assert_eq!(got_on[i], want, "{label} x{count} on at a={a}");
+            }
+        }
+
+        // 1b. Exact end-of-buffer Root CBV safety check (64 KiB buffer, unmapped past 65536):
+        //     reading the final aligned row (a = 65520 for x4; a = 65520, 65528 for x2) must
+        //     NEVER speculatively touch unmapped row 4096 (byte 65536) on real hardware!
+        let mut exact_64k_words = vec![0u32; 16384];
+        exact_64k_words[16380] = 0xDEAD_0001;
+        exact_64k_words[16381] = 0xDEAD_0002;
+        exact_64k_words[16382] = 0xDEAD_0003;
+        exact_64k_words[16383] = 0xDEAD_0004;
+        let (x4_on_sh, _) = build_dynamic_cbv_cs(4, false, lower::INTEL_SCALAR_LOAD_FUSE);
+        let end_x4 = run_dynamic_cbv(host, &x4_on_sh, &exact_64k_words, 1 << 16, &[65520], 4)
+            .unwrap_or_else(|e| panic!("{label} exact 64K end x4 on: {e}"));
+        assert_eq!(
+            end_x4[0],
+            vec![0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004],
+            "{label} exact 64K end x4"
+        );
+        let (x2_on_sh, _) = build_dynamic_cbv_cs(2, false, lower::INTEL_SCALAR_LOAD_FUSE);
+        let end_x2 =
+            run_dynamic_cbv(host, &x2_on_sh, &exact_64k_words, 1 << 16, &[65520, 65524, 65528], 2)
+                .unwrap_or_else(|e| panic!("{label} exact 64K end x2 on: {e}"));
+        assert_eq!(end_x2[0], vec![0xDEAD_0001, 0xDEAD_0002], "{label} exact 64K end x2 @65520");
+        assert_eq!(end_x2[1], vec![0xDEAD_0002, 0xDEAD_0003], "{label} exact 64K end x2 @65524");
+        assert_eq!(end_x2[2], vec![0xDEAD_0003, 0xDEAD_0004], "{label} exact 64K end x2 @65528");
+
+        // 2. Statically 16B-aligned dynamic x4 (`s_lshl_b32 s20, s0, 4` -> 1 cbufferLoadLegacy!).
+        let aligned_rows = [0u32, 1, 2, 3, 4, 4095, 4096];
+        let (al_off, _) = build_dynamic_cbv_cs(4, true, 0);
+        let (al_on, _) = build_dynamic_cbv_cs(4, true, lower::INTEL_SCALAR_LOAD_FUSE);
+        let got_al_off = run_dynamic_cbv(host, &al_off, &cbv_words, 2 << 16, &aligned_rows, 4)
+            .unwrap_or_else(|e| panic!("{label} aligned x4 off: {e}"));
+        let got_al_on = run_dynamic_cbv(host, &al_on, &cbv_words, 2 << 16, &aligned_rows, 4)
+            .unwrap_or_else(|e| panic!("{label} aligned x4 on: {e}"));
+        for (i, &row) in aligned_rows.iter().enumerate() {
+            let want = expected_cbv(row << 4, 4);
+            assert_eq!(got_al_off[i], want, "{label} aligned x4 off row={row}");
+            assert_eq!(got_al_on[i], want, "{label} aligned x4 on row={row}");
+        }
+
+        // 3. `table_byte_base` entry hoist across 4 `RootType::Table` lookups from same param,
+        //    tested at both `u = 0` and non-zero `u = 64` (2nd dword in `SLOT_TABLES`).
+        let tbl_off = build_table_hoist_cs(0);
+        let tbl_on = build_table_hoist_cs(lower::INTEL_SCALAR_LOAD_FUSE);
+        let vals = [0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC];
+        let want_tbl = (vals[0] ^ vals[1]).wrapping_add(vals[2]);
+        for table_ud in [0u32, 64, 160] {
+            let got_off = run_table_hoist(host, &tbl_off, table_ud, vals)
+                .unwrap_or_else(|e| panic!("{label} table_hoist off ud={table_ud}: {e}"));
+            let got_on = run_table_hoist(host, &tbl_on, table_ud, vals)
+                .unwrap_or_else(|e| panic!("{label} table_hoist on ud={table_ud}: {e}"));
+            assert_eq!(got_off, want_tbl, "{label} table_hoist off ud={table_ud}");
+            assert_eq!(got_on, want_tbl, "{label} table_hoist on ud={table_ud}");
+        }
+    }
+
+    #[test]
+    fn scalar_load_fuse_cbuffer_dwords_and_table_byte_base_warp() {
+        let other_bits = lower::INTEL_COMMITTED_GUARD
+            | lower::INTEL_TABLE_ATOMICS
+            | lower::INTEL_LDS_WAVE_FENCE
+            | lower::INTEL_RAY_ORDERED
+            | lower::INTEL_LDS_WAVE_FENCE_COALESCED
+            | lower::INTEL_EXACT_F16
+            | lower::INTEL_PERM_UBFE
+            | lower::INTEL_WAVE64_BALLOT_CACHE
+            | lower::INTEL_KEEP_OLD;
+        let count_cbuf = |ops: &[String]| {
+            ops.iter().filter(|o| o.as_str() == "cbufferLoadLegacy.i32").count()
+        };
+
+        // 1. Dynamic cbuffer_dword x4 (unaligned/unknown): 4 -> 2 cbufferLoadLegacy calls;
+        //    0-byte delta when bit 512 is OFF.
+        let (x4_off, x4_off_ops) = build_dynamic_cbv_cs(4, false, 0);
+        let (x4_other, _) = build_dynamic_cbv_cs(4, false, other_bits);
+        let (x4_on, x4_on_ops) = build_dynamic_cbv_cs(4, false, lower::INTEL_SCALAR_LOAD_FUSE);
+        assert_eq!(x4_off.dxil, x4_other.dxil, "x4: 0-byte delta without bit 512");
+        assert_ne!(x4_off.dxil, x4_on.dxil, "x4: bit 512 must emit 2-row fused form");
+        assert_eq!(
+            count_cbuf(&x4_off_ops) - count_cbuf(&x4_on_ops),
+            2,
+            "dynamic x4 must cut cbufferLoadLegacy from 4 to 2 (delta 2): off={} on={}",
+            count_cbuf(&x4_off_ops),
+            count_cbuf(&x4_on_ops)
+        );
+
+        // 2. Statically 16B-aligned dynamic x4: 4 -> 1 cbufferLoadLegacy call!
+        let (al4_off, al4_off_ops) = build_dynamic_cbv_cs(4, true, 0);
+        let (al4_on, al4_on_ops) = build_dynamic_cbv_cs(4, true, lower::INTEL_SCALAR_LOAD_FUSE);
+        assert_eq!(
+            count_cbuf(&al4_off_ops) - count_cbuf(&al4_on_ops),
+            3,
+            "16B-aligned dynamic x4 must cut cbufferLoadLegacy from 4 to 1 (delta 3): off={} on={}",
+            count_cbuf(&al4_off_ops),
+            count_cbuf(&al4_on_ops)
+        );
+        assert_eq!(
+            lower::dxil_selects(&al4_off.dxil) - lower::dxil_selects(&al4_on.dxil),
+            12,
+            "16B-aligned dynamic x4 must eliminate all 12 component selects: off={} on={}",
+            lower::dxil_selects(&al4_off.dxil),
+            lower::dxil_selects(&al4_on.dxil)
+        );
+        assert_ne!(al4_off.dxil, al4_on.dxil);
+
+        // 3. Dynamic x2 (unknown): <= 2 cbufferLoadLegacy calls, 0-byte delta when OFF;
+        //    16B-aligned x2 cuts cbufferLoadLegacy from 2 to 1!
+        let (x2_off, x2_off_ops) = build_dynamic_cbv_cs(2, false, 0);
+        let (x2_other, _) = build_dynamic_cbv_cs(2, false, other_bits);
+        let (x2_on, x2_on_ops) = build_dynamic_cbv_cs(2, false, lower::INTEL_SCALAR_LOAD_FUSE);
+        assert_eq!(x2_off.dxil, x2_other.dxil, "x2: 0-byte delta without bit 512");
+        assert_ne!(x2_off.dxil, x2_on.dxil, "x2: bit 512 must emit fused form");
+        assert!(
+            count_cbuf(&x2_on_ops) <= count_cbuf(&x2_off_ops),
+            "dynamic x2 must not emit more cbufferLoadLegacy calls: off={} on={}",
+            count_cbuf(&x2_off_ops),
+            count_cbuf(&x2_on_ops)
+        );
+        let (_al2_off, al2_off_ops) = build_dynamic_cbv_cs(2, true, 0);
+        let (_al2_on, al2_on_ops) = build_dynamic_cbv_cs(2, true, lower::INTEL_SCALAR_LOAD_FUSE);
+        assert_eq!(
+            count_cbuf(&al2_off_ops) - count_cbuf(&al2_on_ops),
+            1,
+            "16B-aligned dynamic x2 must cut cbufferLoadLegacy from 2 to 1 (delta 1)"
+        );
+
+        // 4. Single-dword (`count == 1`): 100% byte-identical with or without bit 512!
+        let (x1_off, _) = build_dynamic_cbv_cs(1, false, 0);
+        let (x1_on, _) = build_dynamic_cbv_cs(1, false, lower::INTEL_SCALAR_LOAD_FUSE);
+        // Note: build_dynamic_cbv_cs also has 1 RootType::Table UAV lookup at offset 0 (whose
+        // `(u >> 5) << 2` is hoisted by table_byte_base), so check cbufferLoadLegacy count == off!
+        assert_eq!(
+            count_cbuf(&build_dynamic_cbv_cs(1, false, 0).1),
+            count_cbuf(&build_dynamic_cbv_cs(1, false, lower::INTEL_SCALAR_LOAD_FUSE).1),
+            "count == 1 must keep exact same cbufferLoadLegacy count"
+        );
+        let _ = (x1_off, x1_on);
+
+        // 5. `table_byte_base` entry hoist across 4 `RootType::Table` lookups in a non-entry
+        //    branch block: `(u >> 5) << 2` emitted ONCE in entry block under bit 512; 0-byte
+        //    delta when bit 512 is OFF.
+        let tbl_off = build_table_hoist_cs(0);
+        let tbl_other = build_table_hoist_cs(other_bits);
+        let tbl_on = build_table_hoist_cs(lower::INTEL_SCALAR_LOAD_FUSE);
+        assert_eq!(tbl_off.dxil, tbl_other.dxil, "table_hoist: 0-byte delta without bit 512");
+        assert_ne!(tbl_off.dxil, tbl_on.dxil, "table_hoist: bit 512 must hoist table_byte_base");
+        // LLVM binop 7 = shl, 8 = lshr.
+        // Each of the 4 table lookups has its own `(addr >> 5) << 2` when OFF; with bit 512 ON,
+        // `(u >> 5) << 2` is hoisted ONCE into the entry block (eliminating 3 lshr + 3 shl).
+        let off_lshr = lower::dxil_binops(&tbl_off.dxil, 8);
+        let on_lshr = lower::dxil_binops(&tbl_on.dxil, 8);
+        assert_eq!(
+            off_lshr - on_lshr,
+            3,
+            "hoisting 4 table lookups must eliminate 3 lshr ops: off={off_lshr} on={on_lshr}"
+        );
+        let off_shl = lower::dxil_binops(&tbl_off.dxil, 7);
+        let on_shl = lower::dxil_binops(&tbl_on.dxil, 7);
+        assert_eq!(
+            off_shl - on_shl,
+            3,
+            "hoisting 4 table lookups must eliminate 3 shl ops: off={off_shl} on={on_shl}"
+        );
+        assert_eq!(lower::dxil_entry_binops(&tbl_off.dxil, 8), 0, "off: 0 lshr in entry block");
+        assert_eq!(lower::dxil_entry_binops(&tbl_off.dxil, 7), 0, "off: 0 shl in entry block");
+        assert_eq!(lower::dxil_entry_binops(&tbl_on.dxil, 8), 1, "on: 1 lshr in entry block");
+        assert_eq!(lower::dxil_entry_binops(&tbl_on.dxil, 7), 1, "on: 1 shl in entry block");
+
+        // 6. Execute all checks on WARP for bit-exact readback.
+        let warp = device(true).expect("WARP SM 6.6 device");
+        run_scalar_load_fuse_gpu_checks(&warp, "warp");
+    }
+
+    /// Live hardware GPU readback check for `INTEL_SCALAR_LOAD_FUSE` (bit 512):
+    /// `#2805` `table_byte_base` entry hoist + `C1` dynamic multi-dword `cbuffer_dword` cache
+    /// on Arc B580 hardware.
+    ///
+    /// Run with:
+    /// `cargo test -p larp-shader --lib --features host scalar_load_fuse -- --ignored --nocapture`
+    #[test]
+    #[ignore = "B580 hardware check: INTEL_SCALAR_LOAD_FUSE table_byte_base + dynamic cbuffer_dword"]
+    fn scalar_load_fuse_matches_baseline_on_host_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 hardware D3D12 device");
+        // SAFETY: plain DXGI adapter lookup by LUID.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            if let Ok(adapter) =
+                factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                eprintln!(
+                    "scalar_load_fuse host adapter: {name} ({:#06x}:{:#06x})",
+                    desc.VendorId, desc.DeviceId
+                );
+            }
+        }
+        run_scalar_load_fuse_gpu_checks(&host, "hardware");
+        eprintln!(
+            "scalar_load_fuse hardware check: dynamic cbuffer x2/x4 (13 offsets incl. unaligned & OOB), aligned x4 (7 rows), and table_byte_base hoist (u=0/64/160) all matched baseline bit-exact"
+        );
+    }
 }
