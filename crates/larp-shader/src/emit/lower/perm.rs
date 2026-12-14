@@ -60,6 +60,40 @@ impl Lower<'_> {
                 Byte::Ones => ones |= at,
             }
         }
+        if super::perm_ubfe() && moves.len() >= 2 && signs.is_empty() {
+            // Intel IGC (`igc-default64.dll`, 32.0.101.9175 on Xe2) miscompiles
+            // `llvm.bswap.i32` idioms matched by LLVM `InstCombine` from
+            // multi-byte shift/mask OR trees (`0x04050607`, `0x00010203`,
+            // `0x05040706`), duplicating the low byte into the high result
+            // byte. Extract each byte via DXIL `Ubfe` (opcode 52) so
+            // `InstCombine` `collectBitParts` does not fold the OR tree back
+            // into `bswap`.
+            let i32t = self.s.t.i32;
+            let k8 = self.s.m.i32(8);
+            let mut parts = Vec::with_capacity(5);
+            for i in 0..4u32 {
+                if let Byte::Data(src, j) = byte(sel >> (8 * i) & 0xFF) {
+                    let x = if src { a } else { b };
+                    let off = self.s.m.i32(8 * j);
+                    let mut bfe =
+                        self.s
+                            .op(c, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k8, off, x]);
+                    if i > 0 {
+                        let sh = self.s.m.i32(8 * i);
+                        bfe = self.s.m.bin(c, Bin::Shl, bfe, sh);
+                    }
+                    parts.push(bfe);
+                }
+            }
+            if ones != 0 || parts.is_empty() {
+                parts.push(self.s.m.i32(ones));
+            }
+            let mut r = parts[0];
+            for &p in &parts[1..] {
+                r = self.s.m.bin(c, Bin::Or, r, p);
+            }
+            return r;
+        }
         let mut parts = Vec::new();
         for (src, shift, mask) in moves {
             let x = if src { a } else { b };
@@ -683,6 +717,138 @@ mod tests {
             assert!(ran > 0, "no SM 6.6 device");
         }
 
+        fn hardware_is_intel() -> bool {
+            let Ok(host) = device(false) else {
+                return false;
+            };
+            // SAFETY: plain DXGI adapter lookup by LUID.
+            unsafe {
+                let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                else {
+                    return false;
+                };
+                factory
+                    .EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                    .and_then(|a| a.GetDesc1())
+                    .is_ok_and(|d| d.VendorId == 0x8086)
+            }
+        }
+
+        struct IntelFormsGuard(Option<u32>);
+        impl IntelFormsGuard {
+            fn set(forms: Option<u32>) -> Self {
+                Self(crate::emit::lower::TEST_INTEL_FORMS.replace(forms))
+            }
+        }
+        impl Drop for IntelFormsGuard {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_INTEL_FORMS.set(self.0);
+            }
+        }
+
+        #[test]
+        fn perm_constant_intel_ubfe_lowering_and_non_intel_zero_delta() {
+            use crate::emit::lower::{
+                INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE,
+                INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAY_ORDERED,
+                INTEL_TABLE_ATOMICS,
+            };
+
+            let lower_sel = |sel: u32, forms: u32| -> (HostShader, Vec<String>) {
+                let mut words = vop3(0x344, 0, vgpr(1), vgpr(2), 0xFF).to_vec();
+                words.push(sel);
+                let _guard = IntelFormsGuard::set(Some(forms));
+                crate::emit::shader::recording(|| build_cs(&words))
+            };
+            let count_ubfe = |ops: &[String]| ops.iter().filter(|o| o.as_str() == "tertiary.i32").count();
+
+            // Multi-byte data selectors (`moves.len() >= 2 && signs.is_empty()`) emit exact
+            // `Ubfe` count under `INTEL_PERM_UBFE` and 0 under non-Intel (`Some(0)`).
+            for (sel, want_ubfe) in [
+                (0x0405_0607u32, 4usize),
+                (0x0001_0203, 4),
+                (0x0504_0706, 4),
+                (0x0000_0100, 4),
+                (0xFF00_0000, 3),
+            ] {
+                let (off_shader, off_ops) = lower_sel(sel, 0);
+                let (on_shader, on_ops) = lower_sel(sel, INTEL_PERM_UBFE);
+                let other_bits = INTEL_COMMITTED_GUARD
+                    | INTEL_TABLE_ATOMICS
+                    | INTEL_LDS_WAVE_FENCE
+                    | INTEL_RAY_ORDERED
+                    | INTEL_LDS_WAVE_FENCE_COALESCED
+                    | INTEL_EXACT_F16;
+                let (other_shader, other_ops) = lower_sel(sel, other_bits);
+
+                assert_eq!(
+                    count_ubfe(&off_ops),
+                    0,
+                    "non-Intel sel={sel:#010x} must emit 0 tertiary.i32: {off_ops:?}"
+                );
+                assert_eq!(
+                    count_ubfe(&other_ops),
+                    0,
+                    "other Intel bits without INTEL_PERM_UBFE sel={sel:#010x} must emit 0 tertiary.i32"
+                );
+                assert_eq!(
+                    off_shader.dxil, other_shader.dxil,
+                    "non-Intel vs non-perm Intel forms must have 0-byte delta for sel={sel:#010x}"
+                );
+                assert_eq!(
+                    count_ubfe(&on_ops),
+                    want_ubfe,
+                    "INTEL_PERM_UBFE sel={sel:#010x} must emit {want_ubfe} tertiary.i32: {on_ops:?}"
+                );
+                assert_ne!(
+                    off_shader.dxil, on_shader.dxil,
+                    "INTEL_PERM_UBFE must change emitted DXIL for multi-move sel={sel:#010x}"
+                );
+                assert_eq!(
+                    sfi0_flags(&on_shader.dxil) & 0x8000,
+                    0,
+                    "INTEL_PERM_UBFE sel={sel:#010x} must keep SFI0 INT64 == 0"
+                );
+                assert_eq!(
+                    sfi0_flags(&off_shader.dxil) & 0x8000,
+                    0,
+                    "non-Intel sel={sel:#010x} must keep SFI0 INT64 == 0"
+                );
+            }
+
+            // Single-move selectors (`moves.len() < 2`) and sign-fill selectors
+            // (`!signs.is_empty()`) must emit 0 `tertiary.i32` even under `INTEL_PERM_UBFE`,
+            // keeping byte-identical DXIL to `TEST_INTEL_FORMS = Some(0)`.
+            for sel in [
+                0x0302_0100u32, // single identity move from b
+                0x0706_0504,    // single identity move from a
+                0x0c02_0100,    // single zero-shift mask (`b & 0x00FF_FFFF`)
+                0x0C0C_0C03,    // single byte move + 3 zeros
+                0x0C0C_0C0C,    // all zeros (0 moves)
+                0x0B0A_0908,    // all sign-fill bytes
+                0x0A0A_0504,    // data + sign-fill
+                0x0A05_0607,    // 3 data moves + sign-fill
+            ] {
+                let (off_shader, off_ops) = lower_sel(sel, 0);
+                let (on_shader, on_ops) = lower_sel(sel, INTEL_PERM_UBFE);
+                assert_eq!(
+                    count_ubfe(&on_ops),
+                    0,
+                    "single-move / sign-fill sel={sel:#010x} must emit 0 tertiary.i32: {on_ops:?}"
+                );
+                assert_eq!(count_ubfe(&off_ops), 0);
+                assert_eq!(
+                    off_shader.dxil, on_shader.dxil,
+                    "single-move / sign-fill sel={sel:#010x} must be byte-identical with/without INTEL_PERM_UBFE"
+                );
+                assert_eq!(
+                    sfi0_flags(&on_shader.dxil) & 0x8000,
+                    0,
+                    "sel={sel:#010x} must keep SFI0 INT64 == 0"
+                );
+            }
+        }
+
         #[test]
         fn perm_b32_constant_and_dynamic_selectors_match_rdna2() {
             fn perm_model(a: u32, b: u32, sel: u32) -> u32 {
@@ -705,6 +871,16 @@ mod tests {
                 out
             }
 
+            // Use `INTEL_PERM_UBFE` when the hardware adapter is Intel so hardware execution
+            // matches production Windows Intel lowering (avoiding IGC `.9175` bswap miscompile).
+            let intel_hw = hardware_is_intel();
+            let active_forms = if intel_hw {
+                crate::emit::lower::INTEL_PERM_UBFE
+            } else {
+                0
+            };
+            let _guard = IntelFormsGuard::set(Some(active_forms));
+
             let dyn_shader = build_cs(&vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3)));
             assert_eq!(
                 sfi0_flags(&dyn_shader.dxil) & 0x8000,
@@ -716,10 +892,13 @@ mod tests {
             let b = 0x11_99_22_FFu32;
             let sels = [
                 0x0405_0607u32,
+                0x0001_0203,
+                0x0504_0706,
                 0x0504_0100,
                 0x0302_0100,
                 0x0A0A_0504,
                 0x0A0A_0A0A,
+                0x0B0A_0908,
                 0x0B09_080C,
                 0x0C0C_0C0C,
                 0x0C0D_0E0F,

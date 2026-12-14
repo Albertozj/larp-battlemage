@@ -3014,4 +3014,142 @@ mod gpu {
         let compiled = smoke_compile_containers(&source, warp).unwrap_or_else(|e| panic!("{e}"));
         eprintln!("top8_pso_compile_and_dxil_validate_smoke: {compiled} compute PSO(s) compiled cleanly");
     }
+
+    const fn vop3_perm(vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (0x344u32 & 0x3FF) << 16 | vdst as u32,
+            (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+        ]
+    }
+
+    fn perm_b32_cpu_ref(a: u32, b: u32, sel: u32) -> u32 {
+        let mut out = 0u32;
+        for i in 0..4u32 {
+            let s = (sel >> (8 * i)) & 0xFF;
+            let byte = match s {
+                0..=3 => (b >> (8 * s)) & 0xFF,
+                4..=7 => (a >> (8 * (s - 4))) & 0xFF,
+                8..=11 => {
+                    let src = if s < 10 { b } else { a };
+                    let bit = if s % 2 == 0 { 15 } else { 31 };
+                    if (src >> bit) & 1 != 0 { 0xFF } else { 0 }
+                }
+                12 => 0,
+                _ => 0xFF,
+            };
+            out |= byte << (8 * i);
+        }
+        out
+    }
+
+    const PERM_UBFE_SELECTORS: [u32; 7] = [
+        0x0405_0607,
+        0x0001_0203,
+        0x0504_0706,
+        0x0c02_0100,
+        0x0000_0100,
+        0xFF00_0000,
+        0x0B0A_0908,
+    ];
+
+    const PERM_UBFE_CASES: [[u32; 4]; 4] = [
+        [0x81_42_F3_04, 0x11_99_22_FF, 0, 0],
+        [0x01_23_45_67, 0x89_AB_CD_EF, 0, 0],
+        [0x7F_00_80_FF, 0x00_7F_FF_80, 0, 0],
+        [0xDE_AD_BE_EF, 0xCA_FE_BA_BE, 0, 0],
+    ];
+
+    fn check_perm_selectors_on_device(host: &Host, label: &str, forms: u32) {
+        let sfi0_of = |dxil: &[u8]| -> u64 {
+            let c = crate::dxbc::Container::parse(dxil).unwrap();
+            let p = c.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
+            u64::from_le_bytes(p.data[..8].try_into().unwrap())
+        };
+        let _guard = IntelFormsGuard::set(Some(forms));
+        for &sel in &PERM_UBFE_SELECTORS {
+            // Literal constant selector.
+            let mut lit_words = vop3_perm(0, vgpr(1), vgpr(2), 0xFF).to_vec();
+            lit_words.push(sel);
+            let lit_shader = build_cs(&lit_words, false);
+            assert_eq!(
+                sfi0_of(&lit_shader.dxil) & 0x8000,
+                0,
+                "{label} forms={forms:#x} lit sel={sel:#010x}: SFI0 INT64 must stay 0"
+            );
+            let lit_got = run(host, &lit_shader, &PERM_UBFE_CASES, None, 0)
+                .unwrap_or_else(|e| panic!("{label} lit sel={sel:#010x}: {e}"));
+            for (case, got) in PERM_UBFE_CASES.iter().zip(lit_got) {
+                let want = perm_b32_cpu_ref(case[0], case[1], sel);
+                assert_eq!(
+                    got, want,
+                    "{label} forms={forms:#x} lit sel={sel:#010x} a={:#010x} b={:#010x}: got {got:#010x}, want {want:#010x}",
+                    case[0], case[1]
+                );
+            }
+
+            // SGPR-propagated constant selector.
+            let mut sgpr_words = vec![0xBE8C_03FF, sel]; // s_mov_b32 s12, sel
+            sgpr_words.extend_from_slice(&vop3_perm(0, vgpr(1), vgpr(2), sgpr(12)));
+            let sgpr_shader = build_cs(&sgpr_words, false);
+            assert_eq!(
+                sfi0_of(&sgpr_shader.dxil) & 0x8000,
+                0,
+                "{label} forms={forms:#x} sgpr sel={sel:#010x}: SFI0 INT64 must stay 0"
+            );
+            let sgpr_got = run(host, &sgpr_shader, &PERM_UBFE_CASES, None, 0)
+                .unwrap_or_else(|e| panic!("{label} sgpr sel={sel:#010x}: {e}"));
+            for (case, got) in PERM_UBFE_CASES.iter().zip(sgpr_got) {
+                let want = perm_b32_cpu_ref(case[0], case[1], sel);
+                assert_eq!(
+                    got, want,
+                    "{label} forms={forms:#x} sgpr sel={sel:#010x} a={:#010x} b={:#010x}: got {got:#010x}, want {want:#010x}",
+                    case[0], case[1]
+                );
+            }
+        }
+    }
+
+    /// WARP readback check for all 7 `v_perm_b32` constant selectors under both
+    /// `INTEL_PERM_UBFE` (bit 64) and untouched non-Intel lowering (`0`).
+    #[test]
+    fn perm_ubfe_constant_selectors_match_cpu_on_warp() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(true).expect("SM 6.6 WARP device");
+        check_perm_selectors_on_device(&host, "warp", 0);
+        check_perm_selectors_on_device(&host, "warp", lower::INTEL_PERM_UBFE);
+    }
+
+    /// Live hardware GPU readback check for all 7 `v_perm_b32` constant selectors under
+    /// `INTEL_PERM_UBFE` (bit 64), verifying the IGC `.9175` `llvm.bswap.i32` byte-duplication
+    /// fix on Arc B580 hardware.
+    ///
+    /// Run with:
+    /// `cargo test -p larp-shader --lib --features host perm -- --ignored --nocapture`
+    #[test]
+    #[ignore = "B580 hardware check: INTEL_PERM_UBFE constant v_perm_b32 selectors against CPU reference"]
+    fn perm_ubfe_constant_selectors_match_cpu_on_host_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 hardware D3D12 device");
+        // SAFETY: plain DXGI adapter lookup by LUID.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                eprintln!(
+                    "perm_ubfe host adapter: {name} ({:#06x}:{:#06x})",
+                    desc.VendorId, desc.DeviceId
+                );
+            }
+        }
+        check_perm_selectors_on_device(&host, "hardware", lower::INTEL_PERM_UBFE);
+        eprintln!(
+            "perm_ubfe hardware check: all {} selectors x {} inputs x 2 forms (lit+sgpr) matched CPU reference bit-exact",
+            PERM_UBFE_SELECTORS.len(),
+            PERM_UBFE_CASES.len(),
+        );
+    }
 }

@@ -2477,6 +2477,11 @@ pub const INTEL_LDS_WAVE_FENCE_COALESCED: u32 = 16;
 /// for RNE and NaN-payload-preserving `f16_bits_rtz_split` for RTZ), with no SM 6.2 native
 /// 16-bit shader ops.
 pub const INTEL_EXACT_F16: u32 = 32;
+/// See [`perm_ubfe`]: lower multi-byte constant `v_perm_b32` without sign-fill bytes via
+/// DXIL `Ubfe` (`dx.op.tertiary.i32`, opcode 52) on Windows Intel so IGC (`igc-default64.dll`
+/// `.9175`) `InstCombine` `collectBitParts` cannot fold the shift/mask OR-tree into a
+/// miscompiled `llvm.bswap.i32`.
+pub const INTEL_PERM_UBFE: u32 = 64;
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2609,7 +2614,7 @@ pub fn intel_forms() -> u32 {
         LdsWaveFenceMode::Coalesced => forms |= INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED,
     }
     if intel_form_for(None, intel, wine) {
-        forms |= INTEL_EXACT_F16;
+        forms |= INTEL_EXACT_F16 | INTEL_PERM_UBFE;
     }
     normalize_intel_forms(forms)
 }
@@ -2618,6 +2623,13 @@ pub fn intel_forms() -> u32 {
 /// ([`Lower::f16_bits_rne`] for RNE, [`Lower::f16_bits_rtz_split`] for RTZ) on Windows Intel.
 pub(super) fn exact_f16() -> bool {
     intel_forms() & INTEL_EXACT_F16 != 0
+}
+
+/// [`INTEL_PERM_UBFE`]: lower multi-byte constant `v_perm_b32` (with no sign-fill bytes) via
+/// per-byte DXIL `Ubfe` (`dx.op.tertiary.i32`, opcode 52) on Windows Intel to avoid the IGC
+/// `.9175` `llvm.bswap.i32` byte-duplication miscompile.
+pub(super) fn perm_ubfe() -> bool {
+    intel_forms() & INTEL_PERM_UBFE != 0
 }
 
 /// `LARP_RAY_ORDERED` ([`INTEL_RAY_ORDERED`]): inline ray-query validity checks in
@@ -17713,9 +17725,10 @@ mod walked_tests {
 mod intel_form_tests {
     use super::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
-        INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard,
-        exact_f16, intel_form_for, intel_forms, lds_wave_fence_for, lds_wave_fence_mode,
-        lds_wave_fence_on, normalize_intel_forms, parse_lds_wave_fence, ray_ordered,
+        INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, LdsWaveFenceMode, TEST_INTEL_FORMS,
+        committed_guard, exact_f16, intel_form_for, intel_forms, lds_wave_fence_for,
+        lds_wave_fence_mode, lds_wave_fence_on, normalize_intel_forms, parse_lds_wave_fence,
+        perm_ubfe, ray_ordered,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -17841,6 +17854,47 @@ mod intel_form_tests {
         TEST_INTEL_FORMS.set(Some(INTEL_EXACT_F16));
         assert_eq!(intel_forms(), INTEL_EXACT_F16);
         assert!(exact_f16());
+        TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn perm_ubfe_host_matrix_and_canonical_bits() {
+        // Default host matrix (via `intel_form_for(None, intel, wine)`): Windows Intel -> ON;
+        // Intel under Wine, NVIDIA, and AMD -> OFF.
+        assert!(intel_form_for(None, true, false), "Windows Intel defaults bit 64 ON");
+        assert!(!intel_form_for(None, true, true), "Intel under Wine defaults bit 64 OFF");
+        assert!(!intel_form_for(None, false, false), "NVIDIA/AMD on Windows default bit 64 OFF");
+        assert!(!intel_form_for(None, false, true), "NVIDIA/AMD under Wine default bit 64 OFF");
+
+        // Normalization preserves bit 64 while still clearing orphaned bit 16.
+        assert_eq!(normalize_intel_forms(INTEL_PERM_UBFE), INTEL_PERM_UBFE);
+        assert_eq!(
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_PERM_UBFE),
+            INTEL_PERM_UBFE
+        );
+        let all_bits = INTEL_COMMITTED_GUARD
+            | INTEL_TABLE_ATOMICS
+            | INTEL_LDS_WAVE_FENCE
+            | INTEL_RAY_ORDERED
+            | INTEL_LDS_WAVE_FENCE_COALESCED
+            | INTEL_EXACT_F16
+            | INTEL_PERM_UBFE;
+        assert_eq!(normalize_intel_forms(all_bits), all_bits);
+
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!perm_ubfe());
+        TEST_INTEL_FORMS.set(Some(
+            INTEL_COMMITTED_GUARD
+                | INTEL_TABLE_ATOMICS
+                | INTEL_LDS_WAVE_FENCE
+                | INTEL_RAY_ORDERED
+                | INTEL_LDS_WAVE_FENCE_COALESCED
+                | INTEL_EXACT_F16,
+        ));
+        assert!(!perm_ubfe());
+        TEST_INTEL_FORMS.set(Some(INTEL_PERM_UBFE));
+        assert_eq!(intel_forms(), INTEL_PERM_UBFE);
+        assert!(perm_ubfe());
         TEST_INTEL_FORMS.set(was);
     }
 }

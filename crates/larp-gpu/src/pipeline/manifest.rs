@@ -668,12 +668,18 @@ mod tests {
     fn intel_forms_exact_f16_changes_the_translation_identity() {
         use larp_shader::emit::{
             INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
-            INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
+            INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
         };
         let zero = translation_settings_for(0, None, 0);
         assert_eq!(zero, translation_settings_for(0, None, 0));
         let only_f16 = translation_settings_for(0, None, INTEL_EXACT_F16);
         assert_ne!(zero, only_f16, "setting bit 32 must change manifest translation identity");
+        let only_perm = translation_settings_for(0, None, INTEL_PERM_UBFE);
+        assert_ne!(zero, only_perm, "setting bit 64 must change manifest translation identity");
+        assert_ne!(
+            only_f16, only_perm,
+            "bit 32 and bit 64 must produce distinct manifest translation identities"
+        );
 
         let base = INTEL_COMMITTED_GUARD
             | INTEL_TABLE_ATOMICS
@@ -682,8 +688,13 @@ mod tests {
             | INTEL_LDS_WAVE_FENCE_COALESCED;
         let base_id = translation_settings_for(0, None, base);
         let base_with_f16 = translation_settings_for(0, None, base | INTEL_EXACT_F16);
+        let base_with_f16_and_perm = translation_settings_for(0, None, base | INTEL_EXACT_F16 | INTEL_PERM_UBFE);
         assert_ne!(zero, base_id);
         assert_ne!(base_id, base_with_f16, "toggling bit 32 must change manifest translation identity");
+        assert_ne!(
+            base_with_f16, base_with_f16_and_perm,
+            "toggling bit 64 must change manifest translation identity"
+        );
     }
 
     #[test]
