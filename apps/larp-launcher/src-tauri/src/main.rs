@@ -315,7 +315,7 @@ async fn validate_path_input(
                 } else {
                     let (manifest, _, _) = paths::parse_microsoft_game_config(p);
                     if manifest.title_id.is_none() {
-                        Err("MicrosoftGame.config with <TitleId> not found in this folder.".to_owned())
+                        Err("MicrosoftGame.config with <TitleId> not found in this folder — pick the ...\\Game\\ subfolder (not the outer parent folder).".to_owned())
                     } else {
                         Ok(())
                     }

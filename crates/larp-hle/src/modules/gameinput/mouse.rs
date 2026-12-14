@@ -201,6 +201,66 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Client-space cursor coordinates and window client dimensions for the F10 menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuCursor {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// Mouse events captured while the F10 settings menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuMouseEvent {
+    Move(MenuCursor),
+    LeftClick(MenuCursor),
+    RightClick(MenuCursor),
+    /// Discrete scroll wheel notches (`+` = wheel up, `-` = wheel down).
+    Wheel(i32),
+}
+
+struct MenuMouseQueue {
+    hover: Option<MenuCursor>,
+    clicks: Vec<MenuMouseEvent>,
+    wheel_accum: i32,
+}
+
+static MENU_MOUSE: Mutex<MenuMouseQueue> = Mutex::new(MenuMouseQueue {
+    hover: None,
+    clicks: Vec::new(),
+    wheel_accum: 0,
+});
+
+/// Drains coalesced hover, wheel-notch, and click events queued while the F10 menu is open.
+pub(crate) fn take_menu_events() -> Vec<MenuMouseEvent> {
+    let Ok(mut q) = MENU_MOUSE.lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(pos) = q.hover.take() {
+        out.push(MenuMouseEvent::Move(pos));
+    }
+    let notches = q.wheel_accum / 120;
+    if notches != 0 {
+        q.wheel_accum -= notches * 120;
+        out.push(MenuMouseEvent::Wheel(notches));
+    }
+    if !q.clicks.is_empty() {
+        out.append(&mut q.clicks);
+    }
+    out
+}
+
+/// Clears any pending F10 menu mouse state (called when opening or closing the menu).
+pub(crate) fn clear_menu_events() {
+    if let Ok(mut q) = MENU_MOUSE.lock() {
+        q.hover = None;
+        q.clicks.clear();
+        q.wheel_accum = 0;
+    }
+}
+
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -2668,6 +2728,102 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
 }
 
 #[cfg(windows)]
+fn client_cursor(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: isize,
+) -> Option<MenuCursor> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let x = (lparam & 0xffff) as i16 as i32;
+    let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+    Some(MenuCursor {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+/// Routes mouse move, click, and wheel messages to the F10 settings menu while
+/// it is open, swallowing button/wheel events so they never leak to the title.
+#[cfg(windows)]
+fn handle_menu_mouse_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_MOUSEMOVE => {
+            if let Some(pos) = client_cursor(hwnd, lparam)
+                && let Ok(mut q) = MENU_MOUSE.lock()
+            {
+                q.hover = Some(pos);
+            }
+            Some(false)
+        }
+        wm::WM_LBUTTONDOWN => {
+            if let Some(pos) = client_cursor(hwnd, lparam)
+                && let Ok(mut q) = MENU_MOUSE.lock()
+            {
+                q.hover = Some(pos);
+                if q.clicks.len() < 16 {
+                    q.clicks.push(MenuMouseEvent::LeftClick(pos));
+                }
+            }
+            Some(true)
+        }
+        wm::WM_LBUTTONUP => {
+            MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+            Some(true)
+        }
+        wm::WM_RBUTTONDOWN => {
+            if let Some(pos) = client_cursor(hwnd, lparam)
+                && let Ok(mut q) = MENU_MOUSE.lock()
+            {
+                q.hover = Some(pos);
+                if q.clicks.len() < 16 {
+                    q.clicks.push(MenuMouseEvent::RightClick(pos));
+                }
+            }
+            Some(true)
+        }
+        wm::WM_RBUTTONUP => {
+            MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+            Some(true)
+        }
+        wm::WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16) as i16;
+            if delta != 0
+                && let Ok(mut q) = MENU_MOUSE.lock()
+            {
+                q.wheel_accum = q.wheel_accum.saturating_add(i32::from(delta));
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
@@ -2690,11 +2846,20 @@ pub fn handle_window_message(
     } else {
         false
     };
+    let menu_open = crate::settings::is_open();
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
+        }
+        if menu_open {
+            if !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && let Some(handled) = handle_menu_mouse_message(hwnd, message, wparam, lparam)
+            {
+                return handled;
+            }
+            return false;
         }
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_pad_cursor(message, lparam, foreground) {
@@ -2726,7 +2891,6 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
-    let menu_open = crate::settings::is_open();
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);
@@ -2736,8 +2900,13 @@ pub fn handle_window_message(
         {
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
+        if !REBIND_CAPTURING.load(Ordering::Relaxed)
+            && let Some(handled) = handle_menu_mouse_message(hwnd, message, wparam, lparam)
+        {
+            return handled;
+        }
     }
-    if on_map {
+    if on_map && !menu_open {
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);

@@ -35,6 +35,14 @@ use super::menu::{
     self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, STYLE, UP,
 };
 
+/// Element currently hovered by the mouse cursor in the modern sidebar look.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HoverTarget {
+    Sidebar(usize),
+    Row(usize),
+    Choice(usize),
+}
+
 /// Where the cursor is in the modern sidebar F10 look.
 #[derive(Default)]
 pub(super) struct Place {
@@ -48,6 +56,8 @@ pub(super) struct Place {
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
+    /// Element currently hovered by the mouse cursor (cleared on keyboard/pad nav).
+    pub(super) hover: Option<HoverTarget>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
 }
@@ -627,6 +637,141 @@ const FOOTER_Y0: f32 = 1024.0;
 const HEADING_H: f32 = 46.0;
 const HEADING_GAP: f32 = 18.0;
 const ROW_H: f32 = 64.0;
+/// Reference X threshold where a center option row transitions from label to control.
+const ROW_CONTROL_HIT_X0: f32 = LIST_CARD_X0 + 500.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RefRect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl RefRect {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+}
+
+struct ChoiceModalGeom {
+    modal: RefRect,
+    start: usize,
+    end: usize,
+    rows: Vec<(usize, RefRect)>,
+}
+
+/// Shared 1920 × 1080 reference hitboxes for every sidebar category item.
+fn sidebar_tab_rects(untested_flags: impl IntoIterator<Item = bool>) -> Vec<RefRect> {
+    let mut out = Vec::new();
+    let mut sy = BODY_TOP + 60.0;
+    let mut drew_untested_sep = false;
+    for untested in untested_flags {
+        if untested && !drew_untested_sep {
+            drew_untested_sep = true;
+            sy += 8.0 + 20.0 + 18.0;
+        }
+        let item_h = 54.0;
+        out.push(RefRect {
+            x0: SIDEBAR_X0 + 10.0,
+            y0: sy,
+            x1: SIDEBAR_X1 - 10.0,
+            y1: sy + item_h - 4.0,
+        });
+        sy += item_h;
+    }
+    out
+}
+
+/// Shared 1920 × 1080 reference geometry for the elevated choice picker modal.
+fn choice_modal_geom(option_count: usize, cursor: usize) -> Option<ChoiceModalGeom> {
+    if option_count == 0 {
+        return None;
+    }
+    let max_vis = 12usize;
+    let shown_count = option_count.min(max_vis);
+    let row_pitch = 46.0;
+    let modal_h = (118.0 + shown_count as f32 * row_pitch).min(BODY_BOTTOM - BODY_TOP - 28.0);
+    let modal_y0 = BODY_TOP + ((BODY_BOTTOM - BODY_TOP) - modal_h) * 0.5;
+    let modal_y1 = modal_y0 + modal_h;
+    let modal = RefRect {
+        x0: INSPECTOR_X0 + 10.0,
+        y0: modal_y0,
+        x1: INSPECTOR_X1 - 10.0,
+        y1: modal_y1,
+    };
+    let start = if option_count <= max_vis {
+        0
+    } else {
+        cursor.saturating_sub(max_vis / 2).min(option_count - max_vis)
+    };
+    let end = (start + max_vis).min(option_count);
+    let mx0 = modal.x0 + 22.0;
+    let mx1 = modal.x1 - 22.0;
+    let mut my = modal_y0 + 62.0;
+    let mut rows = Vec::with_capacity(end - start);
+    for idx in start..end {
+        rows.push((
+            idx,
+            RefRect {
+                x0: mx0,
+                y0: my,
+                x1: mx1,
+                y1: my + row_pitch - 6.0,
+            },
+        ));
+        my += row_pitch;
+    }
+    Some(ChoiceModalGeom {
+        modal,
+        start,
+        end,
+        rows,
+    })
+}
+
+fn tab_line_kinds(tab: &Tab, picked_row: usize) -> (Vec<bool>, usize, Vec<(usize, usize)>) {
+    let mut is_heading = Vec::new();
+    let mut picked_line = 0usize;
+    let mut row_lines = Vec::new();
+    let mut row_idx = 0usize;
+    for section in &tab.sections {
+        is_heading.push(true);
+        for _ in &section.items {
+            let line_idx = is_heading.len();
+            if row_idx == picked_row {
+                picked_line = line_idx;
+            }
+            row_lines.push((row_idx, line_idx));
+            is_heading.push(false);
+            row_idx += 1;
+        }
+    }
+    (is_heading, picked_line, row_lines)
+}
+
+fn visible_row_rects(layout: &ListLayout, row_lines: &[(usize, usize)]) -> Vec<(usize, RefRect)> {
+    let mut out = Vec::new();
+    for &(row_idx, line_idx) in row_lines {
+        let Some(&(y0, y1)) = layout.bounds.get(line_idx) else {
+            continue;
+        };
+        let (ry0, ry1) = (y0 - layout.scroll, y1 - layout.scroll);
+        if ry0 < LIST_TOP - 0.5 || ry1 > LIST_BOTTOM + 0.5 {
+            continue;
+        }
+        out.push((
+            row_idx,
+            RefRect {
+                x0: LIST_CARD_X0 + 18.0,
+                y0: ry0 + 3.0,
+                x1: LIST_CARD_X1 - 24.0,
+                y1: ry1 - 3.0,
+            },
+        ));
+    }
+    out
+}
 
 #[derive(Clone)]
 struct ListLayout {
@@ -635,28 +780,25 @@ struct ListLayout {
 }
 
 impl ListLayout {
-    fn new(lines: &[Line], picked: usize, previous: f32) -> Self {
+    fn from_kinds(is_heading: &[bool], picked: usize, previous: f32) -> Self {
         let mut y = LIST_TOP;
-        let mut bounds = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
-            match line {
-                Line::Heading(_) => {
-                    if i > 0 {
-                        y += HEADING_GAP;
-                    }
-                    bounds.push((y, y + HEADING_H));
-                    y += HEADING_H;
+        let mut bounds = Vec::with_capacity(is_heading.len());
+        for (i, &heading) in is_heading.iter().enumerate() {
+            if heading {
+                if i > 0 {
+                    y += HEADING_GAP;
                 }
-                Line::Row { .. } => {
-                    bounds.push((y, y + ROW_H));
-                    y += ROW_H;
-                }
+                bounds.push((y, y + HEADING_H));
+                y += HEADING_H;
+            } else {
+                bounds.push((y, y + ROW_H));
+                y += ROW_H;
             }
         }
         let mut scroll = previous.clamp(0.0, (y - LIST_BOTTOM).max(0.0));
         if let Some(&(start, end)) = bounds.get(picked) {
             // Keep a section heading with its first row when scrolling back up.
-            let start = if picked > 0 && matches!(lines[picked - 1], Line::Heading(_)) {
+            let start = if picked > 0 && is_heading[picked - 1] {
                 bounds[picked - 1].0
             } else {
                 start
@@ -665,6 +807,258 @@ impl ListLayout {
         }
         Self { bounds, scroll }
     }
+
+    fn new(lines: &[Line], picked: usize, previous: f32) -> Self {
+        let is_heading: Vec<bool> = lines.iter().map(|l| matches!(l, Line::Heading(_))).collect();
+        Self::from_kinds(&is_heading, picked, previous)
+    }
+}
+
+fn hit_test_ref(s: &State, all_tabs: &[Tab], rx: f32, ry: f32) -> Option<HoverTarget> {
+    if all_tabs.is_empty() || s.menu.look.ask_reset {
+        return None;
+    }
+    let tab = s.menu.look.tab.min(all_tabs.len() - 1);
+    let list = rows(&all_tabs[tab]);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+
+    if let Some(cursor) = s.menu.look.choosing {
+        let (count, _) = list.get(at).and_then(|i| values_of(s, i))?;
+        let geom = choice_modal_geom(count, cursor)?;
+        for (idx, rect) in geom.rows {
+            if rect.contains(rx, ry) {
+                return Some(HoverTarget::Choice(idx));
+            }
+        }
+        return None;
+    }
+
+    for (i, rect) in sidebar_tab_rects(all_tabs.iter().map(|t| t.untested)).into_iter().enumerate() {
+        if rect.contains(rx, ry) {
+            return Some(HoverTarget::Sidebar(i));
+        }
+    }
+
+    let prev_scroll = s.menu.look.scroll.get(tab).copied().unwrap_or(0.0);
+    let (is_heading, picked_line, row_lines) = tab_line_kinds(&all_tabs[tab], at);
+    let layout = ListLayout::from_kinds(&is_heading, picked_line, prev_scroll);
+    for (row_idx, rect) in visible_row_rects(&layout, &row_lines) {
+        if rect.contains(rx, ry) {
+            return Some(HoverTarget::Row(row_idx));
+        }
+    }
+    None
+}
+
+fn wheel_scroll(s: &mut State, all_tabs: &[Tab], notches: i32) -> bool {
+    if notches == 0 || all_tabs.is_empty() || s.menu.look.ask_reset {
+        return false;
+    }
+    let n = all_tabs.len();
+    s.menu.look.row.resize(n, 0);
+    s.menu.look.scroll.resize(n, 0.0);
+    s.menu.look.tab = s.menu.look.tab.min(n - 1);
+    let tab = s.menu.look.tab;
+    let list = rows(&all_tabs[tab]);
+    if list.is_empty() {
+        return false;
+    }
+    let at = s.menu.look.row[tab].min(list.len() - 1);
+
+    if let Some(cursor) = s.menu.look.choosing {
+        let Some((count, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
+            s.menu.look.choosing = None;
+            return true;
+        };
+        let next = if notches > 0 {
+            cursor.saturating_sub(notches as usize)
+        } else {
+            (cursor + (-notches) as usize).min(count.saturating_sub(1))
+        };
+        if next != cursor {
+            s.menu.look.choosing = Some(next);
+            return true;
+        }
+        return false;
+    }
+
+    let (is_heading, picked_line, row_lines) = tab_line_kinds(&all_tabs[tab], at);
+    let layout = ListLayout::from_kinds(&is_heading, picked_line, s.menu.look.scroll[tab]);
+    let content_end = layout.bounds.last().map_or(LIST_TOP, |&(_, e)| e);
+    let max_scroll = (content_end - LIST_BOTTOM).max(0.0);
+    let delta_px = -(notches as f32) * ROW_H;
+    let target_scroll = (layout.scroll + delta_px).clamp(0.0, max_scroll);
+
+    if (target_scroll - layout.scroll).abs() > 0.5 {
+        let eff_start = |line_idx: usize| -> f32 {
+            if line_idx > 0 && is_heading[line_idx - 1] {
+                layout.bounds[line_idx - 1].0
+            } else {
+                layout.bounds[line_idx].0
+            }
+        };
+        let compatible = |line_idx: usize| -> bool {
+            let start = eff_start(line_idx);
+            let end = layout.bounds[line_idx].1;
+            target_scroll >= end - LIST_BOTTOM - 0.5 && target_scroll <= start - LIST_TOP + 0.5
+        };
+        if !compatible(picked_line) {
+            let next_row = if delta_px > 0.0 {
+                row_lines
+                    .iter()
+                    .find(|&&(_, li)| compatible(li))
+                    .map_or(list.len() - 1, |&(ri, _)| ri)
+            } else {
+                row_lines
+                    .iter()
+                    .rev()
+                    .find(|&&(_, li)| compatible(li))
+                    .map_or(0, |&(ri, _)| ri)
+            };
+            s.menu.look.row[tab] = next_row;
+        }
+        s.menu.look.scroll[tab] = target_scroll;
+        return true;
+    }
+
+    // List does not overflow (or already at scroll limit): step row clamped without wrapping.
+    let next_row = if notches > 0 {
+        at.saturating_sub(notches as usize)
+    } else {
+        (at + (-notches) as usize).min(list.len() - 1)
+    };
+    if next_row != at {
+        s.menu.look.row[tab] = next_row;
+        return true;
+    }
+    false
+}
+
+/// Applies queued mouse move, wheel, and click events to the modern sidebar F10 look.
+/// Returns `true` when state or hover highlight changed and the overlay should repaint.
+pub(super) fn handle_mouse(s: &mut State, events: &[mouse::MenuMouseEvent]) -> bool {
+    let all_tabs = tabs(s);
+    if all_tabs.is_empty() {
+        return false;
+    }
+    let n = all_tabs.len();
+    s.menu.look.row.resize(n, 0);
+    s.menu.look.scroll.resize(n, 0.0);
+    s.menu.look.tab = s.menu.look.tab.min(n - 1);
+
+    let mut dirty = false;
+    for &event in events {
+        match event {
+            mouse::MenuMouseEvent::Move(cur) => {
+                let next_hover = Geo::for_size(cur.width, cur.height, 1.0)
+                    .to_ref(cur.x as f32, cur.y as f32)
+                    .and_then(|(rx, ry)| hit_test_ref(s, &all_tabs, rx, ry));
+                if next_hover != s.menu.look.hover {
+                    s.menu.look.hover = next_hover;
+                    dirty = true;
+                }
+            }
+            mouse::MenuMouseEvent::Wheel(notches) => {
+                s.menu.look.pad = false;
+                if wheel_scroll(s, &all_tabs, notches) {
+                    dirty = true;
+                }
+            }
+            mouse::MenuMouseEvent::RightClick(_) => {
+                s.menu.look.pad = false;
+                if s.menu.look.ask_reset {
+                    s.menu.look.ask_reset = false;
+                    s.menu.look.hover = None;
+                    dirty = true;
+                } else if s.menu.look.choosing.is_some() {
+                    s.menu.look.choosing = None;
+                    s.menu.look.hover = None;
+                    dirty = true;
+                }
+            }
+            mouse::MenuMouseEvent::LeftClick(cur) => {
+                s.menu.look.pad = false;
+                let Some((rx, ry)) = Geo::for_size(cur.width, cur.height, 1.0)
+                    .to_ref(cur.x as f32, cur.y as f32)
+                else {
+                    continue;
+                };
+                if s.menu.look.ask_reset {
+                    let dialog = RefRect {
+                        x0: 610.0,
+                        y0: 380.0,
+                        x1: 1310.0,
+                        y1: 690.0,
+                    };
+                    if !dialog.contains(rx, ry) {
+                        s.menu.look.ask_reset = false;
+                        s.menu.look.hover = hit_test_ref(s, &all_tabs, rx, ry);
+                        dirty = true;
+                    }
+                    continue;
+                }
+
+                let tab = s.menu.look.tab.min(n - 1);
+                let list = rows(&all_tabs[tab]);
+                let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
+
+                if let Some(cursor) = s.menu.look.choosing {
+                    if let Some((count, _)) = list.get(at).and_then(|i| values_of(s, i))
+                        && let Some(geom) = choice_modal_geom(count, cursor)
+                    {
+                        if let Some((idx, _)) =
+                            geom.rows.iter().find(|&&(_, rect)| rect.contains(rx, ry))
+                        {
+                            s.menu.look.choosing = None;
+                            set_to(s, list[at], *idx);
+                            s.menu.look.hover = hit_test_ref(s, &all_tabs, rx, ry);
+                            dirty = true;
+                        } else if !geom.modal.contains(rx, ry) {
+                            s.menu.look.choosing = None;
+                            s.menu.look.hover = hit_test_ref(s, &all_tabs, rx, ry);
+                            dirty = true;
+                        }
+                    } else {
+                        s.menu.look.choosing = None;
+                        dirty = true;
+                    }
+                    continue;
+                }
+
+                // 1. Sidebar category click
+                if let Some(clicked_tab) = sidebar_tab_rects(all_tabs.iter().map(|t| t.untested))
+                    .into_iter()
+                    .position(|rect| rect.contains(rx, ry))
+                {
+                    if s.menu.look.tab != clicked_tab {
+                        s.menu.look.tab = clicked_tab;
+                        s.menu.note = None;
+                        s.menu.look.hover = Some(HoverTarget::Sidebar(clicked_tab));
+                        dirty = true;
+                    }
+                    continue;
+                }
+
+                // 2. Center option list row click
+                let (is_heading, picked_line, row_lines) = tab_line_kinds(&all_tabs[tab], at);
+                let layout = ListLayout::from_kinds(&is_heading, picked_line, s.menu.look.scroll[tab]);
+                if let Some((row_idx, _)) = visible_row_rects(&layout, &row_lines)
+                    .into_iter()
+                    .find(|(_, rect)| rect.contains(rx, ry))
+                {
+                    let was_active = at == row_idx;
+                    let on_control = rx >= ROW_CONTROL_HIT_X0;
+                    s.menu.look.row[tab] = row_idx;
+                    if was_active || on_control {
+                        act_on(s, CONFIRM);
+                    }
+                    s.menu.look.hover = hit_test_ref(s, &all_tabs, rx, ry);
+                    dirty = true;
+                }
+            }
+        }
+    }
+    dirty
 }
 
 /// Pure snapshot read from `State` under its lock so painting on present needs no lock.
@@ -689,6 +1083,7 @@ struct View {
     selected_modified: bool,
     options: Vec<(String, bool)>,
     pub(super) choosing: Option<usize>,
+    hover: Option<HoverTarget>,
     notes: Vec<String>,
     foot_note: Option<String>,
     pad: bool,
@@ -1442,6 +1837,7 @@ fn view(s: &mut State) -> View {
         selected_modified,
         options,
         choosing: s.menu.look.choosing,
+        hover: s.menu.look.hover,
         notes,
         foot_note,
         pad: s.menu.look.pad,
@@ -2042,6 +2438,15 @@ struct Geo {
 }
 
 impl Geo {
+    fn for_size(w: u32, h: u32, text: f32) -> Self {
+        let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
+        Self {
+            k,
+            ox: (w as f32 - 1920.0 * k) / 2.0,
+            oy: (h as f32 - 1080.0 * k) / 2.0,
+            text,
+        }
+    }
     fn x(&self, v: f32) -> f32 {
         self.ox + v * self.k
     }
@@ -2050,6 +2455,12 @@ impl Geo {
     }
     fn s(&self, v: f32) -> f32 {
         v * self.k
+    }
+    fn to_ref(&self, px: f32, py: f32) -> Option<(f32, f32)> {
+        if self.k <= 0.0 {
+            return None;
+        }
+        Some(((px - self.ox) / self.k, (py - self.oy) / self.k))
     }
     /// Fixed-scale font size for compact pills/badges so large text scales never clip pills.
     fn px_capped(&self, v: f32, max_scale: f32) -> u32 {
@@ -2315,13 +2726,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
     let theme = MenuTheme::active();
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
-    let geo = Geo {
-        k,
-        ox: (w as f32 - 1920.0 * k) / 2.0,
-        oy: (h as f32 - 1080.0 * k) / 2.0,
-        text: v.text,
-    };
+    let geo = Geo::for_size(w, h, v.text);
 
     // 1. Full-bleed translucent obsidian-glass backdrop tinted by `panel_color`.
     {
@@ -2510,6 +2915,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let item_h = 54.0;
         let active = i == v.tab;
+        let hovered = !active && v.hover == Some(HoverTarget::Sidebar(i));
         let ix0 = geo.x(SIDEBAR_X0 + 10.0);
         let ix1 = geo.x(SIDEBAR_X1 - 10.0);
         let iy0 = geo.y(sy);
@@ -2529,6 +2935,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 1.0,
                 true,
             );
+        } else if hovered {
+            c.round_rect(ix0, iy0, ix1, iy1, geo.s(9.0), theme.subcard, 0.92, true);
+            c.round_outline(ix0, iy0, ix1, iy1, geo.s(9.0), line_t, theme.accent, 0.45);
         }
 
         let badge_reserve = if tab_info.modified > 0 { geo.s(42.0) } else { geo.s(12.0) };
@@ -2540,7 +2949,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             imid,
             &fitted,
             tf,
-            if active { WHITE } else { IVORY },
+            if active || hovered { WHITE } else { IVORY },
         );
 
         if tab_info.modified > 0 {
@@ -2620,7 +3029,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     let mut counter = (0usize, 0usize);
     for (i, (line, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
+        let mut row_idx = 0usize;
         if matches!(line, Line::Row { .. }) {
+            row_idx = counter.1;
             counter.1 += 1;
             if i == v.picked {
                 counter.0 = counter.1;
@@ -2663,6 +3074,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 modified,
             } => {
                 let picked = i == v.picked;
+                let hovered = !picked && v.hover == Some(HoverTarget::Row(row_idx));
                 let ry0 = geo.y(y0 + 3.0);
                 let ry1 = geo.y(y1 - 3.0);
                 let r_rad = geo.s(9.0);
@@ -2688,6 +3100,18 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                         1.0,
                         true,
                     );
+                } else if hovered {
+                    c.round_rect(row_x0, ry0, row_x1, ry1, r_rad, theme.subcard, 0.94, true);
+                    c.round_outline(
+                        row_x0,
+                        ry0,
+                        row_x1,
+                        ry1,
+                        r_rad,
+                        line_t,
+                        theme.accent,
+                        0.45,
+                    );
                 } else {
                     c.round_rect(row_x0, ry0, row_x1, ry1, r_rad, theme.card_row, 0.72, true);
                     c.round_outline(
@@ -2712,7 +3136,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 let lf = if picked { label_font_picked } else { label_font };
                 let label_ink = if *dim {
                     DIM
-                } else if picked {
+                } else if picked || hovered {
                     WHITE
                 } else {
                     IVORY
@@ -2919,7 +3343,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // 6. Elevated Dropdown / Choice Picker Modal when `Enter` opened `choosing`.
     if let Some(cursor) = v.choosing
-        && !v.options.is_empty()
+        && let Some(geom) = choice_modal_geom(v.options.len(), cursor)
     {
         // Dim the left/center panes slightly so focus snaps to the choice picker.
         c.rect(
@@ -2932,14 +3356,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             false,
         );
 
-        let modal_x0 = geo.x(INSPECTOR_X0 + 10.0);
-        let modal_x1 = geo.x(INSPECTOR_X1 - 10.0);
-        let max_vis = 12usize;
-        let shown_count = v.options.len().min(max_vis);
-        let row_pitch = 46.0;
-        let modal_h = (118.0 + shown_count as f32 * row_pitch).min(BODY_BOTTOM - BODY_TOP - 28.0);
-        let modal_y0 = geo.y(BODY_TOP + ((BODY_BOTTOM - BODY_TOP) - modal_h) * 0.5);
-        let modal_y1 = modal_y0 + geo.s(modal_h);
+        let modal_x0 = geo.x(geom.modal.x0);
+        let modal_x1 = geo.x(geom.modal.x1);
+        let modal_y0 = geo.y(geom.modal.y0);
+        let modal_y1 = geo.y(geom.modal.y1);
 
         c.round_rect(modal_x0, modal_y0, modal_x1, modal_y1, card_r, theme.header_bg, 0.98, true);
         c.round_outline(
@@ -2969,19 +3389,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             true,
         );
 
-        // Compute scroll window centered around `cursor`.
-        let start = if v.options.len() <= max_vis {
-            0
-        } else {
-            cursor.saturating_sub(max_vis / 2).min(v.options.len() - max_vis)
-        };
-        let end = (start + max_vis).min(v.options.len());
-
-        let mut my = modal_y0 + geo.s(62.0);
-        for (idx, (opt_text, is_cur)) in v.options.iter().enumerate().take(end).skip(start) {
-            let is_pick = idx == cursor;
-            let ry0 = my;
-            let ry1 = my + geo.s(row_pitch - 6.0);
+        for ((idx, rect), (opt_text, is_cur)) in
+            geom.rows.iter().zip(v.options[geom.start..geom.end].iter())
+        {
+            let is_pick = *idx == cursor;
+            let is_hover = !is_pick && v.hover == Some(HoverTarget::Choice(*idx));
+            let ry0 = geo.y(rect.y0);
+            let ry1 = geo.y(rect.y1);
             let rmid = (ry0 + ry1) * 0.5;
             if is_pick {
                 c.round_rect(mx0, ry0, mx1, ry1, geo.s(8.0), theme.accent_fill, 0.98, true);
@@ -2996,6 +3410,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                     1.0,
                     true,
                 );
+            } else if is_hover {
+                c.round_rect(mx0, ry0, mx1, ry1, geo.s(8.0), theme.subcard, 0.95, true);
+                c.round_outline(mx0, ry0, mx1, ry1, geo.s(8.0), line_t, theme.accent, 0.50);
             }
             if *is_cur {
                 c.disc(mx1 - geo.s(14.0), rmid, geo.s(4.0), theme.accent);
@@ -3010,9 +3427,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 rmid,
                 &fitted,
                 if is_pick || *is_cur { help_strong } else { help_font },
-                if is_pick { WHITE } else if *is_cur { theme.accent } else { IVORY },
+                if is_pick || is_hover { WHITE } else if *is_cur { theme.accent } else { IVORY },
             );
-            my += geo.s(row_pitch);
         }
 
         let picker_foot = if v.pad {
@@ -3110,7 +3526,7 @@ mod tests {
     use larp_game::settings::UNUSED_BY_TITLE_KEYS;
 
     fn fresh_state() -> State {
-        let mut state = State {
+        State {
             // Nonexistent directory under temp_dir so `save()` never creates stray files in the repo.
             path: std::env::temp_dir()
                 .join("larp-hle-look-test-nowrite")
@@ -3131,9 +3547,17 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
-        };
-        menu::set_value(&mut state, "style", Some("new"));
-        state
+        }
+    }
+
+    #[test]
+    fn fresh_install_defaults_to_modern_sidebar_menu_and_m_toggles_classic() {
+        let mut state = fresh_state();
+        assert!(!menu::classic(&state), "fresh state must default to modern sidebar F10 menu");
+        act_on(&mut state, STYLE);
+        assert!(menu::classic(&state), "M must toggle to classic menu");
+        menu::switch_style(&mut state);
+        assert!(!menu::classic(&state), "switching style again returns to modern sidebar");
     }
 
     #[test]
@@ -3327,6 +3751,7 @@ mod tests {
             selected_modified: true,
             options: vec![("Low".into(), false), ("High".into(), true)],
             choosing: None,
+            hover: None,
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),
             pad: false,
@@ -3401,6 +3826,130 @@ mod tests {
         assert_eq!(px[(175 * w + 38) as usize][3], 255);
         // Gap between header and body (`x = 10, y = 82`) remains see-through (`alpha = 51`).
         assert_eq!(px[(82 * w + 10) as usize][3], 51);
+    }
+
+    #[test]
+    fn geo_maps_viewport_pixels_to_reference_layout_across_aspect_ratios() {
+        for (w, h) in [(1920, 1080), (1280, 720), (2560, 1080), (1600, 1200)] {
+            let geo = Geo::for_size(w, h, 1.0);
+            for (rx, ry) in [(SIDEBAR_X0 + 40.0, BODY_TOP + 80.0), (LIST_CARD_X0 + 200.0, 500.0), (1600.0, 540.0)] {
+                let px = geo.x(rx);
+                let py = geo.y(ry);
+                let (got_x, got_y) = geo.to_ref(px, py).expect("valid ref coords");
+                assert!((got_x - rx).abs() < 0.01, "{w}x{h} x mismatch: {got_x} vs {rx}");
+                assert!((got_y - ry).abs() < 0.01, "{w}x{h} y mismatch: {got_y} vs {ry}");
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_hover_click_and_choice_modal_transitions_work() {
+        let mut state = fresh_state();
+        let all_tabs = tabs(&state);
+        assert!(all_tabs.len() >= 3);
+        let tab_rects = sidebar_tab_rects(all_tabs.iter().map(|t| t.untested));
+        let geo = Geo::for_size(1280, 720, 1.0);
+        let to_cursor = |rx: f32, ry: f32| mouse::MenuCursor {
+            x: geo.x(rx).round() as i32,
+            y: geo.y(ry).round() as i32,
+            width: 1280,
+            height: 720,
+        };
+
+        // 1. Hovering sidebar tab 2 highlights Sidebar(2); clicking switches to tab 2.
+        let t2 = tab_rects[2];
+        let t2_mid = to_cursor((t2.x0 + t2.x1) * 0.5, (t2.y0 + t2.y1) * 0.5);
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::Move(t2_mid)]));
+        assert_eq!(state.menu.look.hover, Some(HoverTarget::Sidebar(2)));
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(t2_mid)]));
+        assert_eq!(state.menu.look.tab, 2);
+
+        // Switch back to tab 0 (Display), where row 0 is QualityPreset (4 choices -> picker modal).
+        let t0 = tab_rects[0];
+        let t0_mid = to_cursor((t0.x0 + t0.x1) * 0.5, (t0.y0 + t0.y1) * 0.5);
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(t0_mid)]));
+        assert_eq!(state.menu.look.tab, 0);
+
+        // 2. Click row 1 on its label half: selects row 1 without opening picker.
+        let (is_heading, picked_line, row_lines) = tab_line_kinds(&all_tabs[0], 0);
+        let layout = ListLayout::from_kinds(&is_heading, picked_line, 0.0);
+        let rrects = visible_row_rects(&layout, &row_lines);
+        assert!(rrects.len() >= 2);
+        let r1 = rrects[1].1;
+        let r1_label = to_cursor(r1.x0 + 40.0, (r1.y0 + r1.y1) * 0.5);
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::Move(r1_label)]));
+        assert_eq!(state.menu.look.hover, Some(HoverTarget::Row(1)));
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(r1_label)]));
+        assert_eq!(state.menu.look.row[0], 1);
+        assert_eq!(state.menu.look.choosing, None);
+
+        // 3. Click row 0 directly on its control half -> selects row 0 AND opens choice picker!
+        let r0 = rrects[0].1;
+        let r0_ctrl = to_cursor(ROW_CONTROL_HIT_X0 + 80.0, (r0.y0 + r0.y1) * 0.5);
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(r0_ctrl)]));
+        assert_eq!(state.menu.look.row[0], 0);
+        let opened_cursor = state.menu.look.choosing.expect("choice picker should open");
+
+        // 4. Hovering and clicking choice 1 (Medium) inside modal applies it and closes picker.
+        let geom = choice_modal_geom(QUALITY_PRESETS.len(), opened_cursor).expect("modal geom");
+        let c1 = geom.rows[1].1;
+        let c1_mid = to_cursor((c1.x0 + c1.x1) * 0.5, (c1.y0 + c1.y1) * 0.5);
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::Move(c1_mid)]));
+        assert_eq!(state.menu.look.hover, Some(HoverTarget::Choice(1)));
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(c1_mid)]));
+        assert_eq!(state.menu.look.choosing, None);
+        assert_eq!(super::super::extra::active_quality_preset(&state), Some(1));
+
+        // 5. Reopen picker by clicking active row 0; right-click dismisses it.
+        let r0_label = to_cursor(r0.x0 + 40.0, (r0.y0 + r0.y1) * 0.5);
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(r0_label)]));
+        assert!(state.menu.look.choosing.is_some());
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::RightClick(r0_label)]));
+        assert_eq!(state.menu.look.choosing, None);
+
+        // 6. Reopen picker; clicking outside modal dismisses it.
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(r0_label)]));
+        assert!(state.menu.look.choosing.is_some());
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::LeftClick(t0_mid)]));
+        assert_eq!(state.menu.look.choosing, None);
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_option_list_and_choice_picker() {
+        let mut state = fresh_state();
+        // Find a tab with enough rows to overflow LIST_BOTTOM.
+        let all_tabs = tabs(&state);
+        let long_tab = all_tabs
+            .iter()
+            .position(|t| {
+                let (ih, pl, _) = tab_line_kinds(t, 0);
+                let lay = ListLayout::from_kinds(&ih, pl, 0.0);
+                lay.bounds.last().map_or(0.0, |&(_, e)| e) > LIST_BOTTOM + ROW_H
+            })
+            .expect("at least one tab overflows viewport");
+        state.menu.look.tab = long_tab;
+
+        // Wheel down scrolls the viewport smoothly and view() preserves the scroll offset.
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::Wheel(-1)]));
+        let after_down = view(&mut state);
+        assert!(after_down.layout.scroll >= ROW_H - 0.5, "expected list to scroll down");
+
+        // Wheel up returns to top.
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::Wheel(1)]));
+        let after_up = view(&mut state);
+        assert!(after_up.layout.scroll < after_down.layout.scroll);
+
+        // Wheel inside choice picker moves cursor without wrapping.
+        state.menu.look.tab = 0;
+        state.menu.look.row[0] = 0; // QualityPreset (4 choices)
+        state.menu.look.choosing = Some(1);
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::Wheel(-1)]));
+        assert_eq!(state.menu.look.choosing, Some(2));
+        assert!(handle_mouse(&mut state, &[mouse::MenuMouseEvent::Wheel(2)]));
+        assert_eq!(state.menu.look.choosing, Some(0));
+        // Clamps at 0 instead of wrapping.
+        assert!(!handle_mouse(&mut state, &[mouse::MenuMouseEvent::Wheel(1)]));
+        assert_eq!(state.menu.look.choosing, Some(0));
     }
 
     #[test]

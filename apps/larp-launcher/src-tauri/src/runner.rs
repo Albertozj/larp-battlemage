@@ -311,7 +311,7 @@ impl GameRunner {
             .as_deref()
             .map(PathBuf::from)
             .ok_or_else(|| {
-                "Game executable not found. Configure the Game folder containing MicrosoftGame.config."
+                "Game executable not found. Select the ...\\Game\\ subfolder containing MicrosoftGame.config (not the outer parent folder)."
                     .to_owned()
             })?;
         if !game_exe.is_file() {

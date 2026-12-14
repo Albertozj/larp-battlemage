@@ -67,7 +67,7 @@ Proprietary upscaler and frame-generation DLLs are not redistributed with Battle
 
 <br>
 
-Keep the extracted release directory intact—especially `bin\shader-replace\`, which is required at runtime:
+Keep the extracted release directory intact—especially `bin\shader-replace\` and `bin\D3D12\`, which are required at runtime:
 
 ```text
 BattlemageUnified\
@@ -77,7 +77,7 @@ BattlemageUnified\
 └── bin\
     ├── larp.exe               # Compatibility layer runtime
     ├── shader-replace\        # Required replacement shader pack (343 files)
-    ├── D3D12\                 # Optional DirectX 12 Agility SDK runtime
+    ├── D3D12\                 # Required DirectX 12 Agility SDK runtime (D3D12Core.dll + d3d12SDKLayers.dll — prevents Win10 0x887E0003 and enables D3D12 Debug Layer)
     ├── xess\                  # Optional Intel XeSS DLLs (user-supplied)
     ├── fsr\                   # Optional AMD FSR DLLs (user-supplied)
     └── dlss\                  # Optional NVIDIA DLSS DLLs (user-supplied)

@@ -216,9 +216,9 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown: only when the menu file explicitly asks for it.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    value(s, "style").as_deref() == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -501,6 +501,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
+            s.menu.look.hover = None;
+            mouse::clear_menu_events();
             s.menu.held = held;
             show(s);
             return true;
@@ -525,6 +527,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
+            s.menu.look.hover = None;
+            mouse::clear_menu_events();
             show(s);
         }
         return true;
@@ -555,11 +559,23 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
+    let mut dirty = false;
     if act != 0 {
+        s.menu.look.hover = None;
         act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+        dirty = true;
+    }
+    let mouse_events = mouse::take_menu_events();
+    if s.menu.open
+        && !classic(s)
+        && s.menu.review.is_none()
+        && !mouse_events.is_empty()
+        && super::look::handle_mouse(s, &mouse_events)
+    {
+        dirty = true;
+    }
+    if dirty && s.menu.open {
+        show(s);
     }
     true
 }
@@ -568,6 +584,8 @@ pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.review = None;
     s.menu.look.choosing = None;
+    s.menu.look.hover = None;
+    mouse::clear_menu_events();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;

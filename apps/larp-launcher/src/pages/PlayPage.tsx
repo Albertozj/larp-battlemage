@@ -19,6 +19,7 @@ import { ipc, type ConfiguredPaths, type LaunchMode, type PathValidationKind } f
 import { errText, fmtBytes, fmtEpoch, fmtPlaytime } from "../lib/format";
 import { Card, SegmentedControl, StreamBudgetControl } from "../components/ui";
 import { WarmProgressCard } from "../components/WarmProgressCard";
+import { WarmSpeedSelect, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
 
 const LAUNCH_MODES: { id: LaunchMode; label: string }[] = [
   { id: "normal", label: "Normal" },
@@ -40,7 +41,7 @@ const PATH_FIELDS: PathField[] = [
     label: "Game Folder",
     kind: "gameDir",
     pickDir: true,
-    hint: "Contains MicrosoftGame.config & game executable",
+    hint: "Pick the ...\\Game\\ subfolder containing MicrosoftGame.config (not the outer parent folder)",
   },
   { key: "larpExe", label: "larp.exe", kind: "larpExe", pickDir: false, hint: "The runtime executable (larp.exe)" },
   { key: "dataDir", label: "Data Folder", kind: "dataDir", pickDir: true, hint: "Title data (settings & saves)" },
@@ -51,6 +52,7 @@ const PATH_FIELDS: PathField[] = [
 export default function PlayPage() {
   const ctx = useLauncher();
   const [mode, setMode] = useState<LaunchMode>("normal");
+  const [warmSpeed, setWarmSpeed] = useState<WarmSpeedId>("auto");
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -317,10 +319,16 @@ export default function PlayPage() {
                     ? "Shader pre-compilation in progress"
                     : "Pre-translate cached shaders and compile GPU pipelines offline"
               }
-              onClick={() => void ctx.startWarm()}
+              onClick={() => void ctx.startWarm(undefined, resolveWarmJobs(warmSpeed, ctx.hardware))}
             >
               <Flame size={15} /> Pre-compile Shaders
             </button>
+            <WarmSpeedSelect
+              value={warmSpeed}
+              onChange={setWarmSpeed}
+              disabled={!canWarm}
+              hardware={ctx.hardware}
+            />
           </div>
           <p className="text-xs text-slate-300">
             {running

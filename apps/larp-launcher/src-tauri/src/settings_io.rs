@@ -986,12 +986,12 @@ pub fn compute_preset_patch(
 
     match id {
         PresetId::Recommended => {
-            if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 10_000 {
-                // Intel Arc >= 10 GiB (B580 12 GB): shared Low base (keeps rt_dynamic_shadows=off
-                // and low grass/tessellation/trees/hair to avoid 10k-draw stalls) + Series-S-stable
-                // Medium lighting/GI/shadows/volumetrics/water tiers (prevents RTGI flicker) +
-                // Balanced upscaling with sharpening + Auto stream_budget (keeps native 3977 MB pool)
-                // + XeSS gated on actual DLL presence.
+            if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 9_500 {
+                // Intel Arc >= 9.5 GiB (B570 10 GB / B580 12 GB): shared Low base (keeps
+                // rt_dynamic_shadows=off and low grass/tessellation/trees to avoid 10k-draw stalls)
+                // + Series-S-stable Medium lighting/GI/shadows/volumetrics/water/hair tiers
+                // (prevents RTGI flicker) + Balanced upscaling with sharpening + Auto stream_budget
+                // (keeps native 3977 MB pool) + XeSS gated on actual DLL presence.
                 apply_shared_quality_tier(&mut patch, "low");
                 patch.settings.insert("global_illumination_quality".into(), "medium".into());
                 patch.settings.insert("directional_shadow_quality".into(), "medium".into());
@@ -1001,6 +1001,12 @@ pub fn compute_preset_patch(
                 patch.settings.insert("subsurface_scatter_quality".into(), "medium".into());
                 patch.settings.insert("volumetrics_quality".into(), "medium".into());
                 patch.settings.insert("volumetrics_lighting_quality".into(), "medium".into());
+                patch.settings.insert("water_quality".into(), "medium".into());
+                patch.settings.insert("water_lighting_quality".into(), "medium".into());
+                patch.settings.insert("water_reflection_ssr".into(), "on".into());
+                patch.settings.insert("hair_simulation_quality".into(), "medium".into());
+                patch.settings.insert("shadow_soft_shadows".into(), "medium".into());
+                patch.settings.insert("motion_blur".into(), "off".into());
                 patch.settings.insert("water_reflection_res_x".into(), "1024".into());
                 patch.settings.insert("water_reflection_res_y".into(), "512".into());
                 patch.menu.insert("console".into(), "series-s".into());
@@ -1269,6 +1275,12 @@ mod tests {
         assert_eq!(get(&diff_fg, "subsurface_scatter_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "volumetrics_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "volumetrics_lighting_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "water_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "water_lighting_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "water_reflection_ssr"), Some("on"));
+        assert_eq!(get(&diff_fg, "hair_simulation_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "shadow_soft_shadows"), Some("medium"));
+        assert_eq!(get(&diff_fg, "motion_blur"), Some("off"));
         assert_eq!(get(&diff_fg, "water_reflection_res_x"), Some("1024"));
         assert_eq!(get(&diff_fg, "water_reflection_res_y"), Some("512"));
         assert_eq!(get(&diff_fg, "upscaler"), Some("xess"));
@@ -1278,6 +1290,20 @@ mod tests {
         assert_eq!(get(&diff_fg, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
         assert_eq!(get(&diff_fg, "frame_rate"), Some("default"));
+
+        // B570 10 GB (~9,800 MiB reported VRAM) also receives the Intel B-series preset cleanly
+        let b570 = mock_hw(GpuVendor::Intel, 9_800);
+        let diff_b570 = preset_preview(PresetId::Recommended, &cur, &b570, true, true);
+        assert_eq!(get(&diff_b570, "console"), Some("series-s"));
+        assert_eq!(get(&diff_b570, "rt_dynamic_shadows"), Some("off"));
+        assert_eq!(get(&diff_b570, "water_quality"), Some("medium"));
+        assert_eq!(get(&diff_b570, "water_lighting_quality"), Some("medium"));
+        assert_eq!(get(&diff_b570, "water_reflection_ssr"), Some("on"));
+        assert_eq!(get(&diff_b570, "hair_simulation_quality"), Some("medium"));
+        assert_eq!(get(&diff_b570, "shadow_soft_shadows"), Some("medium"));
+        assert_eq!(get(&diff_b570, "motion_blur"), Some("off"));
+        assert_eq!(get(&diff_b570, "upscaler"), Some("xess"));
+        assert_eq!(get(&diff_b570, "upscaler_mode"), Some("balanced"));
 
         // B580 12 GB without libxess.dll (SR absent) and without XeSS-FG DLLs -> falls back to fsr + fg off
         let diff_nosdk = preset_preview(PresetId::Recommended, &cur, &b580, false, false);
@@ -1361,6 +1387,7 @@ mod tests {
     #[test]
     fn all_five_presets_pass_invariants_and_schema_validation() {
         let hardware_cases = [
+            mock_hw(GpuVendor::Intel, 9_800),
             mock_hw(GpuVendor::Intel, 12288),
             mock_hw(GpuVendor::Nvidia, 6144),
             mock_hw(GpuVendor::Nvidia, 8192),

@@ -70,6 +70,15 @@ const FONTS = [
   { id: "geist", label: "Geist" },
 ] as const;
 
+const SCALE_OPTIONS = [75, 85, 90, 100, 110, 125, 150, 175] as const;
+
+function nearestScalePct(pct: number): number {
+  return SCALE_OPTIONS.reduce(
+    (best, opt) => (Math.abs(opt - pct) < Math.abs(best - pct) ? opt : best),
+    100
+  );
+}
+
 const NAV: { id: PageId; label: string; icon: typeof Play }[] = [
   { id: "play", label: "Play", icon: Play },
   { id: "graphics", label: "Graphics", icon: Settings2 },
@@ -153,7 +162,7 @@ function resolveEffectiveTheme(themePref: string, vendor: GpuVendor | undefined)
 function scaleFractionToPct(v: number | undefined): number {
   if (!v || !Number.isFinite(v)) return 100;
   const pct = v > 10 ? v : v * 100;
-  return Math.min(175, Math.max(75, Math.round(pct)));
+  return nearestScalePct(Math.min(175, Math.max(75, Math.round(pct))));
 }
 
 async function applyZoom(pct: number) {
@@ -489,15 +498,12 @@ export default function App() {
     [persistUi]
   );
 
-  const setUiScale = useCallback((pct: number) => {
-    const clamped = Math.min(175, Math.max(75, Math.round(pct)));
-    setUiScaleState(clamped);
-    void applyZoom(clamped);
-  }, []);
-
-  const commitUiScale = useCallback(
+  const setUiScale = useCallback(
     (pct: number) => {
-      void persistUi({ uiScale: Math.min(175, Math.max(75, pct)) / 100 });
+      const snapped = nearestScalePct(Math.min(175, Math.max(75, Math.round(pct))));
+      setUiScaleState(snapped);
+      void applyZoom(snapped);
+      void persistUi({ uiScale: snapped / 100 });
     },
     [persistUi]
   );
@@ -1180,19 +1186,19 @@ export default function App() {
 
             <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
               <span>Scale</span>
-              <input
-                type="range"
-                className="w-[74px]"
-                min={75}
-                max={175}
-                step={5}
+              <select
+                className="l-select !py-1 !min-h-[30px] text-xs w-[76px] tnum"
                 value={uiScale}
                 aria-label="UI scale percent"
+                title="UI scale"
                 onChange={(e) => setUiScale(Number(e.target.value))}
-                onPointerUp={(e) => commitUiScale(Number((e.target as HTMLInputElement).value))}
-                onBlur={(e) => commitUiScale(Number(e.target.value))}
-              />
-              <span className="tnum font-bold w-10 text-right" style={{ color: "var(--text)" }}>{uiScale}%</span>
+              >
+                {SCALE_OPTIONS.map((pct) => (
+                  <option key={pct} value={pct}>
+                    {pct}%
+                  </option>
+                ))}
+              </select>
             </label>
 
             <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>

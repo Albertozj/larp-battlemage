@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, Copy, ExternalLink, Flame, FolderOpen, Info, RefreshCw, Upload, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
@@ -6,6 +6,7 @@ import { ipc, type OpenFolderKind, type SdkScanResult, type SdkVendor } from "..
 import { errText, fmtBytes } from "../lib/format";
 import { Card } from "../components/ui";
 import { WarmProgressCard } from "../components/WarmProgressCard";
+import { WarmSpeedSelect, resolveWarmJobs, type WarmSpeedId } from "../components/WarmSpeedSelect";
 
 type BadgeTone = "ok" | "warn" | "neutral";
 
@@ -56,6 +57,7 @@ const FOLDERS: { kind: OpenFolderKind; label: string }[] = [
 
 export default function SdkPage() {
   const ctx = useLauncher();
+  const [warmSpeed, setWarmSpeed] = useState<WarmSpeedId>("auto");
 
   useEffect(() => {
     void ctx.refreshSdk();
@@ -123,7 +125,14 @@ export default function SdkPage() {
             Upscaler SDK DLLs are user-supplied — import them from an official download, never bundled here.
           </p>
         </div>
-        <button type="button" className="l-btn" onClick={() => void ctx.refreshSdk()}>
+        <button
+          type="button"
+          className="l-btn"
+          onClick={async () => {
+            await ctx.refreshSdk();
+            ctx.notify("SDK folders rescanned.");
+          }}
+        >
           <RefreshCw size={14} /> Rescan
         </button>
       </div>
@@ -247,10 +256,17 @@ export default function SdkPage() {
                     ? "Shader pre-compilation in progress"
                     : "Pre-translate cached shaders and compile GPU pipelines offline"
               }
-              onClick={() => void ctx.startWarm()}
+              onClick={() => void ctx.startWarm(undefined, resolveWarmJobs(warmSpeed, ctx.hardware))}
             >
               <Flame size={14} /> Pre-compile Shaders
             </button>
+            <WarmSpeedSelect
+              value={warmSpeed}
+              onChange={setWarmSpeed}
+              disabled={ctx.running || ctx.warming || !ctx.resolved?.larpExe}
+              hardware={ctx.hardware}
+              compact
+            />
             <button type="button" className="l-btn" onClick={() => void ctx.refreshCache()}>
               <RefreshCw size={14} /> Refresh sizes
             </button>

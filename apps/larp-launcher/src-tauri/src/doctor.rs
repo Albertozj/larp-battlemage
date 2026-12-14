@@ -801,6 +801,52 @@ pub fn rebar_check(rebar_status: &str, vendor: GpuVendor) -> DoctorCheck {
     }
 }
 
+pub fn d3d12_agility_check(larp_exe: Option<&str>) -> DoctorCheck {
+    let Some(exe) = larp_exe.filter(|s| !s.trim().is_empty()) else {
+        return DoctorCheck {
+            id: "d3d12_agility".to_owned(),
+            title: "D3D12 Agility SDK".to_owned(),
+            severity: DoctorSeverity::Problem,
+            detail: "larp.exe path is not configured; cannot verify D3D12\\D3D12Core.dll beside larp.exe. Missing Agility SDK DLLs can cause 0x887E0003 on Windows 10 and disable the D3D12 Debug Layer.".to_owned(),
+            action: None,
+        };
+    };
+    let larp_dir = Path::new(exe).parent().unwrap_or_else(|| Path::new(""));
+    let core_dll = larp_dir.join("D3D12").join("D3D12Core.dll");
+    if core_dll.is_file() {
+        let has_layers = larp_dir.join("D3D12").join("d3d12SDKLayers.dll").is_file();
+        let detail = if has_layers {
+            format!(
+                "Found D3D12\\D3D12Core.dll and d3d12SDKLayers.dll beside larp.exe ({}).",
+                core_dll.display()
+            )
+        } else {
+            format!(
+                "Found D3D12\\D3D12Core.dll beside larp.exe ({}). Add d3d12SDKLayers.dll alongside it if you need the D3D12 Debug Layer.",
+                core_dll.display()
+            )
+        };
+        DoctorCheck {
+            id: "d3d12_agility".to_owned(),
+            title: "D3D12 Agility SDK".to_owned(),
+            severity: DoctorSeverity::Ok,
+            detail,
+            action: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "d3d12_agility".to_owned(),
+            title: "D3D12 Agility SDK".to_owned(),
+            severity: DoctorSeverity::Problem,
+            detail: format!(
+                "Missing {} beside larp.exe. Copy the D3D12\\ folder (D3D12Core.dll + d3d12SDKLayers.dll) next to larp.exe — required to prevent 0x887E0003 on Windows 10 and enable the D3D12 Debug Layer.",
+                core_dll.display()
+            ),
+            action: None,
+        }
+    }
+}
+
 pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
     let hw = detect_hardware();
     let dev_mode = read_windows_dev_mode();
@@ -831,6 +877,9 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
 
     // 2. Resizable BAR check
     checks.push(rebar_check(&hw.rebar_status, hw.vendor));
+
+    // 2b. D3D12 Agility SDK beside larp.exe
+    checks.push(d3d12_agility_check(resolved.larp_exe.as_deref()));
 
     // 3. Power plan check
     let is_power_saver = power_plan_guid
@@ -2067,6 +2116,42 @@ mod tests {
             settings_entry.read_to_string(&mut settings_text).unwrap();
             assert!(settings_text.contains("upscaler = xess"));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn d3d12_agility_check_reports_ok_when_present_and_problem_when_missing() {
+        let missing_cfg = d3d12_agility_check(None);
+        assert_eq!(missing_cfg.id, "d3d12_agility");
+        assert_eq!(missing_cfg.severity, DoctorSeverity::Problem);
+        assert!(missing_cfg.detail.contains("0x887E0003"));
+
+        let base = std::env::temp_dir().join(format!(
+            "larp-doctor-d3d12-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_exe = bin_dir.join("larp.exe");
+        fs::write(&fake_exe, b"MZ").unwrap();
+
+        let fail = d3d12_agility_check(Some(&fake_exe.to_string_lossy()));
+        assert_eq!(fail.severity, DoctorSeverity::Problem);
+        assert!(fail.detail.contains("0x887E0003"));
+        assert!(fail.detail.contains("D3D12 Debug Layer"));
+
+        let d3d12_dir = bin_dir.join("D3D12");
+        fs::create_dir_all(&d3d12_dir).unwrap();
+        fs::write(d3d12_dir.join("D3D12Core.dll"), b"dll").unwrap();
+        let pass_core_only = d3d12_agility_check(Some(&fake_exe.to_string_lossy()));
+        assert_eq!(pass_core_only.severity, DoctorSeverity::Ok);
+
+        fs::write(d3d12_dir.join("d3d12SDKLayers.dll"), b"dll").unwrap();
+        let pass_both = d3d12_agility_check(Some(&fake_exe.to_string_lossy()));
+        assert_eq!(pass_both.severity, DoctorSeverity::Ok);
+        assert!(pass_both.detail.contains("d3d12SDKLayers.dll"));
 
         let _ = fs::remove_dir_all(&base);
     }
