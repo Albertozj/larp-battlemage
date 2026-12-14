@@ -28,8 +28,10 @@ pub const TOGGLE: u32 = 0x100;
 pub const FIRST_PERSON: u32 = 0x200;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
-/// Every option of the tab back to its default, asked first (Y on a pad, F).
+/// Every option of the tab back to its default, asked first (Y on a pad, F / R).
 pub const RESET_ALL: u32 = 0x800;
+/// Switches between the modern sidebar F10 look and the classic panel (M).
+pub const STYLE: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -269,7 +271,10 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         _ => return Vec::new(),
     };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| {
+            s.opts[i].def.page == target
+                && !larp_game::settings::is_unused_by_title(s.opts[i].def.key)
+        })
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -598,6 +603,10 @@ fn act_on(s: &mut State, act: u32) {
     }
     if !classic(s) {
         super::look::act_on(s, act);
+        return;
+    }
+    if act & STYLE != 0 && s.menu.edit.is_none() && s.menu.rebind.is_none() {
+        switch_style(s);
         return;
     }
     let page = s.menu.page;

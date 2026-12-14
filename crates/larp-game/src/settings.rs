@@ -1123,6 +1123,205 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
 /// The untested options' tabs, by their keys.
 pub const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
 
+/// Settings keys in [`SETTINGS`] that have no active effect on the title:
+/// the four fields with no known reader plus `async_compute_enabled`, which
+/// `subrender.rs` hard-patches off. Hidden from F10 tabs and excluded from
+/// quality presets.
+pub const UNUSED_BY_TITLE_KEYS: &[&str] = &[
+    "texture_quality",
+    "desired_fps",
+    "graphics_quality_preset",
+    "sharpen_intensity",
+    "async_compute_enabled",
+];
+
+/// Returns `true` when `key` is a dead/unused setting hidden from F10 and presets.
+pub fn is_unused_by_title(key: &str) -> bool {
+    let mut i = 0;
+    while i < UNUSED_BY_TITLE_KEYS.len() {
+        if UNUSED_BY_TITLE_KEYS[i].as_bytes().len() == key.as_bytes().len()
+            && UNUSED_BY_TITLE_KEYS[i] == key
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A single-source AAA graphics quality preset shared by the F10 in-game menu
+/// and the desktop launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityPreset {
+    pub id: &'static str,
+    pub label_key: &'static str,
+    pub about_key: &'static str,
+    pub entries: &'static [(&'static str, &'static str)],
+}
+
+/// Shared AAA quality tiers (`low`, `medium`, `high`, `ultra`) built solely
+/// from real engine-read knobs and enforcing hardware safety caps
+/// (`rt_local_shadows <= low`, `global_illumination_quality <= high`, zero
+/// `UNUSED_BY_TITLE_KEYS`, and no known-harmful engine overrides).
+pub const QUALITY_PRESETS: &[QualityPreset] = &[
+    QualityPreset {
+        id: "low",
+        label_key: "look.preset.low.label",
+        about_key: "look.preset.low.about",
+        entries: &[
+            ("texture_detail", "1 level down"),
+            ("global_illumination_quality", "low"),
+            ("lighting_quality", "low"),
+            ("directional_shadow_quality", "low"),
+            ("local_shadow_quality", "low"),
+            ("shadow_soft_shadows", "low"),
+            ("shadow_grass_shadows", "low"),
+            ("shadow_long_shadows", "off"),
+            ("shadow_particle_shadows", "off"),
+            ("rt_directional_shadows", "low"),
+            ("rt_local_shadows", "low"),
+            ("rt_dynamic_shadows", "off"),
+            ("rt_lod_light_shadows", "off"),
+            ("reflection_quality", "low"),
+            ("mirror_quality", "low"),
+            ("volumetrics_quality", "low"),
+            ("volumetrics_lighting_quality", "low"),
+            ("volumetrics_raymarch_resolution_unclamped", "off"),
+            ("water_quality", "low"),
+            ("water_lighting_quality", "low"),
+            ("water_reflection_res_x", "512"),
+            ("water_reflection_res_y", "256"),
+            ("water_reflection_ssr", "off"),
+            ("subsurface_scatter_quality", "low"),
+            ("particle_quality", "low"),
+            ("decal_quality", "low"),
+            ("tessellation", "low"),
+            ("pom_quality", "low"),
+            ("grass_lod", "0.5"),
+            ("object_detail_distance", "0.75"),
+            ("tree_quality", "low"),
+            ("hair_simulation_quality", "low"),
+        ],
+    },
+    QualityPreset {
+        id: "medium",
+        label_key: "look.preset.medium.label",
+        about_key: "look.preset.medium.about",
+        entries: &[
+            ("texture_detail", "1 level down"),
+            ("global_illumination_quality", "medium"),
+            ("lighting_quality", "medium"),
+            ("directional_shadow_quality", "medium"),
+            ("local_shadow_quality", "medium"),
+            ("shadow_soft_shadows", "medium"),
+            ("shadow_grass_shadows", "medium"),
+            ("shadow_long_shadows", "off"),
+            ("shadow_particle_shadows", "off"),
+            ("rt_directional_shadows", "low"),
+            ("rt_local_shadows", "low"),
+            ("rt_dynamic_shadows", "on"),
+            ("rt_lod_light_shadows", "off"),
+            ("reflection_quality", "medium"),
+            ("mirror_quality", "medium"),
+            ("volumetrics_quality", "medium"),
+            ("volumetrics_lighting_quality", "medium"),
+            ("volumetrics_raymarch_resolution_unclamped", "off"),
+            ("water_quality", "medium"),
+            ("water_lighting_quality", "medium"),
+            ("water_reflection_res_x", "1024"),
+            ("water_reflection_res_y", "512"),
+            ("water_reflection_ssr", "on"),
+            ("subsurface_scatter_quality", "medium"),
+            ("particle_quality", "medium"),
+            ("decal_quality", "medium"),
+            ("tessellation", "medium"),
+            ("pom_quality", "medium"),
+            ("grass_lod", "0.75"),
+            ("object_detail_distance", "1"),
+            ("tree_quality", "medium"),
+            ("hair_simulation_quality", "medium"),
+        ],
+    },
+    QualityPreset {
+        id: "high",
+        label_key: "look.preset.high.label",
+        about_key: "look.preset.high.about",
+        entries: &[
+            ("texture_detail", "full"),
+            ("global_illumination_quality", "high"),
+            ("lighting_quality", "high"),
+            ("directional_shadow_quality", "high"),
+            ("local_shadow_quality", "high"),
+            ("shadow_soft_shadows", "high"),
+            ("shadow_grass_shadows", "high"),
+            ("shadow_long_shadows", "on"),
+            ("shadow_particle_shadows", "on"),
+            ("rt_directional_shadows", "medium"),
+            ("rt_local_shadows", "low"),
+            ("rt_dynamic_shadows", "on"),
+            ("rt_lod_light_shadows", "off"),
+            ("reflection_quality", "high"),
+            ("mirror_quality", "high"),
+            ("volumetrics_quality", "high"),
+            ("volumetrics_lighting_quality", "high"),
+            ("volumetrics_raymarch_resolution_unclamped", "off"),
+            ("water_quality", "high"),
+            ("water_lighting_quality", "high"),
+            ("water_reflection_res_x", "1024"),
+            ("water_reflection_res_y", "512"),
+            ("water_reflection_ssr", "on"),
+            ("subsurface_scatter_quality", "high"),
+            ("particle_quality", "high"),
+            ("decal_quality", "high"),
+            ("tessellation", "high"),
+            ("pom_quality", "high"),
+            ("grass_lod", "1"),
+            ("object_detail_distance", "1.5"),
+            ("tree_quality", "medium"),
+            ("hair_simulation_quality", "high"),
+        ],
+    },
+    QualityPreset {
+        id: "ultra",
+        label_key: "look.preset.ultra.label",
+        about_key: "look.preset.ultra.about",
+        entries: &[
+            ("texture_detail", "full"),
+            ("global_illumination_quality", "high"),
+            ("lighting_quality", "ultra"),
+            ("directional_shadow_quality", "ultra"),
+            ("local_shadow_quality", "ultra"),
+            ("shadow_soft_shadows", "ultra"),
+            ("shadow_grass_shadows", "ultra"),
+            ("shadow_long_shadows", "on"),
+            ("shadow_particle_shadows", "on"),
+            ("rt_directional_shadows", "high"),
+            ("rt_local_shadows", "low"),
+            ("rt_dynamic_shadows", "on"),
+            ("rt_lod_light_shadows", "on"),
+            ("reflection_quality", "ultra"),
+            ("mirror_quality", "ultra"),
+            ("volumetrics_quality", "ultra"),
+            ("volumetrics_lighting_quality", "ultra"),
+            ("volumetrics_raymarch_resolution_unclamped", "on"),
+            ("water_quality", "ultra"),
+            ("water_lighting_quality", "ultra"),
+            ("water_reflection_res_x", "2048"),
+            ("water_reflection_res_y", "1024"),
+            ("water_reflection_ssr", "on"),
+            ("subsurface_scatter_quality", "ultra"),
+            ("particle_quality", "ultra"),
+            ("decal_quality", "ultra"),
+            ("tessellation", "ultra"),
+            ("pom_quality", "ultra"),
+            ("grass_lod", "1.5"),
+            ("object_detail_distance", "1.5"),
+            ("tree_quality", "high"),
+            ("hair_simulation_quality", "ultra"),
+        ],
+    },
+];
+
 pub fn untested_tab(key: &str) -> usize {
     if key.contains("shadow") || key.starts_with("rt_") {
         1
@@ -1312,5 +1511,93 @@ mod renamed_tests {
         assert_eq!(untested_tab("water_quality"), 3);
         assert_eq!(untested_tab("texture_level_bias"), 2);
         assert_eq!(untested_tab("tree_quality"), 0);
+    }
+}
+
+#[cfg(test)]
+mod quality_preset_tests {
+    use super::{QUALITY_PRESETS, SETTINGS, UNUSED_BY_TITLE_KEYS, is_unused_by_title};
+
+    #[test]
+    fn quality_presets_are_valid_and_obey_hardware_safety_caps() {
+        assert_eq!(
+            QUALITY_PRESETS.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "ultra"]
+        );
+        for &dead in UNUSED_BY_TITLE_KEYS {
+            assert!(is_unused_by_title(dead), "{dead} should report unused");
+            assert!(SETTINGS.iter().any(|s| s.key == dead), "dead key {dead} must exist in SETTINGS");
+        }
+        assert!(!is_unused_by_title("texture_detail"));
+
+        for preset in QUALITY_PRESETS {
+            assert!(!preset.entries.is_empty(), "preset {} has no entries", preset.id);
+            let mut seen = std::collections::BTreeSet::new();
+            for &(key, value) in preset.entries {
+                assert!(seen.insert(key), "preset {} duplicates key {key}", preset.id);
+                assert!(
+                    !is_unused_by_title(key),
+                    "preset {} must never touch dead key {key}",
+                    preset.id
+                );
+                let setting = SETTINGS
+                    .iter()
+                    .find(|s| s.key == key)
+                    .unwrap_or_else(|| panic!("preset {} references unknown key {key}", preset.id));
+                let choice = setting
+                    .choices
+                    .iter()
+                    .find(|c| c.text == value)
+                    .unwrap_or_else(|| panic!("preset {} has invalid choice {key}={value}", preset.id));
+
+                // Strict safety invariants from Muse audit:
+                if key == "rt_local_shadows" {
+                    assert_eq!(
+                        value, "low",
+                        "preset {} must never set rt_local_shadows above low (got {value})",
+                        preset.id
+                    );
+                }
+                if key == "global_illumination_quality" {
+                    assert_ne!(
+                        value, "ultra",
+                        "preset {} must never set global_illumination_quality to ultra",
+                        preset.id
+                    );
+                    assert!(choice.value <= 2.0, "preset {} GI value exceeds high", preset.id);
+                }
+                assert_ne!(
+                    (key, value),
+                    ("transfer_queues_enabled", "on"),
+                    "preset {} must not enable transfer_queues_enabled",
+                    preset.id
+                );
+                assert_ne!(
+                    (key, value),
+                    ("vrs_enabled", "on"),
+                    "preset {} must not enable vrs_enabled",
+                    preset.id
+                );
+                assert_ne!(
+                    (key, value),
+                    ("texture_upgrades_a_frame", "40"),
+                    "preset {} must not set texture_upgrades_a_frame=40",
+                    preset.id
+                );
+                assert_ne!(
+                    (key, value),
+                    ("frame_rate", "30"),
+                    "preset {} must not lock frame_rate=30",
+                    preset.id
+                );
+                if key == "small_cull_threshold" {
+                    assert!(
+                        choice.value <= 0.0,
+                        "preset {} must not raise small_cull_threshold above 0",
+                        preset.id
+                    );
+                }
+            }
+        }
     }
 }

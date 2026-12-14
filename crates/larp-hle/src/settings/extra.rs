@@ -350,6 +350,72 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
     }
 }
 
+/// Returns the index into `larp_game::settings::QUALITY_PRESETS` whose non-env-locked
+/// entries all match the current `State`, or `None` when settings are custom/default.
+pub(super) fn active_quality_preset(s: &State) -> Option<usize> {
+    larp_game::settings::QUALITY_PRESETS.iter().position(|preset| {
+        let mut checked = 0usize;
+        for &(key, expected) in preset.entries {
+            let Some(opt) = s.opts.iter().find(|o| o.def.key == key) else {
+                return false;
+            };
+            if opt.env.is_some() {
+                continue;
+            }
+            checked += 1;
+            let current = opt.wanted.map(|i| opt.def.choices[i].text);
+            if current != Some(expected) {
+                return false;
+            }
+        }
+        checked > 0
+    })
+}
+
+/// Applies one of the shared `larp_game::settings::QUALITY_PRESETS` (`Low`/`Medium`/`High`/`Ultra`)
+/// live through the exact `menu::change` apply + save path, skipping env-locked options.
+pub(super) fn apply_quality_preset(s: &mut State, preset_idx: usize) {
+    let Some(preset) = larp_game::settings::QUALITY_PRESETS.get(preset_idx) else {
+        return;
+    };
+    let targets: Vec<(usize, super::Pick)> = preset
+        .entries
+        .iter()
+        .filter_map(|&(key, value)| {
+            let index = s.opts.iter().position(|o| o.def.key == key)?;
+            let opt = &s.opts[index];
+            if opt.env.is_some() {
+                return None;
+            }
+            Some((index, super::parse(opt.def, value)?))
+        })
+        .collect();
+    for (index, pick) in targets {
+        menu::change(s, index, pick);
+    }
+    let label = larp_core::i18n::text(preset.label_key);
+    s.menu.note = Some(larp_core::i18n::format("look.preset.applied", &[&label]));
+}
+
+/// Resets every option covered by the shared `QUALITY_PRESETS` back to default (`None`).
+pub(super) fn reset_quality_preset(s: &mut State) {
+    let Some(first) = larp_game::settings::QUALITY_PRESETS.first() else {
+        return;
+    };
+    let indices: Vec<usize> = first
+        .entries
+        .iter()
+        .filter_map(|&(key, _)| {
+            let index = s.opts.iter().position(|o| o.def.key == key)?;
+            s.opts[index].env.is_none().then_some(index)
+        })
+        .collect();
+    for index in indices {
+        menu::change(s, index, None);
+    }
+    s.menu.note = Some(larp_core::i18n::text("look.preset.reset").to_owned());
+}
+
 // ---------------------------------------------------------------- restart
 
 /// Starts larp again with the same command line and ends this run. The

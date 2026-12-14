@@ -70,6 +70,17 @@ pub fn size() -> Size {
     Size::of(toggles())
 }
 
+/// Lightweight live telemetry snapshot for the F10 header pill:
+/// `(fps_1s, vram_used_and_budget_bytes)`. Only reads the frame-time ring
+/// and current DXGI memory query when the F10 menu builds a frame.
+pub fn live_summary() -> (Option<f64>, Option<(u64, u64)>) {
+    let fps = ring_stats().fps_1s;
+    let vram = crate::host::host()
+        .and_then(|h| h.video_memory_groups())
+        .map(|g| (g[0][1], g[0][0]));
+    (fps, vram)
+}
+
 /// Whether F9 is held, as last seen.
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
