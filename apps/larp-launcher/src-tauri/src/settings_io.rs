@@ -988,20 +988,27 @@ pub fn compute_preset_patch(
         PresetId::Recommended => {
             if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 10_000 {
                 // Intel Arc >= 10 GiB (B580 12 GB): shared Low base (keeps rt_dynamic_shadows=off
-                // and low grass/tessellation/trees/hair to avoid 10k-draw stalls) + 5 visual
-                // sweet-spot upgrades + quality upscaling + 3400 MiB stream budget + XeSS gated
-                // on actual DLL presence.
+                // and low grass/tessellation/trees/hair to avoid 10k-draw stalls) + Series-S-stable
+                // Medium lighting/GI/shadows/volumetrics/water tiers (prevents RTGI flicker) +
+                // Balanced upscaling with sharpening + Auto stream_budget (keeps native 3977 MB pool)
+                // + XeSS gated on actual DLL presence.
                 apply_shared_quality_tier(&mut patch, "low");
+                patch.settings.insert("global_illumination_quality".into(), "medium".into());
+                patch.settings.insert("directional_shadow_quality".into(), "medium".into());
+                patch.settings.insert("local_shadow_quality".into(), "medium".into());
                 patch.settings.insert("lighting_quality".into(), "medium".into());
                 patch.settings.insert("reflection_quality".into(), "medium".into());
                 patch.settings.insert("subsurface_scatter_quality".into(), "medium".into());
+                patch.settings.insert("volumetrics_quality".into(), "medium".into());
+                patch.settings.insert("volumetrics_lighting_quality".into(), "medium".into());
                 patch.settings.insert("water_reflection_res_x".into(), "1024".into());
                 patch.settings.insert("water_reflection_res_y".into(), "512".into());
                 patch.menu.insert("console".into(), "series-s".into());
-                patch.menu.insert("stream_budget".into(), "3400".into());
+                patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("texture_detail".into(), tex_detail.into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
-                patch.settings.insert("upscaler_mode".into(), "quality".into());
+                patch.settings.insert("upscaler_mode".into(), "balanced".into());
+                patch.settings.insert("upscaler_sharpening".into(), "0.5".into());
                 patch.settings.insert(
                     "frame_generator".into(),
                     if xess_fg_installed { "xess" } else { "default" }.into(),
@@ -1252,15 +1259,21 @@ mod tests {
         let b580 = mock_hw(GpuVendor::Intel, 12288);
         let diff_fg = preset_preview(PresetId::Recommended, &cur, &b580, true, true);
         assert_eq!(get(&diff_fg, "console"), Some("series-s"));
-        assert_eq!(get(&diff_fg, "stream_budget"), Some("3400"));
+        assert_eq!(get(&diff_fg, "stream_budget"), Some(""));
         assert_eq!(get(&diff_fg, "rt_dynamic_shadows"), Some("off"));
+        assert_eq!(get(&diff_fg, "global_illumination_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "directional_shadow_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "local_shadow_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "lighting_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "reflection_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "subsurface_scatter_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "volumetrics_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "volumetrics_lighting_quality"), Some("medium"));
         assert_eq!(get(&diff_fg, "water_reflection_res_x"), Some("1024"));
         assert_eq!(get(&diff_fg, "water_reflection_res_y"), Some("512"));
         assert_eq!(get(&diff_fg, "upscaler"), Some("xess"));
-        assert_eq!(get(&diff_fg, "upscaler_mode"), Some("quality"));
+        assert_eq!(get(&diff_fg, "upscaler_mode"), Some("balanced"));
+        assert_eq!(get(&diff_fg, "upscaler_sharpening"), Some("0.5"));
         assert_eq!(get(&diff_fg, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_fg, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
@@ -1271,7 +1284,7 @@ mod tests {
         assert_eq!(get(&diff_nosdk, "upscaler"), Some("fsr"));
         assert_eq!(get(&diff_nosdk, "frame_generator"), Some("default"));
         assert_eq!(get(&diff_nosdk, "frame_generation"), Some("off"));
-        assert_eq!(get(&diff_nosdk, "stream_budget"), Some("3400"));
+        assert_eq!(get(&diff_nosdk, "stream_budget"), Some(""));
 
         // 8 GB NVIDIA GPU -> Series S, auto stream_budget (""), texture_detail 1 level down, dlss, FG off
         let nv8 = mock_hw(GpuVendor::Nvidia, 8192);
