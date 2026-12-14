@@ -2548,4 +2548,418 @@ mod gpu {
             );
         }
     }
+
+    /// VOP2 `op vdst, src0, vsrc1` (`src0`: 0..105 = SGPR, 128..192 = inline int, 256..511 = VGPR).
+    const fn vop2_inst(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+    }
+
+    /// Exact IEEE-754 half-to-single widening (`dx.op.legacyF16ToF32` / `v_cvt_f32_f16`).
+    fn f16_to_f32(h: u16) -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let frac = u32::from(h & 0x03FF);
+        match exp {
+            0 if frac == 0 => f32::from_bits(sign),
+            0 => {
+                let mag = (frac as f32) * 2f32.powi(-24);
+                f32::from_bits(sign | mag.to_bits())
+            }
+            0x1F if frac == 0 => f32::from_bits(sign | 0x7F80_0000),
+            0x1F => f32::from_bits(sign | 0x7FC0_0000 | (frac << 13)),
+            _ => f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13)),
+        }
+    }
+
+    /// Half comparison matching the console's integer path bits, allowing any valid half NaN
+    /// payload where both values are NaN.
+    fn same_f16_but_payload(got: u32, want: u32) -> bool {
+        let is_nan = |h: u32| h <= 0xFFFF && (h & 0x7C00) == 0x7C00 && (h & 0x03FF) != 0;
+        got == want || (is_nan(got) && is_nan(want))
+    }
+
+    /// RAII guard for `lower::TEST_INTEL_FORMS` on the current test thread.
+    struct IntelFormsGuard(Option<u32>);
+    impl IntelFormsGuard {
+        fn set(forms: Option<u32>) -> Self {
+            Self(lower::TEST_INTEL_FORMS.replace(forms))
+        }
+    }
+    impl Drop for IntelFormsGuard {
+        fn drop(&mut self) {
+            lower::TEST_INTEL_FORMS.set(self.0);
+        }
+    }
+
+    /// The f32 inputs of the full GPU f16 oracles (ported from `ref-larp-b390` `c1066bab`):
+    /// every half's exact value and the tie above it, each with its two f32 neighbours
+    /// (`stride = 1` -> 380,992 inputs; `stride = 3` -> 127,048 inputs), both signs, plus the
+    /// denormal, ±0, overflow (`>= 65520`), infinity and NaN payload edge cases.
+    fn f16_gpu_inputs(stride: usize) -> Vec<u32> {
+        let mut out = vec![
+            0x0000_0001, 0x007F_FFFF, 0x0080_0000, 0x3EAA_AAAB, 0x4780_0000, 0x4780_0001, 0x5015_02F9,
+            0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FA0_2000, 0x7FBF_E000, 0x7FC0_0000, 0x7FFF_FFFF,
+        ];
+        for h in (0u32..0x7C00).step_by(stride).chain([0x3FF, 0x400, 0x7BFF]) {
+            let v = if h < 0x400 {
+                (h as f32 * 2f32.powi(-24)).to_bits()
+            } else {
+                ((h >> 10) + 112) << 23 | (h & 0x3FF) << 13
+            };
+            let tie = ((f64::from(f32::from_bits(v)) + 2f64.powi(((h >> 10).max(1) as i32) - 26)) as f32).to_bits();
+            for b in [v, tie] {
+                out.extend([b.wrapping_sub(1), b, b + 1]);
+            }
+        }
+        let signed: Vec<u32> = out.iter().map(|&x| x | 0x8000_0000).collect();
+        out.extend(signed);
+        out
+    }
+
+    /// CPU sanity check of the f16 oracle vector generator and reference models (380,992 /
+    /// 127,048 counts, ±0, denormals, NaN payloads, and RTZ `>= 65520 -> 65504`).
+    #[test]
+    fn f16_oracle_vectors_and_reference_edges() {
+        assert_eq!(f16_gpu_inputs(1).len(), 380_992);
+        assert_eq!(f16_gpu_inputs(3).len(), 127_048);
+
+        // ±0 and f32 denormals keep sign and flush to ±0 half.
+        for &(x, want) in &[
+            (0x0000_0000u32, 0x0000u16),
+            (0x8000_0000, 0x8000),
+            (0x0000_0001, 0x0000),
+            (0x8000_0001, 0x8000),
+            (0x007F_FFFF, 0x0000),
+            (0x807F_FFFF, 0x8000),
+        ] {
+            assert_eq!(f32_to_f16_rtne(x), want, "RTNE {x:#010x}");
+            assert_eq!(f32_to_f16_rtz(x), want, "RTZ {x:#010x}");
+        }
+
+        // Half subnormal boundary & tie-to-even (2^-25 = 0x3300_0000, 2^-24 = 0x3380_0000).
+        assert_eq!(f32_to_f16_rtne(0x3300_0000), 0x0000);
+        assert_eq!(f32_to_f16_rtne(0x3300_0001), 0x0001);
+        assert_eq!(f32_to_f16_rtz(0x3300_0001), 0x0000);
+        assert_eq!(f32_to_f16_rtz(0x337F_FFFF), 0x0000);
+        assert_eq!(f32_to_f16_rtz(0x3380_0000), 0x0001);
+
+        // RTZ >= 65520 (0x477F_F000) saturates to 65504 (0x7BFF / 0xFBFF); RTNE overflows to ±Inf.
+        for &x in &[0x477F_F000u32, 0x477F_F001, 0x4780_0000, 0x7F7F_FFFF] {
+            assert_eq!(f32_to_f16_rtne(x), 0x7C00, "RTNE overflow {x:#010x}");
+            assert_eq!(f32_to_f16_rtz(x), 0x7BFF, "RTZ saturation {x:#010x}");
+            assert_eq!(f32_to_f16_rtne(x | 0x8000_0000), 0xFC00, "RTNE -overflow {x:#010x}");
+            assert_eq!(f32_to_f16_rtz(x | 0x8000_0000), 0xFBFF, "RTZ -saturation {x:#010x}");
+        }
+        assert_eq!(f32_to_f16_rtz(0x7F80_0000), 0x7C00);
+        assert_eq!(f32_to_f16_rtz(0xFF80_0000), 0xFC00);
+
+        // NaN payload quieted & preserved in integer model; accepted by `same_f16_but_payload`.
+        for &nan in &[0x7F80_0001u32, 0x7FA0_2000, 0x7FC0_0000, 0xFFC0_1234, 0x7FFF_FFFF] {
+            let h_rne = u32::from(f32_to_f16_rtne(nan));
+            let h_rtz = u32::from(f32_to_f16_rtz(nan));
+            assert_eq!(h_rne, h_rtz);
+            assert!(same_f16_but_payload(0x7E00, h_rne));
+            assert!(f16_to_f32(h_rne as u16).is_nan());
+        }
+
+        // Exact half round-trip through `f16_to_f32` for every finite half.
+        for h in 0u16..=0xFFFF {
+            if (h & 0x7C00) == 0x7C00 && (h & 0x03FF) != 0 {
+                assert!(f16_to_f32(h).is_nan());
+                continue;
+            }
+            let bits = f16_to_f32(h).to_bits();
+            assert_eq!(f32_to_f16_rtne(bits), h, "RTNE round-trip {h:#06x}");
+            assert_eq!(f32_to_f16_rtz(bits), h, "RTZ round-trip {h:#06x}");
+        }
+    }
+
+    /// Full 380,992-input GPU sweep for both console f16 roundings (`v_cvt_f16_f32` packed pair
+    /// for RNE, `v_cvt_pkrtz_f16_f32` for RTZ), comparing both the integer bit-math path
+    /// (`TEST_INTEL_FORMS = Some(0)`) and the Intel native-f16 path (`INTEL_NATIVE_F16`) against
+    /// the IEEE-754 / console bit-path model on hardware (all 380,992 inputs) and WARP (stride 37).
+    ///
+    /// Covers every representable half and tie with both f32 neighbours, both signs, ±0, denormals,
+    /// NaN payloads, and RTZ saturation (`>= 65520 -> 65504`, `0x7BFF` / `0xFBFF`).
+    #[test]
+    #[ignore = "requires SM 6.6 D3D12 device: 380,992-vector RNE/RTZ f16 GPU oracle"]
+    fn f16_forms_are_the_integer_path_on_the_gpu() {
+        let rne_pair = [
+            vop1(0x0A, 0, vgpr(1)),
+            vop1(0x0A, 5, vgpr(2)),
+            vop2_inst(0x1A, 5, 5, 144),
+            vop2_inst(0x1C, 0, 5, vgpr(0)),
+        ];
+        let rtz_pair = [vop2_inst(0x2F, 0, 2, vgpr(1))];
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wrong = Vec::new();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let inputs = f16_gpu_inputs(if warp { 37 } else { 1 });
+            if !warp {
+                assert_eq!(inputs.len(), 380_992);
+            }
+            let cases: Vec<[u32; 4]> = inputs.chunks(2).map(|p| [p[0], *p.get(1).unwrap_or(&0), 0, 0]).collect();
+            for (form_name, forms) in [("integer", 0u32), ("native_f16", lower::INTEL_NATIVE_F16)] {
+                for (mode_name, rtz) in [("rne", false), ("rtz", true)] {
+                    let shader = {
+                        let _guard = IntelFormsGuard::set(Some(forms));
+                        build_valu_cs(if rtz { &rtz_pair } else { &rne_pair })
+                    };
+                    let mut misses = 0usize;
+                    for chunk in cases.chunks(16384) {
+                        let got = run(&host, &shader, chunk, None, 0)
+                            .unwrap_or_else(|e| panic!("{label} {form_name} {mode_name}: {e}"));
+                        for (case, got) in chunk.iter().zip(got) {
+                            for (x, h) in [(case[0], got & 0xFFFF), (case[1], got >> 16)] {
+                                let want = u32::from(if rtz { f32_to_f16_rtz(x) } else { f32_to_f16_rtne(x) });
+                                if !same_f16_but_payload(h, want) {
+                                    misses += 1;
+                                    if misses <= 8 {
+                                        let line = format!(
+                                            "{label} {form_name} {mode_name}: {x:#010x} -> {h:#06x}, want {want:#06x}"
+                                        );
+                                        println!("{line}");
+                                        wrong.push((label, form_name, rtz, line));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    println!("{label} {form_name} {mode_name}: {misses} of {} inputs differ", 2 * cases.len());
+                }
+            }
+        }
+        // D3D12 allows WARP's `fptrunc float to half` to round toward zero; hardware and all
+        // integer / RTZ paths must match bit-exact (modulo NaN payload).
+        wrong.retain(|&(label, form_name, rtz, _)| !(label == "warp" && form_name == "native_f16" && !rtz));
+        let lines: Vec<_> = wrong.into_iter().map(|(_, _, _, l)| l).collect();
+        assert!(lines.is_empty(), "{}", lines.join("\n"));
+    }
+
+    /// 127,048-case GPU widened round-trip & step-back oracle: verifies that narrowing to f16
+    /// (`v_cvt_f16_f32`, `v_cvt_pkrtz_f16_f32`, `v_add_f16`) followed immediately by widening
+    /// (`v_cvt_f32_f16` / `dx.op.legacyF16ToF32`) preserves the f16 rounding on hardware and WARP
+    /// rather than letting the driver compiler fold `fpext(fptrunc(x))` back to the unrounded f32.
+    ///
+    /// Designed to run on the Arc B580 right before and after `WD-2` (`A2`): before `WD-2`,
+    /// `native_f16` emits raw `fptrunc` which IGC may fold away; after `WD-2`, all forms must pass
+    /// with 0 of 127,048 diffs.
+    #[test]
+    #[ignore = "requires SM 6.6 D3D12 device: 127,048-vector widened f16 round-trip GPU oracle"]
+    fn f16_results_widened_again_keep_their_rounding_on_the_gpu() {
+        let widen = vop1(0x0B, 0, vgpr(5));
+        let programs: [(&str, Vec<u32>, bool); 3] = [
+            ("cvt", vec![vop1(0x0A, 5, vgpr(1)), widen], false),
+            ("cvt_pkrtz", vec![vop2_inst(0x2F, 5, 2, vgpr(1)), widen], true),
+            ("add_f16", vec![vop2_inst(0x32, 5, 2, vgpr(1)), widen], false),
+        ];
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wrong = Vec::new();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let inputs = f16_gpu_inputs(if warp { 37 } else { 3 });
+            if !warp {
+                assert_eq!(inputs.len(), 127_048);
+            }
+            for (name, body, rtz) in &programs {
+                let cases: Vec<[u32; 4]> = if *name == "add_f16" {
+                    inputs
+                        .chunks(2)
+                        .map(|p| {
+                            let h = |x: u32| u32::from(f32_to_f16_rtne(x));
+                            [h(p[0]), h(*p.get(1).unwrap_or(&0)), 0, 0]
+                        })
+                        .collect()
+                } else {
+                    inputs.iter().map(|&x| [x, x, 0, 0]).collect()
+                };
+                for (form_name, forms) in [("integer", 0u32), ("native_f16", lower::INTEL_NATIVE_F16)] {
+                    let shader = {
+                        let _guard = IntelFormsGuard::set(Some(forms));
+                        build_valu_cs(body)
+                    };
+                    let mut misses = 0usize;
+                    for chunk in cases.chunks(16384) {
+                        let got = run(&host, &shader, chunk, None, 0)
+                            .unwrap_or_else(|e| panic!("{label} {name} {form_name}: {e}"));
+                        for (case, got) in chunk.iter().zip(got) {
+                            let half = if *name == "add_f16" {
+                                let wide = |h: u32| f64::from(f16_to_f32(h as u16));
+                                let sum = (wide(case[0]) + wide(case[1])) as f32;
+                                f32_to_f16_rtne(sum.to_bits())
+                            } else if *rtz {
+                                f32_to_f16_rtz(case[0])
+                            } else {
+                                f32_to_f16_rtne(case[0])
+                            };
+                            let want = f16_to_f32(half);
+                            let got_f = f32::from_bits(got);
+                            if got != want.to_bits() && !(got_f.is_nan() && want.is_nan()) {
+                                misses += 1;
+                                if misses <= 6 {
+                                    let line = format!(
+                                        "{label} {name} {form_name}: {:#010x} {:#010x} -> {got:#010x}, want {:#010x}",
+                                        case[0],
+                                        case[1],
+                                        want.to_bits()
+                                    );
+                                    println!("{line}");
+                                    wrong.push((label, form_name, *rtz, line));
+                                }
+                            }
+                        }
+                    }
+                    println!("{label} {name} {form_name}: {misses} of {} cases differ", cases.len());
+                }
+            }
+        }
+        // WARP's `fptrunc` legally rounds toward zero; assert exact round-trip on hardware (both
+        // forms) and on WARP for integer and RTZ paths.
+        wrong.retain(|&(label, form_name, rtz, _)| !(label == "warp" && form_name == "native_f16" && !rtz));
+        let lines: Vec<_> = wrong.into_iter().map(|(_, _, _, l)| l).collect();
+        assert!(lines.is_empty(), "{}", lines.join("\n"));
+    }
+
+    /// Loads extracted `.bin` (or `.cdxil`) console shader containers from `LARP_CONTAINERS`
+    /// (directory or single file), translates each under both non-Intel (`TEST_INTEL_FORMS =
+    /// Some(0)`) and Intel (`intel_forms()`) modes, validates DXIL with `dxil.dll` when available,
+    /// and compiles compute pipelines via `CreateComputePipelineState` on hardware or WARP
+    /// (`LARP_WARP=1`).
+    fn smoke_compile_containers(source: &std::path::Path, warp: bool) -> Result<usize, String> {
+        let mut paths: Vec<std::path::PathBuf> = if source.is_dir() {
+            std::fs::read_dir(source)
+                .map_err(|e| format!("{}: {e}", source.display()))?
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.is_file()
+                        && matches!(
+                            p.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                            Some("bin" | "cdxil")
+                        )
+                })
+                .collect()
+        } else {
+            vec![source.to_path_buf()]
+        };
+        paths.sort();
+        if paths.is_empty() {
+            return Err(format!("{}: no .bin or .cdxil containers found", source.display()));
+        }
+
+        let host = device(warp)?;
+        // Query adapter wave size and native-f16 support so `intel_forms()` matches the host.
+        unsafe {
+            let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            if host
+                .device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+                .is_ok()
+                && o1.WaveLaneCountMax.is_power_of_two()
+            {
+                lower::set_host_max_wave(o1.WaveLaneCountMax);
+            }
+        }
+        let native16 = host.native_16bit();
+        lower::set_host_native_f16(native16);
+
+        let mut val = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+        eprintln!(
+            "pso smoke: {} containers, warp={warp}, native_16bit={native16}, dxil.dll={}",
+            paths.len(),
+            val.is_some()
+        );
+
+        let mut failures = Vec::new();
+        let mut compiled = 0usize;
+        for path in &paths {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("<container>");
+
+            // Mode 1: non-Intel (`TEST_INTEL_FORMS = Some(0)`).
+            // Mode 2: Intel (`set_host_intel(true)` + live `intel_forms()`).
+            for (mode_label, override_forms) in [("non-intel", Some(0u32)), ("intel", None)] {
+                if override_forms.is_none() {
+                    lower::set_host_intel(true);
+                }
+                let _guard = IntelFormsGuard::set(override_forms);
+                let active_forms = lower::intel_forms();
+                let mut shader = match super::super::translate(&bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = format!("{name} [{mode_label} forms={active_forms:#x}]: translate failed: {e}");
+                        eprintln!("  [FAIL] {msg}");
+                        failures.push(msg);
+                        continue;
+                    }
+                };
+                if let Some(v) = val.as_mut()
+                    && let Err(e) = v.validate(&mut shader.dxil)
+                {
+                    let msg = format!("{name} [{mode_label} forms={active_forms:#x}]: dxil.dll rejected: {e}");
+                    eprintln!("  [FAIL] {msg}");
+                    failures.push(msg);
+                    continue;
+                }
+                let pso_status = if shader.stage == HwStage::Cs {
+                    match host.compute_pipeline(&shader) {
+                        Ok(_) => {
+                            compiled += 1;
+                            "PSO ok"
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "{name} [{mode_label} forms={active_forms:#x}]: CreateComputePipelineState failed: {e}"
+                            );
+                            eprintln!("  [FAIL] {msg}");
+                            failures.push(msg);
+                            continue;
+                        }
+                    }
+                } else {
+                    "non-CS (validated)"
+                };
+                eprintln!(
+                    "  [OK] {name} [{mode_label} forms={active_forms:#x}]: {:?}, {} bytes, {pso_status}",
+                    shader.stage,
+                    shader.dxil.len()
+                );
+            }
+        }
+        if failures.is_empty() {
+            Ok(compiled)
+        } else {
+            Err(format!("{} container check(s) failed:\n{}", failures.len(), failures.join("\n")))
+        }
+    }
+
+    /// Top-8 / arbitrary container PSO-compile & `dxil.dll`-validation smoke test.
+    ///
+    /// Set `LARP_CONTAINERS=<folder of .bin/.cdxil containers or single file>` (and optionally
+    /// `LARP_WARP=1` for WARP) and run:
+    /// `cargo test -p larp-shader --lib top8_pso_compile_and_dxil_validate_smoke -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires LARP_CONTAINERS and SM 6.6 D3D12 device (or LARP_WARP=1)"]
+    fn top8_pso_compile_and_dxil_validate_smoke() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let source = std::env::var_os("LARP_CONTAINERS")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .expect("set LARP_CONTAINERS to a directory of extracted .bin/.cdxil containers (or a single file)");
+        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
+        let compiled = smoke_compile_containers(&source, warp).unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("top8_pso_compile_and_dxil_validate_smoke: {compiled} compute PSO(s) compiled cleanly");
+    }
 }

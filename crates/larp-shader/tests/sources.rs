@@ -305,3 +305,56 @@ fn only_modules_declared_for_tests_are_left_out() {
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
 }
+
+/// Pins `larp_shader::sources()` completeness and verifies that the WD-1 (`D1`)
+/// GPU diff harness (`tests/replace_vs_translation*`) and f16/PSO tests in
+/// `emit/buffer_tests.rs` add zero changes to core `sources()`, `scoped_sources()`,
+/// or `SWITCHES` shader cache keys.
+#[test]
+fn d1_test_harnesses_do_not_enter_sources_or_cache_keys() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest.join("src");
+    let core = larp_shader::sources();
+    let scoped = larp_shader::scoped_sources();
+    let aux = larp_shader::aux_sources();
+
+    // Exact source bucket cardinalities so accidental additions are caught immediately.
+    assert_eq!(core.len(), 27, "core sources() count changed unexpectedly");
+    assert_eq!(scoped.len(), 8, "scoped_sources() count changed unexpectedly");
+    assert_eq!(aux.len(), 5, "aux_sources() count changed unexpectedly");
+
+    // `emit/buffer_tests.rs` must remain strictly in `aux_sources()`, never in cache-keyed buckets.
+    let buffer_tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
+    assert!(aux.iter().any(|s| *s == buffer_tests), "emit/buffer_tests.rs must stay in aux_sources()");
+    assert!(!core.iter().any(|s| *s == buffer_tests), "emit/buffer_tests.rs must not enter sources()");
+    assert!(!scoped.iter().any(|s| *s == buffer_tests), "emit/buffer_tests.rs must not enter scoped_sources()");
+
+    // Integration harness files under `tests/` must never appear in any source bucket.
+    for rel in [
+        "tests/replace_vs_translation.rs",
+        "tests/replace_vs_translation/harness.rs",
+        "tests/replace_vs_translation/programs.rs",
+    ] {
+        let text = std::fs::read_to_string(manifest.join(rel)).unwrap();
+        assert!(!core.iter().any(|s| *s == text), "{rel} must not enter sources()");
+        assert!(!scoped.iter().any(|s| *s == text), "{rel} must not enter scoped_sources()");
+        assert!(!aux.iter().any(|s| *s == text), "{rel} must not enter aux_sources()");
+    }
+
+    // Harness-only environment variables must not leak into translator cache-key `SWITCHES`.
+    for harness_var in [
+        "LARP_CONTAINERS",
+        "LARP_REPLACE_DXIL",
+        "LARP_DUMP_DIR",
+        "LARP_MODEL_DEBUG",
+        "LARP_HOST_INTEL",
+        "LARP_HOST_MAX_WAVE",
+        "LARP_HASH",
+        "LARP_WARP",
+    ] {
+        assert!(
+            !larp_shader::SWITCHES.contains(&harness_var),
+            "{harness_var} is a test-harness switch and must not be in larp_shader::SWITCHES"
+        );
+    }
+}
