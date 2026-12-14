@@ -17,7 +17,7 @@ import {
 import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type LaunchMode, type PathValidationKind } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch, fmtPlaytime } from "../lib/format";
-import { Card, SegmentedControl } from "../components/ui";
+import { Card, SegmentedControl, StreamBudgetControl } from "../components/ui";
 import { WarmProgressCard } from "../components/WarmProgressCard";
 
 const LAUNCH_MODES: { id: LaunchMode; label: string }[] = [
@@ -42,7 +42,7 @@ const PATH_FIELDS: PathField[] = [
     pickDir: true,
     hint: "Contains MicrosoftGame.config & game executable",
   },
-  { key: "larpExe", label: "larp.exe", kind: "larpExe", pickDir: false, hint: "The LARP runtime executable" },
+  { key: "larpExe", label: "larp.exe", kind: "larpExe", pickDir: false, hint: "The runtime executable (larp.exe)" },
   { key: "dataDir", label: "Data Folder", kind: "dataDir", pickDir: true, hint: "Title data (settings & saves)" },
   { key: "cacheDir", label: "Cache Folder", kind: "cacheDir", pickDir: true, hint: "Shader & pipeline cache" },
   { key: "presentmonExe", label: "PresentMon exe", kind: "presentmonExe", pickDir: false, hint: "Auto-detected or pick PresentMon*.exe" },
@@ -89,7 +89,7 @@ export default function PlayPage() {
   const canWarm = !running && !warming && Boolean(ctx.resolved?.larpExe);
   const telemetry = ctx.state?.telemetry;
   const manifest = ctx.resolved?.manifest;
-  const title = manifest?.displayName ?? "LARP";
+  const title = manifest?.displayName ?? "Battlemage Unified";
   const consoleLabel =
     ctx.state?.launch.consoleOverride ??
     ctx.snap?.menu["console"] ??
@@ -419,27 +419,33 @@ export default function PlayPage() {
                   onChange={(c) => void setLaunch({ consoleOverride: c })}
                 />
               </div>
-              <label className="flex items-center justify-between gap-3 text-sm">
-                <span className="font-medium">Stream Budget</span>
-                <select
-                  className="l-select min-w-[175px]"
+              <div className="flex items-start justify-between gap-3 text-sm">
+                <div className="min-w-0">
+                  <span className="font-medium block">Stream Budget (MiB)</span>
+                  <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
+                    {ctx.state?.launch.streamBudgetOverride != null
+                      ? `Per-launch override: ${ctx.state.launch.streamBudgetOverride} MiB`
+                      : ctx.snap?.menu["stream_budget"]
+                        ? `Auto (using menu_style.ini: ${ctx.snap.menu["stream_budget"]} MiB)`
+                        : "Auto (no per-launch override)"}
+                  </span>
+                </div>
+                <StreamBudgetControl
+                  value={
+                    ctx.state?.launch.streamBudgetOverride == null
+                      ? ""
+                      : String(ctx.state.launch.streamBudgetOverride)
+                  }
                   disabled={ctx.disabled}
-                  value={ctx.state?.launch.streamBudgetOverride == null ? "" : String(ctx.state.launch.streamBudgetOverride)}
-                  aria-label="Stream budget"
-                  onChange={(e) =>
+                  ariaLabel="Launch Stream Budget override (MiB)"
+                  onCommit={(next) =>
                     void setLaunch({
-                      streamBudgetOverride: e.target.value === "" ? null : Number(e.target.value),
+                      streamBudgetOverride: next === "" ? null : Number(next),
                     })
                   }
-                >
-                  <option value="">Uncapped (default)</option>
-                  {[2000, 3000, 4000, 5000, 6000].map((n) => (
-                    <option key={n} value={n}>
-                      {n} MB
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onError={(msg) => ctx.notify(msg)}
+                />
+              </div>
               <div className="flex items-center justify-between gap-3 text-sm">
                 <div className="min-w-0">
                   <span className="font-medium block">Skip Intro Videos (-skipToIIS)</span>

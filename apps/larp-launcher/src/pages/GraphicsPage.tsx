@@ -4,13 +4,20 @@ import { AlertTriangle, CheckCircle2, Download, FolderOpen, RotateCcw, Upload, X
 import { useLauncher } from "../context";
 import { ipc, type PresetId, type SettingDto, type StartDto } from "../ipc-contract";
 import { computeResReadout, errText, humanizeKey } from "../lib/format";
-import { Card, RowShell, SegmentedControl, SettingControl, StartControl } from "../components/ui";
+import { Card, RowShell, SegmentedControl, SettingControl, StartControl, StreamBudgetControl } from "../components/ui";
 
-const PRESETS: { id: PresetId; title: string; desc: string }[] = [
-  { id: "recommended", title: "Recommended (This PC)", desc: "Tuned for your GPU & VRAM. The honest starter profile." },
-  { id: "quality30", title: "Quality (30 FPS Native)", desc: "Native-quality render, locked 30 FPS, generation off." },
-  { id: "smoothFg", title: "Smooth 45–60 FPS (Balanced + FG 2×)", desc: "Balanced upscaling with 2× frame generation." },
-  { id: "maxFps", title: "Max FPS (Performance + FG)", desc: "Performance upscaling, 60 FPS cap, generation on." },
+const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
+
+const PRESET_FALLBACKS: { id: PresetId; title: string; desc: string }[] = [
+  {
+    id: "recommended",
+    title: "Recommended (This PC)",
+    desc: "Hardware-tuned profile: shared quality tier, safe VRAM/RAM texture cap, B580 3400 MiB stream budget, and installed upscaler/FG.",
+  },
+  { id: "low", title: "Low", desc: "Maximum headroom and lowest VRAM pressure. Matches F10 Low preset." },
+  { id: "medium", title: "Medium", desc: "Balanced visual fidelity and frame pacing. Matches F10 Medium preset." },
+  { id: "high", title: "High", desc: "Rich lighting, shadows, and reflections for 12–16 GB+ GPUs. Matches F10 High preset." },
+  { id: "ultra", title: "Ultra", desc: "Top quality with safety caps intact (GI High, RT Local Shadows Low). Matches F10 Ultra preset." },
 ];
 
 interface Category {
@@ -28,9 +35,9 @@ const CATEGORIES: Category[] = [
     id: "cat-output",
     shortLabel: "Output",
     title: "Output",
-    subtitle: "Display mode, output resolution, preset, and frame pacing.",
+    subtitle: "Display mode, output resolution, and frame pacing.",
     settings: ["resolution", "frame_rate", "sync_interval"],
-    starts: ["display_mode", "stretch", "graphics_preset"],
+    starts: ["display_mode", "stretch"],
   },
   {
     id: "cat-upscaling",
@@ -62,7 +69,7 @@ const CATEGORIES: Category[] = [
     shortLabel: "Memory",
     title: "Memory & Textures",
     subtitle: "Streaming budgets, texture detail, and host VRAM options.",
-    settings: ["texture_detail", "texture_quality", "nvapi_cvv"],
+    settings: ["texture_detail", "nvapi_cvv"],
     starts: ["stream_budget", "card_budget"],
   },
   {
@@ -90,7 +97,6 @@ const CATEGORIES: Category[] = [
     title: "Overlay (F9 / F12) Appearance",
     subtitle: "In-game performance overlay panel shown with F9 and captured with F12.",
     starts: [
-      "panel_shown",
       "perf_overlay",
       "panel_corner",
       "panel_scale",
@@ -129,7 +135,25 @@ export default function GraphicsPage() {
   const ctx = useLauncher();
   const [untestedOpen, setUntestedOpen] = useState(false);
   const [untestedTab, setUntestedTab] = useState(0);
+  const [showUnused, setShowUnused] = useState(false);
   const [extrasOpen, setExtrasOpen] = useState(false);
+
+  const presets = useMemo(() => {
+    const qpMap = new Map(
+      (ctx.schema?.qualityPresets ?? []).map((qp) => [qp.id.toLowerCase(), qp])
+    );
+    return PRESET_FALLBACKS.map((fb) => {
+      const qp = qpMap.get(fb.id);
+      if (!qp) return fb;
+      const tLabel = ctx.t(qp.labelKey);
+      const tAbout = ctx.t(qp.aboutKey);
+      return {
+        id: fb.id,
+        title: tLabel !== qp.labelKey ? tLabel : fb.title,
+        desc: tAbout !== qp.aboutKey ? tAbout : fb.desc,
+      };
+    });
+  }, [ctx.schema, ctx.t]);
 
   const settingByKey = useMemo(() => {
     const m = new Map<string, SettingDto>();
@@ -153,26 +177,38 @@ export default function GraphicsPage() {
     return set;
   }, [ctx.schema]);
 
-  const pictureExtras = (ctx.schema?.settings ?? []).filter(
-    (s) => s.page === "picture" && !covered.has(s.key)
-  );
-  const startExtras = (ctx.schema?.starts ?? []).filter((s) => !covered.has(s.key));
+  const unusedSettings = (ctx.schema?.settings ?? []).filter((s) => s.noReader);
 
-  const untested = (ctx.schema?.settings ?? []).filter((s) => s.page === "untested");
+  const pictureExtras = (ctx.schema?.settings ?? []).filter(
+    (s) => s.page === "picture" && !s.noReader && !covered.has(s.key)
+  );
+  const startExtras = (ctx.schema?.starts ?? []).filter(
+    (s) => !DEAD_START_KEYS.has(s.key) && !covered.has(s.key)
+  );
+
+  const untested = (ctx.schema?.settings ?? []).filter(
+    (s) => s.page === "untested" && !s.noReader
+  );
   const untestedForTab = untested.filter((s) => (s.untestedTab ?? 0) === untestedTab);
 
   const modifiedKeys = useMemo(() => {
     if (!ctx.schema || !ctx.snap) return new Set<string>();
     const out = new Set<string>();
     ctx.schema.settings.forEach((s) => {
-      if (ctx.isModified(s.key, ctx.settingDefault(s))) out.add(s.key);
+      if (s.noReader) return;
+      if (ctx.isModified(s.key, "default")) out.add(s.key);
     });
     ctx.schema.starts.forEach((s) => {
+      if (DEAD_START_KEYS.has(s.key)) return;
       if (ctx.isModified(s.key, s.defaultValue)) out.add(s.key);
     });
     ctx.schema.layerKeys.forEach((k) => {
-      const val = (ctx.snap?.layer[k] ?? "").trim().toLowerCase();
-      if (val && val !== "default" && val !== "off" && val !== "0") out.add(k);
+      const raw = (ctx.snap?.layer[k] ?? "").trim();
+      if (k === "keep_graphics_pipelines") {
+        if (raw === "on") out.add(k);
+      } else if (raw && raw.toLowerCase() !== "default" && raw.toLowerCase() !== "off" && raw !== "0") {
+        out.add(k);
+      }
     });
     return out;
   }, [ctx.schema, ctx.snap, ctx]);
@@ -200,7 +236,7 @@ export default function GraphicsPage() {
     const layerPatch: Record<string, string> = {};
     (c.settings ?? []).forEach((k) => {
       const s = settingByKey.get(k);
-      if (s) settingsPatch[k] = ctx.settingDefault(s);
+      if (s && !s.noReader) settingsPatch[k] = "default";
     });
     (c.starts ?? []).forEach((k) => {
       const s = startByKey.get(k);
@@ -275,7 +311,7 @@ export default function GraphicsPage() {
     if (!ctx.schema) return;
     const settingsPatch: Record<string, string> = {};
     ctx.schema.settings.forEach((s) => {
-      settingsPatch[s.key] = ctx.settingDefault(s);
+      if (!s.noReader) settingsPatch[s.key] = "default";
     });
     try {
       await ctx.patch({ settings: settingsPatch });
@@ -336,8 +372,8 @@ export default function GraphicsPage() {
       </nav>
 
       {/* Preset cards */}
-      <div id="cat-presets" className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 scroll-mt-14">
-        {PRESETS.map((p) => (
+      <div id="cat-presets" className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 scroll-mt-14">
+        {presets.map((p) => (
           <button
             key={p.id}
             type="button"
@@ -363,9 +399,11 @@ export default function GraphicsPage() {
       >
         <div className="tnum text-xl font-bold">{readout.label}</div>
         <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-          {upValue === "off" || upValue === ""
+          {upValue === "off"
             ? `Active scaler: title's own upscaler (scaling_mode ${ctx.currentValue("scaling_mode") ?? "default"})`
-            : `Active scaler: ${ctx.currentValue("upscaler")} · ${ctx.currentValue("upscaler_mode") ?? "default"}`}
+            : upValue === "" || upValue === "default"
+              ? `Active scaler: Default (layer automatic) · ${ctx.currentValue("upscaler_mode") ?? "Default (title automatic)"}`
+              : `Active scaler: ${ctx.currentValue("upscaler")} · ${ctx.currentValue("upscaler_mode") ?? "Default (title automatic)"}`}
         </p>
         {needsSdkNotice && (
           <p className="text-sm mt-2 flex items-center gap-2 flex-wrap" style={{ color: sdkMissing ? "var(--warn)" : "var(--ok)" }}>
@@ -410,12 +448,13 @@ export default function GraphicsPage() {
           >
             {(c.settings ?? []).map((k) => {
               const s = settingByKey.get(k);
-              if (!s) return null;
+              if (!s || s.noReader) return null;
               return <SettingControl key={k} setting={s} />;
             })}
             {(c.starts ?? []).map((k) => {
               const st = startByKey.get(k);
               if (!st) return null;
+              if (k === "stream_budget") return <StreamBudgetRow key={k} start={st} />;
               if (k === "panel_color") return <PanelColorRow key={k} startKey={k} />;
               return <StartControl key={k} start={st} />;
             })}
@@ -512,6 +551,27 @@ export default function GraphicsPage() {
                 No untested settings in this tab.
               </p>
             )}
+
+            {/* Developer opt-in: reveal the 5 dead UNUSED_BY_TITLE_KEYS */}
+            {unusedSettings.length > 0 && (
+              <div className="mt-4 pt-3 border-t" style={{ borderColor: "var(--border-strong)" }}>
+                <label className="flex items-center gap-2 text-xs cursor-pointer select-none" style={{ color: "var(--text-muted)" }}>
+                  <input
+                    type="checkbox"
+                    checked={showUnused}
+                    onChange={(e) => setShowUnused(e.target.checked)}
+                  />
+                  <span>Show unused engine fields ({unusedSettings.length} hidden — no active effect in title)</span>
+                </label>
+                {showUnused && (
+                  <div className="mt-2">
+                    {unusedSettings.map((s) => (
+                      <SettingControl key={s.key} setting={s} />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -519,10 +579,57 @@ export default function GraphicsPage() {
   );
 }
 
+function StreamBudgetRow({ start }: { start: StartDto }) {
+  const ctx = useLauncher();
+  const current = (ctx.snap?.menu["stream_budget"] ?? "").trim();
+  const rec = ctx.recommendedMap["stream_budget"];
+  const recDiffers = rec !== undefined && rec !== current;
+
+  return (
+    <RowShell
+      id="start-stream_budget"
+      label="Stream Budget"
+      labelTitle="menu_style.ini: stream_budget · CLI flag: --stream-budget (MiB)"
+      about="Texture/asset streaming pool cap in MiB. Auto leaves stream_budget unset (engine default); 3400 MiB is recommended on Intel Arc B580 12 GB to prevent shared PCIe RAM spill."
+      modified={current.length > 0}
+      highlight={ctx.highlightKey === "stream_budget"}
+    >
+      <span className="l-badge l-pill-start" title="Applied at launch">
+        Start
+      </span>
+      {recDiffers && (
+        <button
+          type="button"
+          className="l-badge"
+          style={{
+            color: "var(--accent-2)",
+            borderColor: "var(--accent)",
+            background: "transparent",
+            cursor: ctx.disabled ? "not-allowed" : "pointer",
+          }}
+          disabled={ctx.disabled}
+          onClick={() => void ctx.applyRecommendedKey("stream_budget")}
+          title={`Recommended: ${rec ? `${rec} MiB` : "Auto"} — click Apply`}
+        >
+          Recommended: {rec ? `${rec} MiB` : "Auto"} [Apply]
+        </button>
+      )}
+      <StreamBudgetControl
+        value={current}
+        disabled={ctx.disabled}
+        ariaLabel="Stream Budget (MiB)"
+        onCommit={(next) => void ctx.setStartValue(start, next)}
+        onError={(msg) => ctx.notify(msg)}
+      />
+    </RowShell>
+  );
+}
+
 function KeepGraphicsPipelinesRow() {
   const ctx = useLauncher();
-  const raw = (ctx.snap?.layer["keep_graphics_pipelines"] ?? "").trim().toLowerCase();
-  const isOn = raw === "on" || raw === "1" || raw === "true";
+  // M6: Engine reads [layer] keep_graphics_pipelines ONLY when exact "on".
+  const raw = (ctx.snap?.layer["keep_graphics_pipelines"] ?? "").trim();
+  const isOn = raw === "on";
   const envVal = ctx.activeEnv["LARP_KEEP_GRAPHICS_PIPELINES"];
 
   return (

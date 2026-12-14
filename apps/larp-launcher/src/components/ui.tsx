@@ -152,12 +152,16 @@ export function DiscreteSlider({
   disabled,
   ariaLabel,
   onChange,
+  isDefault,
+  onResetDefault,
 }: {
   stops: SliderStop[];
   value: string;
   disabled?: boolean;
   ariaLabel: string;
   onChange: (value: string) => void;
+  isDefault?: boolean;
+  onResetDefault?: () => void;
 }) {
   const exactIdx = stops.findIndex((s) => s.value === value);
   const currentIdx = exactIdx >= 0 ? exactIdx : 0;
@@ -181,7 +185,7 @@ export function DiscreteSlider({
   };
 
   return (
-    <div className="flex items-center gap-2.5">
+    <div className="flex items-center gap-2">
       <input
         type="range"
         className="w-[132px]"
@@ -226,6 +230,141 @@ export function DiscreteSlider({
       >
         {displayLabel}
       </span>
+      {onResetDefault && !isDefault && (
+        <button
+          type="button"
+          className="l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px]"
+          disabled={disabled}
+          title="Reset to default"
+          onClick={onResetDefault}
+        >
+          Default
+        </button>
+      )}
+    </div>
+  );
+}
+
+export const STREAM_BUDGET_PRESETS = [2048, 3072, 3400, 4096, 6144, 8192] as const;
+
+export function StreamBudgetControl({
+  value,
+  disabled,
+  autoLabel = "Auto",
+  ariaLabel = "Stream Budget (MiB)",
+  onCommit,
+  onError,
+}: {
+  value: string;
+  disabled?: boolean;
+  autoLabel?: string;
+  ariaLabel?: string;
+  onCommit: (next: string) => void;
+  onError?: (msg: string) => void;
+}) {
+  const normalized = value.trim();
+  const [draft, setDraft] = useState<string>(normalized);
+
+  useEffect(() => {
+    setDraft(normalized);
+  }, [normalized]);
+
+  const commitCustom = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed === "" || trimmed.toLowerCase() === "auto" || trimmed.toLowerCase() === "default") {
+      setDraft("");
+      if (normalized !== "") onCommit("");
+      return;
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      onError?.("Stream Budget must be blank (Auto) or a whole number in MiB (1–1048576).");
+      setDraft(normalized);
+      return;
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < 1 || n > 1048576) {
+      onError?.("Stream Budget must be between 1 and 1048576 MiB (use Auto to clear, never 0).");
+      setDraft(normalized);
+      return;
+    }
+    const clean = String(n);
+    setDraft(clean);
+    if (clean !== normalized) onCommit(clean);
+  };
+
+  return (
+    <div className="flex flex-col items-end gap-1.5">
+      <div className="flex items-center gap-1 flex-wrap justify-end">
+        <button
+          type="button"
+          className={`l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px] ${normalized === "" ? "l-btn-primary" : ""}`}
+          disabled={disabled}
+          aria-pressed={normalized === ""}
+          onClick={() => {
+            setDraft("");
+            if (normalized !== "") onCommit("");
+          }}
+        >
+          {autoLabel}
+        </button>
+        {STREAM_BUDGET_PRESETS.map((mib) => {
+          const s = String(mib);
+          const active = normalized === s;
+          return (
+            <button
+              key={mib}
+              type="button"
+              className={`l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px] tnum ${active ? "l-btn-primary" : ""}`}
+              disabled={disabled}
+              aria-pressed={active}
+              onClick={() => {
+                setDraft(s);
+                if (!active) onCommit(s);
+              }}
+            >
+              {mib}
+            </button>
+          );
+        })}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <input
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={1048576}
+          step={1}
+          className="l-input !py-1 !min-h-[28px] w-[132px] text-xs tnum"
+          value={draft}
+          placeholder="Custom MiB (Auto)"
+          disabled={disabled}
+          aria-label={ariaLabel}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              commitCustom(draft);
+            }
+          }}
+          onBlur={() => {
+            if (draft.trim() !== normalized) {
+              commitCustom(draft);
+            }
+          }}
+        />
+        <span className="text-[11px] tnum" style={{ color: "var(--text-faint)" }}>
+          MiB
+        </span>
+        {draft.trim() !== normalized && (
+          <button
+            type="button"
+            className="l-btn l-btn-primary !px-2 !py-0.5 !min-h-[26px] text-[11px]"
+            disabled={disabled}
+            onClick={() => commitCustom(draft)}
+          >
+            Apply
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -321,10 +460,8 @@ const START_ABOUT: Record<string, string> = {
   card_budget: "Override GPU video-memory budget reported to the title.",
   fg_backend: "Frame generation backend path used by DLSS/Streamline.",
   mfg_unlocker: "Enable multi-frame generation unlock on supported drivers.",
-  graphics_preset: "Quick preset toggle applied at startup.",
   display_mode: "Window presentation mode on launch.",
   stretch: "Stretch output to fill the display window.",
-  panel_shown: "Current F9 performance overlay preset (Off, Minimal, Horizontal Bar, Normal, or Dev).",
   perf_overlay: "Overlay preset at launch (Off, Minimal, Horizontal Bar, Normal, or Dev).",
   panel_corner: "Screen corner anchor for the performance overlay (also selects Top or Bottom edge for Horizontal Bar).",
   panel_scale: "Scale factor for the in-game overlay panel.",
@@ -427,12 +564,15 @@ function normalizeSliderSettingValue(setting: SettingDto, raw: string): string {
  *  range slider with live value readout (numeric scales), or select/text fallback. */
 export function SettingControl({ setting }: { setting: SettingDto }) {
   const ctx = useLauncher();
-  const current = ctx.currentValue(setting.key) ?? setting.defaultValue ?? "";
-  const def = ctx.settingDefault(setting);
-  const modified = ctx.isModified(setting.key, def);
+  const rawCurrent = ctx.currentValue(setting.key);
+  const current = rawCurrent && rawCurrent.trim() !== "" ? rawCurrent : "default";
+  const modified = ctx.isModified(setting.key, "default");
   const rec = ctx.recommendedMap[setting.key];
   const recDiffers = rec !== undefined && rec !== current;
   const hasChoices = setting.choices.length > 0;
+  const defaultDisplayLabel = setting.defaultValue
+    ? `Default (${setting.defaultValue})`
+    : "Default";
 
   const activeEnvVal =
     setting.env && setting.env.startsWith("LARP_") ? ctx.activeEnv[setting.env] : undefined;
@@ -447,13 +587,11 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
     ctx.hardware.vendor !== "unknown" &&
     ctx.hardware.vendor !== vendorLock.vendor;
 
+  // M10: Always expose a "default" stop on numeric/choice sliders so resetting writes wire value "default".
   const sliderStops = useMemo<SliderStop[] | null>(() => {
     if (!SLIDER_SETTING_KEYS.has(setting.key) || !hasChoices) return null;
     const base: SliderStop[] = [];
-    const defaultMapsToChoice =
-      setting.defaultValue !== null &&
-      normalizeSliderSettingValue(setting, setting.defaultValue) !== "default";
-    if (!defaultMapsToChoice && !setting.choices.some((c) => c.text === "default")) {
+    if (!setting.choices.some((c) => c.text === "default")) {
       base.push({ value: "default", label: "Default" });
     }
     for (const c of setting.choices) {
@@ -475,13 +613,24 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
   }, [sliderStops, hasChoices, setting.choices, setting.key]);
 
   const effectiveSliderVal = sliderStops ? normalizeSliderSettingValue(setting, current) : current;
+  const effectiveSegVal =
+    segOptions &&
+    current === "default" &&
+    setting.defaultValue &&
+    segOptions.some((o) => o.value === setting.defaultValue)
+      ? setting.defaultValue
+      : current;
 
   return (
     <RowShell
       id={`setting-${setting.key}`}
       label={setting.label || humanizeKey(setting.key)}
       labelTitle={labelTitle}
-      about={setting.about}
+      about={
+        setting.defaultValue
+          ? `${setting.about}${setting.about ? " " : ""}Default: ${setting.defaultValue}.`
+          : setting.about
+      }
       badge={
         vendorLock ? (
           <span
@@ -540,16 +689,31 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           value={effectiveSliderVal}
           disabled={ctx.disabled}
           ariaLabel={setting.label}
+          isDefault={effectiveSliderVal === "default"}
+          onResetDefault={() => void ctx.setSettingValue(setting, "default")}
           onChange={(v) => void ctx.setSettingValue(setting, v)}
         />
       ) : segOptions ? (
-        <SegmentedControl
-          options={segOptions}
-          value={current}
-          disabled={ctx.disabled}
-          ariaLabel={setting.label}
-          onChange={(v) => void ctx.setSettingValue(setting, v)}
-        />
+        <div className="flex items-center gap-1.5">
+          <SegmentedControl
+            options={segOptions}
+            value={effectiveSegVal}
+            disabled={ctx.disabled}
+            ariaLabel={setting.label}
+            onChange={(v) => void ctx.setSettingValue(setting, v)}
+          />
+          {modified && (
+            <button
+              type="button"
+              className="l-btn !px-2 !py-0.5 !min-h-[26px] text-[11px]"
+              disabled={ctx.disabled}
+              title={`Reset to ${defaultDisplayLabel}`}
+              onClick={() => void ctx.setSettingValue(setting, "default")}
+            >
+              Default
+            </button>
+          )}
+        </div>
       ) : hasChoices ? (
         <select
           className="l-select min-w-[170px]"
@@ -558,22 +722,26 @@ export function SettingControl({ setting }: { setting: SettingDto }) {
           aria-label={setting.label}
           onChange={(e) => void ctx.setSettingValue(setting, e.target.value)}
         >
+          {!setting.choices.some((c) => c.text === "default") && (
+            <option value="default">{defaultDisplayLabel}</option>
+          )}
           {setting.choices.map((c) => (
             <option key={`${setting.key}:${c.text}`} value={c.text}>
               {formatChoiceLabel(c.text)}
             </option>
           ))}
-          {current && !setting.choices.some((c) => c.text === current) && (
+          {current !== "default" && !setting.choices.some((c) => c.text === current) && (
             <option value={current}>{current}</option>
           )}
         </select>
       ) : (
         <input
           className="l-input min-w-[200px] tnum"
-          value={current}
+          value={current === "default" ? "" : current}
+          placeholder={defaultDisplayLabel}
           disabled={ctx.disabled}
           aria-label={setting.label}
-          onChange={(e) => void ctx.setSettingValue(setting, e.target.value)}
+          onChange={(e) => void ctx.setSettingValue(setting, e.target.value || "default")}
         />
       )}
     </RowShell>
@@ -668,6 +836,8 @@ export function StartControl({ start }: { start: StartDto }) {
           value={current}
           disabled={ctx.disabled}
           ariaLabel={humanizeKey(start.key)}
+          isDefault={current === start.defaultValue}
+          onResetDefault={() => void ctx.setStartValue(start, start.defaultValue)}
           onChange={(v) => void ctx.setStartValue(start, v)}
         />
       ) : segOptions ? (

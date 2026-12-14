@@ -70,6 +70,12 @@ const BINDINGS: BindingAction[] = [
   { key: "flight_gear", aliases: ["flightgear"], label: "Aircraft: landing gear (L3)", padButton: "Pilot LS", context: "aircraft", modernDef: "none", classicDef: "G" },
 ];
 
+const RESERVED_ENGINE_HOTKEYS: Record<string, string> = {
+  F7: "First-person camera toggle",
+  F9: "Performance overlay",
+  F10: "In-game settings menu",
+};
+
 const NUMERIC_SCALARS: { key: string; label: string; hint: string }[] = [
   { key: "ads_sensitivity", label: "ADS sensitivity", hint: "Aim-down-sights sensitivity multiplier (default 1.0)" },
   { key: "walk_scale", label: "Walk scale", hint: "Left-stick length while Walk is held (default 0.4)" },
@@ -223,6 +229,12 @@ export default function ControlsPage() {
     return conflicts;
   }, [ctx.snap, isClassic]);
 
+  const bindControlKey = (writeKey: string, value: string, actionLabel = "Bind") => {
+    void ctx
+      .patch({ controls: { [writeKey]: value, profile: "custom" } })
+      .catch((err) => ctx.notify(`${actionLabel} failed: ${errText(err)}`));
+  };
+
   useEffect(() => {
     if (!capturing) return;
     const targetBinding = BINDINGS.find((b) => b.key === capturing);
@@ -236,29 +248,34 @@ export default function ControlsPage() {
       if (!key) return;
       if (e.key === "Escape") return;
       if (e.key === "Backspace" || e.key === "Delete") {
-        void ctx.setControlValue(writeKey, "none").catch((err) =>
-          ctx.notify(`Clear binding failed: ${errText(err)}`)
-        );
+        bindControlKey(writeKey, "none", "Clear binding");
         return;
       }
       const name = codeToBinding(e);
       if (name) {
-        void ctx.setControlValue(writeKey, name).catch((err) =>
-          ctx.notify(`Bind failed: ${errText(err)}`)
-        );
+        const reserved = RESERVED_ENGINE_HOTKEYS[name.toUpperCase()];
+        if (reserved) {
+          ctx.notify(
+            `${name.toUpperCase()} is reserved by the engine (${reserved}) and cannot be bound.`
+          );
+          return;
+        }
+        bindControlKey(writeKey, name, "Bind");
       }
     };
     const onMouse = (e: MouseEvent) => {
       if (!captureRef.current) return;
+      // Allow clicking explicit quick-action buttons (Bind Esc / Bind Backspace) without capturing Mouse1.
+      if ((e.target as HTMLElement | null)?.closest?.("[data-capture-action]")) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       const key = captureRef.current;
       setCapturing(null);
       if (!key) return;
       if (e.button >= 0 && e.button <= 4) {
-        void ctx.setControlValue(writeKey, `Mouse${e.button + 1}`).catch((err) =>
-          ctx.notify(`Bind failed: ${errText(err)}`)
-        );
+        bindControlKey(writeKey, `Mouse${e.button + 1}`, "Bind");
       }
     };
     const t = window.setTimeout(() => {
@@ -292,7 +309,9 @@ export default function ControlsPage() {
             value={profile === "modern" || profile === "custom" ? profile : "classic"}
             disabled={ctx.disabled}
             ariaLabel="Input profile"
-            onChange={(v) => void ctx.setControlValue("profile", v)}
+            onChange={(v) =>
+              void ctx.applyControlsProfile(v as "classic" | "modern" | "custom")
+            }
           />
         </RowShell>
       </Card>
@@ -382,9 +401,40 @@ export default function ControlsPage() {
                           </div>
                         )}
                       </div>
-                      <div className="flex gap-2 flex-none">
+                      <div className="flex gap-1.5 flex-none items-center flex-wrap justify-end">
+                        {isCapturing && (
+                          <>
+                            <button
+                              type="button"
+                              data-capture-action="1"
+                              className="l-btn !px-2 !min-h-[28px] text-xs"
+                              disabled={ctx.disabled}
+                              title="Explicitly bind Escape key"
+                              onClick={() => {
+                                setCapturing(null);
+                                bindControlKey(writeKey, "ESC", "Bind");
+                              }}
+                            >
+                              Bind Esc
+                            </button>
+                            <button
+                              type="button"
+                              data-capture-action="1"
+                              className="l-btn !px-2 !min-h-[28px] text-xs"
+                              disabled={ctx.disabled}
+                              title="Explicitly bind Backspace key"
+                              onClick={() => {
+                                setCapturing(null);
+                                bindControlKey(writeKey, "BACKSPACE", "Bind");
+                              }}
+                            >
+                              Bind Backspace
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
+                          data-capture-action={isCapturing ? "1" : undefined}
                           className={`l-btn !min-w-[112px] tnum ${isCapturing ? "l-btn-primary" : ""}`}
                           disabled={ctx.disabled}
                           onClick={() => setCapturing(isCapturing ? null : b.key)}
@@ -400,10 +450,14 @@ export default function ControlsPage() {
                         </button>
                         <button
                           type="button"
+                          data-capture-action={isCapturing ? "1" : undefined}
                           className="l-btn !min-h-[28px]"
                           disabled={ctx.disabled}
                           title="Clear to none"
-                          onClick={() => void ctx.setControlValue(writeKey, "none")}
+                          onClick={() => {
+                            if (isCapturing) setCapturing(null);
+                            bindControlKey(writeKey, "none", "Clear binding");
+                          }}
                         >
                           Clear
                         </button>

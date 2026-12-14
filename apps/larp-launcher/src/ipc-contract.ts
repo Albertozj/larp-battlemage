@@ -155,6 +155,18 @@ export interface LocaleCatalogDto {
   messages: Record<string, string>;
 }
 
+export interface QualityPresetEntryDto {
+  key: string;
+  value: string;
+}
+
+export interface QualityPresetDto {
+  id: string;
+  labelKey: string;
+  aboutKey: string;
+  entries: QualityPresetEntryDto[];
+}
+
 export interface SchemaBundle {
   settings: SettingDto[];
   starts: StartDto[];
@@ -162,6 +174,7 @@ export interface SchemaBundle {
   layout: LayoutTabDto[];
   untestedTabs: string[];
   layerKeys: string[];
+  qualityPresets: QualityPresetDto[];
   locales: LocaleCatalogDto[];
 }
 
@@ -285,7 +298,7 @@ export interface SettingsPatch {
   controls?: Record<string, string>;
 }
 
-export type PresetId = "recommended" | "quality30" | "smoothFg" | "maxFps";
+export type PresetId = "recommended" | "low" | "medium" | "high" | "ultra";
 
 export interface PresetDiffRow {
   file: string;
@@ -533,6 +546,8 @@ export const ipc = {
   reloadAllSettings: () => invoke<AllSettingsSnapshot>("reload_all_settings"),
   saveSettingsPatch: (patch: SettingsPatch) =>
     invoke<AllSettingsSnapshot>("save_settings_patch", { patch }),
+  applyControlsProfile: (profile: "classic" | "modern" | "custom") =>
+    invoke<AllSettingsSnapshot>("apply_controls_profile", { profile }),
   presetPreview: (presetId: PresetId) =>
     invoke<PresetDiffRow[]>("preset_preview", { presetId }),
   applyPreset: (presetId: PresetId) =>

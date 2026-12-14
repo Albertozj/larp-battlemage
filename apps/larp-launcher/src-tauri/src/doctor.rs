@@ -1167,6 +1167,7 @@ pub struct TesterReportInput<'a> {
     pub launch: &'a crate::state::LaunchPrefs,
     pub telemetry: &'a crate::state::SessionTelemetry,
     pub cache: &'a CacheInfo,
+    pub xess_sr_installed: bool,
     pub xess_fg_installed: bool,
 }
 
@@ -1293,16 +1294,18 @@ fn fmt_size_bytes(bytes: u64) -> String {
 fn detect_active_preset_label(
     settings: &crate::settings_io::AllSettingsSnapshot,
     hw: &HardwareInfo,
+    xess_sr_installed: bool,
     xess_fg_installed: bool,
 ) -> &'static str {
     use crate::settings_io::{PresetId, preset_preview};
     for (id, label) in [
-        (PresetId::Recommended, "Recommended"),
-        (PresetId::Quality30, "Quality (30 FPS)"),
-        (PresetId::SmoothFg, "Smooth (Frame Gen)"),
-        (PresetId::MaxFps, "Max FPS"),
+        (PresetId::Recommended, "Recommended (This PC)"),
+        (PresetId::Low, "Low"),
+        (PresetId::Medium, "Medium"),
+        (PresetId::High, "High"),
+        (PresetId::Ultra, "Ultra"),
     ] {
-        let rows = preset_preview(id, settings, hw, xess_fg_installed);
+        let rows = preset_preview(id, settings, hw, xess_sr_installed, xess_fg_installed);
         if !rows.is_empty() && rows.iter().all(|r| r.current == r.target) {
             return label;
         }
@@ -1336,7 +1339,12 @@ pub fn build_tester_report(input: &TesterReportInput<'_>) -> String {
         None => "Not configured / not found".to_owned(),
     };
 
-    let preset_label = detect_active_preset_label(input.settings, hw, input.xess_fg_installed);
+    let preset_label = detect_active_preset_label(
+        input.settings,
+        hw,
+        input.xess_sr_installed,
+        input.xess_fg_installed,
+    );
 
     let console_val = input
         .launch
@@ -1962,13 +1970,14 @@ mod tests {
         };
 
         let md = build_tester_report(&TesterReportInput {
-            app_version: "0.1.0",
+            app_version: "0.3.0",
             larp_exe: Some(&fake_larp),
             doctor: &doctor,
             settings: &settings,
             launch: &launch,
             telemetry: &telemetry,
             cache: &cache,
+            xess_sr_installed: true,
             xess_fg_installed: true,
         });
 

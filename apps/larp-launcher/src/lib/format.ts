@@ -53,7 +53,6 @@ const KEY_LABELS: Record<string, string> = {
   haptics_gain: "Haptics Gain (dB)",
   advisor: "In-Game Advisor",
   perf_overlay: "Performance Overlay",
-  panel_shown: "Overlay Panel",
   panel_corner: "Panel Corner",
   panel_scale: "Panel Scale",
   panel_opacity: "Panel Opacity",
@@ -66,7 +65,6 @@ const KEY_LABELS: Record<string, string> = {
   stretch: "Stretch to Window",
   stream_budget: "Stream Budget",
   card_budget: "Card Budget",
-  graphics_preset: "Graphics Preset",
   vehicle_auto_center: "Vehicle Auto-Center",
   controls: "Input Mode",
   prompts: "Button Prompts",
@@ -97,9 +95,9 @@ export function round16(v: number): number {
 export interface ResReadout {
   outW: number;
   outH: number;
-  renderW: number;
-  renderH: number;
-  percent: number; // linear scale percent, e.g. 59
+  renderW: number | null;
+  renderH: number | null;
+  percent: number | null; // linear scale percent, e.g. 59, or null when automatic
   label: string;
 }
 
@@ -109,7 +107,8 @@ export interface ResReadout {
  * Series X 3840x2160. Render: upscaler mode factor (Native 1, Ultra Quality
  * 0.77, Quality 2/3, Balanced 0.58, Performance 0.5, Ultra Performance 1/3,
  * each side rounded to a multiple of 16); with the title's own upscaler
- * (`off`) the `scaling_mode` fraction is used.
+ * (`off`) the `scaling_mode` fraction is used. When render scale / mode is
+ * unset or `default`, displays `Default (title automatic)` (M8).
  */
 export function computeResReadout(opts: {
   resolution: string | undefined;
@@ -143,13 +142,29 @@ export function computeResReadout(opts: {
     performance: 0.5,
     "ultra performance": 1 / 3,
   };
-  let factor = 1;
-  const upscaler = (opts.upscaler ?? "off").toLowerCase();
-  if (upscaler === "off" || upscaler === "") {
-    const sm = (opts.scalingMode ?? "").match(/(\d+)\s*\/\s*(\d+)/);
-    factor = sm ? parseInt(sm[1], 10) / Math.max(1, parseInt(sm[2], 10)) : 1;
-  } else {
-    factor = modeFactors[(opts.upscalerMode ?? "").toLowerCase()] ?? 1;
+  let factor: number | null = null;
+  const upscaler = (opts.upscaler ?? "").trim().toLowerCase();
+  const upscalerMode = (opts.upscalerMode ?? "").trim().toLowerCase();
+  const scalingMode = (opts.scalingMode ?? "").trim().toLowerCase();
+
+  if (upscaler === "off") {
+    const sm = scalingMode.match(/(\d+)\s*\/\s*(\d+)/);
+    if (sm) {
+      factor = parseInt(sm[1], 10) / Math.max(1, parseInt(sm[2], 10));
+    }
+  } else if (upscalerMode && upscalerMode !== "default" && modeFactors[upscalerMode] !== undefined) {
+    factor = modeFactors[upscalerMode];
+  }
+
+  if (factor === null) {
+    return {
+      outW,
+      outH,
+      renderW: null,
+      renderH: null,
+      percent: null,
+      label: `Output ${outW} × ${outH} → Default (title automatic)`,
+    };
   }
 
   const renderW = round16(outW * factor);

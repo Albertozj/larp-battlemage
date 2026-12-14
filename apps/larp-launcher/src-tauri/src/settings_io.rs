@@ -1,5 +1,5 @@
 //! 3-file comment-preserving atomic INI engine (`settings.ini`, `menu_style.ini`, `controls.ini`),
-//! D4 live-process write lock (`CreateToolhelp32Snapshot`), and 4 honest FPS presets.
+//! D4 live-process write lock (`CreateToolhelp32Snapshot`), and shared AAA presets.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -139,6 +139,166 @@ fn inline_comment(line: &str) -> Option<&str> {
     Some(value[at..].trim_end())
 }
 
+/// Parses a `controls.ini` line matching `crates/larp-hle/src/modules/gameinput/mouse.rs::parse_ini_text`:
+/// strips inline `;` / `#` comments unconditionally and splits on `=`.
+fn parse_controls_entry(line: &str) -> Option<(&str, &str)> {
+    let code = line.split([';', '#']).next().unwrap_or("").trim();
+    if code.is_empty() || code.starts_with('[') {
+        return None;
+    }
+    let (key, val) = code.split_once('=')?;
+    let key = key.trim().trim_start_matches('\u{FEFF}');
+    let val = val.trim();
+    if key.is_empty() || val.is_empty() {
+        return None;
+    }
+    Some((key, val))
+}
+
+fn inline_comment_plain(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once('=')?;
+    let at = rest.find([';', '#'])?;
+    Some(rest[at..].trim_end())
+}
+
+/// Classic PC layout table matching `crates/larp-hle/src/modules/gameinput/mouse.rs::CLASSIC_PRESET` 1:1.
+pub const CLASSIC_CONTROLS_PRESET: &[(&str, &str)] = &[
+    ("move_up", "W"),
+    ("move_down", "S"),
+    ("move_left", "A"),
+    ("move_right", "D"),
+    ("walk", "G"),
+    ("sprint", "SPACE"),
+    ("jump", "B"),
+    ("crouch", "SHIFT"),
+    ("reload", "CTRL"),
+    ("enter_vehicle", "F, E"),
+    ("interact", "none"),
+    ("weapon_wheel", "TAB"),
+    ("cover", "Q, MOUSE3"),
+    ("look_behind", "C"),
+    ("focus", "CAPSLOCK"),
+    ("confirm", "ENTER"),
+    ("cancel", "BACKSPACE"),
+    ("view", "V, M"),
+    ("menu", "ESC"),
+    ("pause", "P"),
+    ("map", "none"),
+    ("dpad_up", "UP, T"),
+    ("dpad_down", "DOWN"),
+    ("dpad_left", "LEFT"),
+    ("dpad_right", "RIGHT"),
+    ("aim_key", "Z"),
+    ("shoot_key", "X"),
+    ("handbrake", "SPACE"),
+    ("right_stick_mouse", "ALT"),
+    ("horn", "G"),
+    ("radio_wheel", "Q"),
+    ("headlights", "H"),
+    ("left_stick_drag", "MOUSE4"),
+    ("right_stick_drag", "R, MOUSE5"),
+    ("flight_throttle_up", "W, NUMADD"),
+    ("flight_throttle_down", "S, NUMSUBTRACT"),
+    ("flight_yaw_left", "A, NUM7"),
+    ("flight_yaw_right", "D, NUM9"),
+    ("flight_pitch_down", "NUM8, I"),
+    ("flight_pitch_up", "NUM5, K"),
+    ("flight_roll_left", "NUM4, J"),
+    ("flight_roll_right", "NUM6, L"),
+    ("flight_fire", "SPACE, NUM0"),
+    ("flight_gear", "G"),
+];
+
+/// Every `controls.ini` binding key and alias matching
+/// `crates/larp-hle/src/modules/gameinput/mouse.rs::binding_key_names()` 1:1.
+pub const CONTROLS_BINDING_KEY_NAMES: &[&str] = &[
+    "move_up",
+    "moveup",
+    "move_down",
+    "movedown",
+    "move_left",
+    "moveleft",
+    "move_right",
+    "moveright",
+    "sprint",
+    "a",
+    "jump",
+    "x",
+    "reload",
+    "b",
+    "enter_vehicle",
+    "y",
+    "interact",
+    "weapon_wheel",
+    "lb",
+    "cover",
+    "rb",
+    "crouch",
+    "ls",
+    "look_behind",
+    "rs",
+    "focus",
+    "menu",
+    "start",
+    "view",
+    "back",
+    "select",
+    "dpad_up",
+    "dpadup",
+    "dpad_down",
+    "dpaddown",
+    "dpad_left",
+    "dpadleft",
+    "dpad_right",
+    "dpadright",
+    "shoot_key",
+    "rt",
+    "aim_key",
+    "lt",
+    "handbrake",
+    "right_stick_mouse",
+    "rightstickmouse",
+    "right_stick_up",
+    "rightstickup",
+    "right_stick_down",
+    "rightstickdown",
+    "right_stick_left",
+    "rightstickleft",
+    "right_stick_right",
+    "rightstickright",
+    "walk",
+    "horn",
+    "radio_wheel",
+    "headlights",
+    "left_stick_drag",
+    "right_stick_drag",
+    "flight_throttle_up",
+    "flightthrottleup",
+    "flight_throttle_down",
+    "flightthrottledown",
+    "flight_yaw_left",
+    "flightyawleft",
+    "flight_yaw_right",
+    "flightyawright",
+    "flight_pitch_down",
+    "flightpitchdown",
+    "flight_pitch_up",
+    "flightpitchup",
+    "flight_roll_left",
+    "flightrollleft",
+    "flight_roll_right",
+    "flightrollright",
+    "flight_fire",
+    "flightfire",
+    "flight_gear",
+    "flightgear",
+    "melee",
+    "confirm",
+    "cancel",
+    "pause",
+    "map",
+];
+
 /// Comment-preserving INI document for `settings.ini` and `controls.ini`.
 #[derive(Debug, Clone)]
 pub struct IniDocument {
@@ -179,6 +339,44 @@ impl IniDocument {
             }
         }
         map
+    }
+
+    /// Parses `controls.ini` lines matching `mouse.rs::parse_ini_text` (inline `;`/`#` comment
+    /// stripping and ASCII-lowercased keys).
+    pub fn to_controls_map(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for l in &self.lines {
+            if let Some((k, v)) = parse_controls_entry(l) {
+                map.insert(k.to_ascii_lowercase(), v.to_owned());
+            }
+        }
+        map
+    }
+
+    /// Case-insensitive upsert for `controls.ini` preserving trailing inline comments.
+    pub fn set_controls(&mut self, key: &str, value: &str) {
+        let canonical = key.to_ascii_lowercase();
+        let line = format!("{canonical} = {value}");
+        if let Some(i) = self
+            .lines
+            .iter()
+            .rposition(|l| parse_controls_entry(l).is_some_and(|(k, _)| k.eq_ignore_ascii_case(&canonical)))
+        {
+            self.lines[i] = match inline_comment_plain(&self.lines[i]) {
+                Some(comment) => format!("{line} {comment}"),
+                None => line,
+            };
+            return;
+        }
+        self.lines.push(line);
+    }
+
+    /// Case-insensitive removal of all `controls.ini` lines matching any key in `keys`.
+    pub fn remove_controls_keys(&mut self, keys: &[&str]) {
+        self.lines.retain(|l| {
+            !parse_controls_entry(l)
+                .is_some_and(|(k, _)| keys.iter().any(|target| k.eq_ignore_ascii_case(target)))
+        });
     }
 
     /// Replaces the key's last line preserving inline comments, or inserts under `[section]`
@@ -348,10 +546,123 @@ pub fn load_all_settings(
             .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
         let text = decode_ini_bytes(&bytes);
         let doc = IniDocument::parse_plain(&text);
-        snap.controls = doc.to_map();
+        snap.controls = doc.to_controls_map();
     }
 
     Ok(snap)
+}
+
+/// Replaces any corrupt/display-label values already written to `settings.ini`
+/// for known `SETTINGS` keys with `"default"` so `play.log` emits 0 invalid-setting warnings.
+pub fn scrub_invalid_settings_doc(doc: &mut IniDocument) -> Vec<String> {
+    let mut scrubbed = Vec::new();
+    for (k, v) in doc.to_map() {
+        if LAYER_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        let canonical = schema::renamed_key(&k).unwrap_or(k.as_str());
+        if schema::find_setting(canonical).is_none() {
+            continue;
+        }
+        if schema::validate_setting_value(canonical, &v).is_err() {
+            let sec = section_for_settings_key(canonical);
+            doc.set(canonical, "default", Some(sec));
+            scrubbed.push(canonical.to_owned());
+        }
+    }
+    scrubbed
+}
+
+/// Scrubs any legacy corrupt display-label values in `settings.ini` on disk to `"default"`.
+pub fn scrub_settings_ini(settings_path: &Path, larp_running: bool) -> Result<Vec<String>, String> {
+    if !settings_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(settings_path)
+        .map_err(|e| format!("Failed reading {}: {e}", settings_path.display()))?;
+    let mut doc = IniDocument::parse_settings(&decode_ini_bytes(&bytes));
+    let scrubbed = scrub_invalid_settings_doc(&mut doc);
+    if !scrubbed.is_empty() {
+        ensure_write_unlocked(larp_running)?;
+        atomic_write(settings_path, doc.to_text().as_bytes())?;
+    }
+    Ok(scrubbed)
+}
+
+/// Validates a custom `stream_budget` MiB value (`1..=1_048_576` MiB, or blank/`0`/`auto`/`default` -> `None`).
+pub fn validate_stream_budget(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return Ok(None);
+    }
+    let parsed = trimmed.parse::<u64>().map_err(|_| {
+        format!(
+            "Invalid stream_budget '{trimmed}': enter Auto/blank or a whole number between 1 and 1048576 MiB."
+        )
+    })?;
+    if !(1..=1_048_576).contains(&parsed) {
+        return Err(format!(
+            "Invalid stream_budget '{trimmed}': must be between 1 and 1048576 MiB (or blank for Auto)."
+        ));
+    }
+    Ok(Some(parsed.to_string()))
+}
+
+/// Applies `profile` (`classic`, `modern`, `custom`) to a `controls.ini` document identically to
+/// `crates/larp-hle/src/modules/gameinput/mouse.rs::apply_profile_to`:
+/// - `classic`: strips all binding keys, writes `CLASSIC_CONTROLS_PRESET`, sets `profile = classic`
+/// - `modern`: strips all binding keys (built-in Modern defaults), sets `profile = modern`
+/// - `custom`: updates only `profile = custom`
+/// Non-binding scalars (`sensitivity`, `invert_y`, `enabled`, etc.) are always preserved.
+pub fn apply_controls_profile_to_doc(
+    doc: &mut IniDocument,
+    profile: &str,
+) -> Result<&'static str, String> {
+    let p = profile.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "classic" => {
+            doc.remove_controls_keys(CONTROLS_BINDING_KEY_NAMES);
+            for &(k, v) in CLASSIC_CONTROLS_PRESET {
+                doc.set_controls(k, v);
+            }
+            doc.set_controls("profile", "classic");
+            Ok("classic")
+        }
+        "modern" => {
+            doc.remove_controls_keys(CONTROLS_BINDING_KEY_NAMES);
+            doc.set_controls("profile", "modern");
+            Ok("modern")
+        }
+        "custom" => {
+            doc.set_controls("profile", "custom");
+            Ok("custom")
+        }
+        other => Err(format!(
+            "Unknown controls profile '{other}' (expected 'classic', 'modern', or 'custom')."
+        )),
+    }
+}
+
+/// Switches `controls.ini` to `classic`, `modern`, or `custom` atomically.
+pub fn apply_controls_profile(
+    controls_path: &Path,
+    profile: &str,
+    larp_running: bool,
+) -> Result<(), String> {
+    ensure_write_unlocked(larp_running)?;
+    let mut doc = if controls_path.is_file() {
+        let bytes = fs::read(controls_path)
+            .map_err(|e| format!("Failed reading {}: {e}", controls_path.display()))?;
+        IniDocument::parse_plain(&decode_ini_bytes(&bytes))
+    } else {
+        IniDocument::parse_plain("")
+    };
+    apply_controls_profile_to_doc(&mut doc, profile)?;
+    atomic_write(controls_path, doc.to_text().as_bytes())
 }
 
 pub fn save_settings_patch(
@@ -374,20 +685,34 @@ pub fn save_settings_patch(
         } else {
             IniDocument::parse_settings("")
         };
+        // Auto-scrub any legacy corrupt display-label values already on disk (M1).
+        let _ = scrub_invalid_settings_doc(&mut doc);
+
         for (k, v) in &patch.settings {
             let canonical = schema::renamed_key(k).unwrap_or(k.as_str());
+            let validated = schema::validate_setting_value(canonical, v)?;
             let sec = section_for_settings_key(canonical);
-            let val = if v.trim().is_empty() { "default" } else { v.trim() };
-            doc.set(canonical, val, Some(sec));
+            doc.set(canonical, &validated, Some(sec));
         }
         for (k, v) in &patch.layer {
             if !LAYER_KEYS.contains(&k.as_str()) {
                 return Err(format!("Unknown [layer] key '{k}'."));
             }
-            if v.trim().is_empty() {
+            let trimmed = v.trim();
+            if k == "keep_graphics_pipelines" {
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                    doc.remove(k);
+                } else if trimmed == "on" {
+                    doc.set(k, "on", Some("layer"));
+                } else {
+                    return Err(format!(
+                        "Invalid value '{trimmed}' for [layer] keep_graphics_pipelines (engine only accepts exact 'on' or empty/removed)."
+                    ));
+                }
+            } else if trimmed.is_empty() {
                 doc.remove(k);
             } else {
-                doc.set(k, v.trim(), Some("layer"));
+                doc.set(k, trimmed, Some("layer"));
             }
         }
         atomic_write(path, doc.to_text().as_bytes())?;
@@ -406,8 +731,17 @@ pub fn save_settings_patch(
         };
         for (k, v) in &patch.menu {
             let trimmed = v.trim();
-            if trimmed.is_empty() || (k == "stream_budget" && (trimmed == "0" || trimmed == "default"))
-                || (k == "card_budget" && (trimmed == "0" || trimmed == "default"))
+            if k == "stream_budget" {
+                match validate_stream_budget(trimmed)? {
+                    Some(mib) => {
+                        map.insert(k.clone(), mib);
+                    }
+                    None => {
+                        map.remove(k);
+                    }
+                }
+            } else if trimmed.is_empty()
+                || (k == "card_budget" && (trimmed == "0" || trimmed.eq_ignore_ascii_case("default")))
             {
                 map.remove(k);
             } else {
@@ -428,11 +762,27 @@ pub fn save_settings_patch(
         } else {
             IniDocument::parse_plain("")
         };
+        // If switching to classic/modern profile, rewrite bindings 1:1 with mouse.rs first (M3).
+        let profile_req = patch
+            .controls
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("profile"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase());
+        if let Some(ref prof) = profile_req
+            && (prof == "classic" || prof == "modern")
+        {
+            apply_controls_profile_to_doc(&mut doc, prof)?;
+        }
         for (k, v) in &patch.controls {
+            if k.eq_ignore_ascii_case("profile")
+                && matches!(profile_req.as_deref(), Some("classic") | Some("modern"))
+            {
+                continue;
+            }
             if v.trim().is_empty() {
-                doc.remove(k);
+                doc.remove_controls_keys(&[k.as_str()]);
             } else {
-                doc.set(k, v.trim(), None);
+                doc.set_controls(k, v.trim());
             }
         }
         atomic_write(path, doc.to_text().as_bytes())?;
@@ -470,29 +820,35 @@ pub fn import_settings_ini(
     let mut warnings = Vec::new();
     for (k, v) in parsed.to_map() {
         if LAYER_KEYS.contains(&k.as_str()) {
-            patch.layer.insert(k, v);
+            let trimmed = v.trim();
+            if k == "keep_graphics_pipelines" {
+                if trimmed == "on" {
+                    patch.layer.insert(k, "on".to_owned());
+                } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                    patch.layer.insert(k, String::new());
+                } else {
+                    warnings.push(format!(
+                        "Ignored invalid [layer] keep_graphics_pipelines value '{trimmed}' (engine only accepts exact 'on')."
+                    ));
+                }
+            } else {
+                patch.layer.insert(k, v);
+            }
             continue;
         }
-        let Some(def) = schema::find_setting(&k) else {
+        let canonical = schema::renamed_key(&k).unwrap_or(k.as_str());
+        if schema::find_setting(canonical).is_none() {
             warnings.push(format!("Ignored unknown setting key '{k}'."));
             continue;
-        };
-        let valid_value = v.eq_ignore_ascii_case("default")
-            || def.choices.iter().any(|c| c.text.eq_ignore_ascii_case(&v));
-        if !valid_value {
-            warnings.push(format!("Ignored invalid value '{v}' for '{k}'."));
-            continue;
         }
-        let normalized = if v.eq_ignore_ascii_case("default") {
-            "default".to_owned()
-        } else {
-            def.choices
-                .iter()
-                .find(|c| c.text.eq_ignore_ascii_case(&v))
-                .map(|c| c.text.to_owned())
-                .unwrap_or(v)
-        };
-        patch.settings.insert(k, normalized);
+        match schema::validate_setting_value(canonical, &v) {
+            Ok(normalized) => {
+                patch.settings.insert(canonical.to_owned(), normalized);
+            }
+            Err(_) => {
+                warnings.push(format!("Ignored invalid value '{v}' for '{canonical}'."));
+            }
+        }
     }
 
     if patch.settings.is_empty() && patch.layer.is_empty() {
@@ -507,9 +863,10 @@ pub fn import_settings_ini(
 #[serde(rename_all = "camelCase")]
 pub enum PresetId {
     Recommended,
-    Quality30,
-    SmoothFg,
-    MaxFps,
+    Low,
+    Medium,
+    High,
+    Ultra,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,9 +879,15 @@ pub struct PresetDiffRow {
     pub when: String,
 }
 
-fn vendor_upscaler(vendor: GpuVendor) -> &'static str {
+fn vendor_upscaler(vendor: GpuVendor, xess_sr_installed: bool) -> &'static str {
     match vendor {
-        GpuVendor::Intel => "xess",
+        GpuVendor::Intel => {
+            if xess_sr_installed {
+                "xess"
+            } else {
+                "fsr"
+            }
+        }
         GpuVendor::Nvidia => "dlss",
         GpuVendor::Amd | GpuVendor::Unknown => "fsr",
     }
@@ -569,6 +932,31 @@ fn safe_texture_detail(hw: &HardwareInfo) -> &'static str {
     }
 }
 
+fn texture_drop_rank(v: &str) -> u8 {
+    match v {
+        "2 levels down" => 2,
+        "1 level down" => 1,
+        _ => 0,
+    }
+}
+
+/// Ensures `texture_detail` is never less safe (higher quality / lower drop) than `hw_ceiling`.
+fn clamp_texture_detail<'a>(tier_val: &'a str, hw_ceiling: &'a str) -> &'a str {
+    if texture_drop_rank(hw_ceiling) > texture_drop_rank(tier_val) {
+        hw_ceiling
+    } else {
+        tier_val
+    }
+}
+
+fn apply_shared_quality_tier(patch: &mut SettingsPatch, tier_id: &str) {
+    if let Some(preset) = schema::find_quality_preset(tier_id) {
+        for &(k, v) in preset.entries {
+            patch.settings.insert(k.to_owned(), v.to_owned());
+        }
+    }
+}
+
 fn when_label_for(file: &str, key: &str) -> String {
     if file == "menu_style.ini" {
         return "start".to_owned();
@@ -581,105 +969,89 @@ fn when_label_for(file: &str, key: &str) -> String {
     }
 }
 
-/// Computes the exact target patch for one of the 4 honest, zero-downgrade FPS presets.
-/// Never writes `FAST_FP`, `AimVignette=off`, or any B580 trap.
+/// Computes the exact target patch for one of the 5 shared AAA presets
+/// (`Recommended`, `Low`, `Medium`, `High`, `Ultra`) backed by `raw::QUALITY_PRESETS`.
+/// Never sets `frame_rate = "30"`, never writes `UNUSED_BY_TITLE_KEYS`, and respects
+/// hardware ceilings (`safe_texture_detail`, `libxess.dll` SR gate, XeSS-FG gate, AMD Anti-Lag 2 off).
 pub fn compute_preset_patch(
     id: PresetId,
     hw: &HardwareInfo,
+    xess_sr_installed: bool,
     xess_fg_installed: bool,
 ) -> SettingsPatch {
     let mut patch = SettingsPatch::default();
-    let upscaler = vendor_upscaler(hw.vendor);
+    let upscaler = vendor_upscaler(hw.vendor, xess_sr_installed);
     let tier = vram_tier(hw);
-    let low_vram = !matches!(tier, VramTier::High);
     let tex_detail = safe_texture_detail(hw);
-
-    let fg_choice = || -> (&'static str, &'static str) {
-        match hw.vendor {
-            GpuVendor::Intel => {
-                if xess_fg_installed {
-                    ("xess", "2x")
-                } else {
-                    ("xess", "off")
-                }
-            }
-            GpuVendor::Nvidia => ("dlss", "2x"),
-            GpuVendor::Amd => ("fsr", "2x"),
-            GpuVendor::Unknown => ("mvfg", "2x"),
-        }
-    };
 
     match id {
         PresetId::Recommended => {
             if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 10_000 {
-                // Intel Arc B580 12 GB recommended profile
+                // Intel Arc >= 10 GiB (B580 12 GB): shared Medium base + 3400 MiB stream budget
+                // (prevents shared PCIe RAM spill) + XeSS gated on actual DLL presence.
+                apply_shared_quality_tier(&mut patch, "medium");
                 patch.menu.insert("console".into(), "series-s".into());
-                patch.menu.insert("stream_budget".into(), String::new()); // auto
-                patch.settings.insert("upscaler".into(), "xess".into());
+                patch.menu.insert("stream_budget".into(), "3400".into());
+                patch.settings.insert("texture_detail".into(), tex_detail.into());
+                patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
-                patch.settings.insert("frame_generator".into(), "xess".into());
+                patch.settings.insert(
+                    "frame_generator".into(),
+                    if xess_fg_installed { "xess" } else { "default" }.into(),
+                );
                 patch.settings.insert(
                     "frame_generation".into(),
                     if xess_fg_installed { "2x" } else { "off" }.into(),
                 );
-                patch.settings.insert("texture_detail".into(), tex_detail.into());
-            } else if low_vram {
-                // 6 GB (`<= 6656` -> 2 levels down), 8 GB (`6657..=9216`), or unknown VRAM (`0`, fail-closed -> 1 level down).
-                // Leave `stream_budget` empty (Auto) so `pager.rs`'s safe 1/3 formula applies without oversubscription.
+            } else if tier == VramTier::Vram6Gb {
+                // 6 GB (`<= 6656` MiB): shared Low base + 2 levels down + FG off.
+                apply_shared_quality_tier(&mut patch, "low");
                 patch.menu.insert("console".into(), "series-s".into());
                 patch.menu.insert("stream_budget".into(), String::new());
-                patch.settings.insert("texture_detail".into(), tex_detail.into());
+                patch.settings.insert("texture_detail".into(), "2 levels down".into());
+                patch.settings.insert("upscaler".into(), upscaler.into());
+                patch.settings.insert("upscaler_mode".into(), "balanced".into());
+                patch.settings.insert("frame_generation".into(), "off".into());
+            } else if tier == VramTier::Vram8GbOrUnknown {
+                // 8 GB (`6657..=9216` MiB) or unknown (`0` MiB fail-closed): shared Medium base + 1 level down + FG off.
+                apply_shared_quality_tier(&mut patch, "medium");
+                patch.menu.insert("console".into(), "series-s".into());
+                patch.menu.insert("stream_budget".into(), String::new());
+                patch.settings.insert("texture_detail".into(), "1 level down".into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
                 patch.settings.insert("frame_generation".into(), "off".into());
             } else {
-                patch.menu.insert(
-                    "console".into(),
-                    if hw.vram_mb >= 15_000 {
-                        "series-x"
-                    } else {
-                        "series-s"
-                    }
-                    .into(),
-                );
+                // > 9216 MiB non-Intel: >= 15 GiB -> High + Series X + quality; else Medium + Series S + quality.
+                if hw.vram_mb >= 15_000 {
+                    apply_shared_quality_tier(&mut patch, "high");
+                    patch.menu.insert("console".into(), "series-x".into());
+                } else {
+                    apply_shared_quality_tier(&mut patch, "medium");
+                    patch.menu.insert("console".into(), "series-s".into());
+                }
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "quality".into());
                 patch.settings.insert("texture_detail".into(), tex_detail.into());
             }
         }
-        PresetId::Quality30 => {
-            patch.menu.insert(
-                "console".into(),
-                if low_vram { "series-s" } else { "series-x" }.into(),
-            );
-            patch.menu.insert("stream_budget".into(), String::new());
-            patch.settings.insert("upscaler".into(), upscaler.into());
-            patch.settings.insert("upscaler_mode".into(), "quality".into());
-            patch.settings.insert("frame_rate".into(), "30".into());
-            patch.settings.insert("frame_generation".into(), "off".into());
-            patch.settings.insert("texture_detail".into(), tex_detail.into());
-        }
-        PresetId::SmoothFg => {
-            let (fg_gen, fg) = fg_choice();
-            patch.menu.insert("console".into(), "series-s".into());
-            patch.menu.insert("stream_budget".into(), String::new());
-            patch.settings.insert("upscaler".into(), upscaler.into());
-            patch.settings.insert("upscaler_mode".into(), "balanced".into());
-            patch.settings.insert("frame_generator".into(), fg_gen.into());
-            patch.settings.insert("frame_generation".into(), fg.into());
-            patch.settings.insert("texture_detail".into(), tex_detail.into());
-        }
-        PresetId::MaxFps => {
-            let (fg_gen, fg) = fg_choice();
-            patch.menu.insert("console".into(), "series-s".into());
-            patch.menu.insert("stream_budget".into(), String::new());
-            patch.settings.insert("upscaler".into(), upscaler.into());
-            patch.settings.insert("upscaler_mode".into(), "performance".into());
-            patch.settings.insert("frame_rate".into(), "60".into());
-            patch.settings.insert("frame_generator".into(), fg_gen.into());
-            patch.settings.insert("frame_generation".into(), fg.into());
-            patch.settings.insert("texture_detail".into(), tex_detail.into());
+        PresetId::Low | PresetId::Medium | PresetId::High | PresetId::Ultra => {
+            let tier_id = match id {
+                PresetId::Low => "low",
+                PresetId::Medium => "medium",
+                PresetId::High => "high",
+                PresetId::Ultra => "ultra",
+                PresetId::Recommended => unreachable!(),
+            };
+            apply_shared_quality_tier(&mut patch, tier_id);
+            let tier_tex = patch
+                .settings
+                .get("texture_detail")
+                .map(String::as_str)
+                .unwrap_or("full");
+            let safe_tex = clamp_texture_detail(tier_tex, tex_detail).to_owned();
+            patch.settings.insert("texture_detail".into(), safe_tex);
         }
     }
 
@@ -695,9 +1067,10 @@ pub fn preset_preview(
     id: PresetId,
     current: &AllSettingsSnapshot,
     hw: &HardwareInfo,
+    xess_sr_installed: bool,
     xess_fg_installed: bool,
 ) -> Vec<PresetDiffRow> {
-    let patch = compute_preset_patch(id, hw, xess_fg_installed);
+    let patch = compute_preset_patch(id, hw, xess_sr_installed, xess_fg_installed);
     let mut rows = Vec::new();
 
     for (key, target) in &patch.menu {
@@ -861,40 +1234,47 @@ mod tests {
     #[test]
     fn preset_preview_matches_b580_8gb_and_amd_rules() {
         let cur = AllSettingsSnapshot::default();
-
-        // B580 12 GB with XeSS-FG installed
-        let b580 = mock_hw(GpuVendor::Intel, 12288);
-        let diff_fg = preset_preview(PresetId::Recommended, &cur, &b580, true);
         fn get<'a>(rows: &'a [PresetDiffRow], k: &str) -> Option<&'a str> {
             rows.iter()
                 .find(|r| r.key == k)
                 .map(|r| r.target.as_str())
         }
+
+        // B580 12 GB with XeSS SR + XeSS-FG installed
+        let b580 = mock_hw(GpuVendor::Intel, 12288);
+        let diff_fg = preset_preview(PresetId::Recommended, &cur, &b580, true, true);
         assert_eq!(get(&diff_fg, "console"), Some("series-s"));
+        assert_eq!(get(&diff_fg, "stream_budget"), Some("3400"));
         assert_eq!(get(&diff_fg, "upscaler"), Some("xess"));
         assert_eq!(get(&diff_fg, "upscaler_mode"), Some("balanced"));
         assert_eq!(get(&diff_fg, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_fg, "frame_generation"), Some("2x"));
-        assert_eq!(get(&diff_fg, "stream_budget"), Some(""));
+        assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
 
-        // B580 12 GB without XeSS-FG DLLs -> frame_generation = off
-        let diff_nofg = preset_preview(PresetId::Recommended, &cur, &b580, false);
-        assert_eq!(get(&diff_nofg, "frame_generation"), Some("off"));
+        // B580 12 GB without libxess.dll (SR absent) and without XeSS-FG DLLs -> falls back to fsr + fg off
+        let diff_nosdk = preset_preview(PresetId::Recommended, &cur, &b580, false, false);
+        assert_eq!(get(&diff_nosdk, "upscaler"), Some("fsr"));
+        assert_eq!(get(&diff_nosdk, "frame_generator"), Some("default"));
+        assert_eq!(get(&diff_nosdk, "frame_generation"), Some("off"));
+        assert_eq!(get(&diff_nosdk, "stream_budget"), Some("3400"));
 
         // 8 GB NVIDIA GPU -> Series S, auto stream_budget (""), texture_detail 1 level down, dlss, FG off
         let nv8 = mock_hw(GpuVendor::Nvidia, 8192);
-        let diff_nv8 = preset_preview(PresetId::Recommended, &cur, &nv8, false);
+        let diff_nv8 = preset_preview(PresetId::Recommended, &cur, &nv8, false, false);
         assert_eq!(get(&diff_nv8, "console"), Some("series-s"));
         assert_eq!(get(&diff_nv8, "stream_budget"), Some(""));
         assert_eq!(get(&diff_nv8, "texture_detail"), Some("1 level down"));
         assert_eq!(get(&diff_nv8, "frame_generation"), Some("off"));
         assert_eq!(get(&diff_nv8, "upscaler"), Some("dlss"));
 
-        // AMD GPU -> antilag2 = off (#113)
+        // AMD 16 GB GPU -> high + series-x + quality + fsr + antilag2 = off (#113)
         let amd = mock_hw(GpuVendor::Amd, 16384);
-        let diff_amd = preset_preview(PresetId::Recommended, &cur, &amd, false);
+        let diff_amd = preset_preview(PresetId::Recommended, &cur, &amd, false, false);
+        assert_eq!(get(&diff_amd, "console"), Some("series-x"));
+        assert_eq!(get(&diff_amd, "upscaler_mode"), Some("quality"));
         assert_eq!(get(&diff_amd, "antilag2"), Some("off"));
         assert_eq!(get(&diff_amd, "upscaler"), Some("fsr"));
+        assert_eq!(get(&diff_amd, "global_illumination_quality"), Some("high"));
     }
 
     #[test]
@@ -908,23 +1288,24 @@ mod tests {
 
         // vram_mb == 0 fails closed to 8 GB conservative tier (never uncapped full textures)
         let unknown_vram = mock_hw(GpuVendor::Nvidia, 0);
-        let diff_zero = preset_preview(PresetId::Recommended, &cur, &unknown_vram, true);
+        let diff_zero = preset_preview(PresetId::Recommended, &cur, &unknown_vram, true, true);
         assert_eq!(get(&diff_zero, "console"), Some("series-s"));
         assert_eq!(get(&diff_zero, "stream_budget"), Some(""));
         assert_eq!(get(&diff_zero, "texture_detail"), Some("1 level down"));
         assert_eq!(get(&diff_zero, "frame_generation"), Some("off"));
 
-        // 6 GB GPU (<= 6656 MiB) -> 2 levels down, auto stream_budget, FG off
+        // 6 GB GPU (<= 6656 MiB) -> low base, 2 levels down, auto stream_budget, FG off
         let gpu6 = mock_hw(GpuVendor::Nvidia, 6144);
-        let diff_6gb = preset_preview(PresetId::Recommended, &cur, &gpu6, true);
+        let diff_6gb = preset_preview(PresetId::Recommended, &cur, &gpu6, true, true);
         assert_eq!(get(&diff_6gb, "console"), Some("series-s"));
         assert_eq!(get(&diff_6gb, "stream_budget"), Some(""));
         assert_eq!(get(&diff_6gb, "texture_detail"), Some("2 levels down"));
         assert_eq!(get(&diff_6gb, "frame_generation"), Some("off"));
+        assert_eq!(get(&diff_6gb, "lighting_quality"), Some("low"));
 
         // 8 GB GPU (6657..=9216 MiB) -> 1 level down, auto stream_budget, FG off
         let gpu8 = mock_hw(GpuVendor::Amd, 8192);
-        let diff_8gb = preset_preview(PresetId::Recommended, &cur, &gpu8, true);
+        let diff_8gb = preset_preview(PresetId::Recommended, &cur, &gpu8, true, true);
         assert_eq!(get(&diff_8gb, "stream_budget"), Some(""));
         assert_eq!(get(&diff_8gb, "texture_detail"), Some("1 level down"));
         assert_eq!(get(&diff_8gb, "frame_generation"), Some("off"));
@@ -932,25 +1313,291 @@ mod tests {
         // 16 GB system RAM (<= 18_432 MiB) caps even a 12 GB / 16 GB GPU to at most "1 level down"
         let mut b580_16gb_ram = mock_hw(GpuVendor::Intel, 12288);
         b580_16gb_ram.total_ram_mb = 16384;
-        let diff_b580_ram = preset_preview(PresetId::Recommended, &cur, &b580_16gb_ram, true);
+        let diff_b580_ram = preset_preview(PresetId::Recommended, &cur, &b580_16gb_ram, true, true);
         assert_eq!(get(&diff_b580_ram, "texture_detail"), Some("1 level down"));
 
         let mut high_vram_16gb_ram = mock_hw(GpuVendor::Nvidia, 16384);
         high_vram_16gb_ram.total_ram_mb = 18432;
-        let diff_hi_ram = preset_preview(PresetId::Recommended, &cur, &high_vram_16gb_ram, true);
+        let diff_hi_ram = preset_preview(PresetId::Recommended, &cur, &high_vram_16gb_ram, true, true);
         assert_eq!(get(&diff_hi_ram, "texture_detail"), Some("1 level down"));
 
-        // 6 GB GPU + 16 GB RAM keeps strictest "2 levels down"
+        // 6 GB GPU + 16 GB RAM keeps strictest "2 levels down" even on High / Ultra
         let mut gpu6_16gb_ram = mock_hw(GpuVendor::Nvidia, 6144);
         gpu6_16gb_ram.total_ram_mb = 16384;
-        let diff_6_ram = preset_preview(PresetId::Recommended, &cur, &gpu6_16gb_ram, false);
-        assert_eq!(get(&diff_6_ram, "texture_detail"), Some("2 levels down"));
-
-        // Quality30 / SmoothFg / MaxFps also never write "3000" for stream_budget
-        for preset in [PresetId::Quality30, PresetId::SmoothFg, PresetId::MaxFps] {
-            let rows = preset_preview(preset, &cur, &gpu8, true);
-            assert_eq!(get(&rows, "stream_budget"), Some(""));
+        for preset in [PresetId::Recommended, PresetId::Low, PresetId::Medium, PresetId::High, PresetId::Ultra] {
+            let rows = preset_preview(preset, &cur, &gpu6_16gb_ram, false, false);
+            assert_eq!(get(&rows, "texture_detail"), Some("2 levels down"));
         }
+    }
+
+    #[test]
+    fn all_five_presets_pass_invariants_and_schema_validation() {
+        let hardware_cases = [
+            mock_hw(GpuVendor::Intel, 12288),
+            mock_hw(GpuVendor::Nvidia, 6144),
+            mock_hw(GpuVendor::Nvidia, 8192),
+            mock_hw(GpuVendor::Nvidia, 16384),
+            mock_hw(GpuVendor::Amd, 16384),
+            mock_hw(GpuVendor::Unknown, 0),
+        ];
+        for hw in &hardware_cases {
+            for xess_sr in [false, true] {
+                for xess_fg in [false, true] {
+                    for preset in [
+                        PresetId::Recommended,
+                        PresetId::Low,
+                        PresetId::Medium,
+                        PresetId::High,
+                        PresetId::Ultra,
+                    ] {
+                        let patch = compute_preset_patch(preset, hw, xess_sr, xess_fg);
+                        assert!(
+                            !patch.settings.is_empty(),
+                            "{preset:?} must populate settings"
+                        );
+                        // Zero frame_rate = "30"
+                        assert_ne!(
+                            patch.settings.get("frame_rate").map(String::as_str),
+                            Some("30"),
+                            "{preset:?} must never force frame_rate=30"
+                        );
+                        // Zero UNUSED_BY_TITLE_KEYS
+                        for key in schema::raw::UNUSED_BY_TITLE_KEYS {
+                            assert!(
+                                !patch.settings.contains_key(*key),
+                                "{preset:?} must not write dead key {key}"
+                            );
+                        }
+                        // Safety caps: rt_local_shadows <= low, global_illumination_quality <= high
+                        if let Some(rt) = patch.settings.get("rt_local_shadows") {
+                            assert!(
+                                matches!(rt.as_str(), "off" | "low"),
+                                "{preset:?} violated rt_local_shadows <= low: {rt}"
+                            );
+                        }
+                        if let Some(gi) = patch.settings.get("global_illumination_quality") {
+                            assert!(
+                                matches!(gi.as_str(), "low" | "medium" | "high"),
+                                "{preset:?} violated global_illumination_quality <= high: {gi}"
+                            );
+                        }
+                        // Every setting value must pass schema::validate_setting_value
+                        for (k, v) in &patch.settings {
+                            schema::validate_setting_value(k, v).unwrap_or_else(|e| {
+                                panic!("{preset:?} emitted invalid {k}={v}: {e}")
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m1_save_rejects_display_labels_and_scrubs_legacy_corrupt_ini() {
+        let dir = temp_dir("m1-scrub");
+        let settings_path = dir.join("settings.ini");
+
+        // Pre-populate corrupt display-label values written by older launcher versions
+        fs::write(
+            &settings_path,
+            "[picture]\nexposure = 0.0 EV\nhdr_paper_white = 150 nits\nfov_third_on_foot = the title's own\nupscaler = xess\n",
+        )
+        .unwrap();
+
+        // Attempting to save a display label fails cleanly
+        let mut bad = SettingsPatch::default();
+        bad.settings.insert("exposure".into(), "0.0 EV".into());
+        assert!(save_settings_patch(Some(&settings_path), None, None, &bad, false).is_err());
+
+        let mut bad_fov = SettingsPatch::default();
+        bad_fov
+            .settings
+            .insert("fov_third_on_foot".into(), "the title's own".into());
+        assert!(save_settings_patch(Some(&settings_path), None, None, &bad_fov, false).is_err());
+
+        // Auto-scrub replaces corrupt display labels with "default" while preserving valid entries
+        let scrubbed = scrub_settings_ini(&settings_path, false).unwrap();
+        assert!(scrubbed.contains(&"exposure".to_owned()));
+        assert!(scrubbed.contains(&"hdr_paper_white".to_owned()));
+        assert!(scrubbed.contains(&"fov_third_on_foot".to_owned()));
+
+        let snap = load_all_settings(Some(&settings_path), None, None).unwrap();
+        assert_eq!(snap.settings.get("exposure").map(String::as_str), Some("default"));
+        assert_eq!(
+            snap.settings.get("hdr_paper_white").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            snap.settings.get("fov_third_on_foot").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(snap.settings.get("upscaler").map(String::as_str), Some("xess"));
+
+        // Saving "default" and valid wire values works
+        let mut good = SettingsPatch::default();
+        good.settings.insert("exposure".into(), "0.5".into());
+        good.settings.insert("upscaler".into(), "default".into());
+        let snap2 = save_settings_patch(Some(&settings_path), None, None, &good, false).unwrap();
+        assert_eq!(snap2.settings.get("exposure").map(String::as_str), Some("+0.5"));
+        assert_eq!(snap2.settings.get("upscaler").map(String::as_str), Some("default"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m3_controls_profile_switch_rewrites_bindings_and_preserves_scalars() {
+        let dir = temp_dir("m3-profile");
+        let controls_path = dir.join("controls.ini");
+        fs::write(
+            &controls_path,
+            "# user header\nenabled = 1\nsensitivity = 1.75 ; keep scalar\ninvert_y = 1\nmove_up = I\nsprint = K\na = J\n",
+        )
+        .unwrap();
+
+        // Switch to classic -> strips old bindings (including alias `a`), writes CLASSIC_CONTROLS_PRESET, keeps scalars
+        apply_controls_profile(&controls_path, "classic", false).unwrap();
+        let snap_classic = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        assert_eq!(snap_classic.controls.get("profile").map(String::as_str), Some("classic"));
+        assert_eq!(snap_classic.controls.get("sensitivity").map(String::as_str), Some("1.75"));
+        assert_eq!(snap_classic.controls.get("invert_y").map(String::as_str), Some("1"));
+        assert_eq!(snap_classic.controls.get("enabled").map(String::as_str), Some("1"));
+        assert!(!snap_classic.controls.contains_key("a"));
+        for &(k, v) in CLASSIC_CONTROLS_PRESET {
+            assert_eq!(
+                snap_classic.controls.get(k).map(String::as_str),
+                Some(v),
+                "classic preset mismatch for {k}"
+            );
+        }
+
+        // Switch to modern -> strips all binding keys, keeps scalars, sets profile = modern
+        apply_controls_profile(&controls_path, "modern", false).unwrap();
+        let snap_modern = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        assert_eq!(snap_modern.controls.get("profile").map(String::as_str), Some("modern"));
+        assert_eq!(snap_modern.controls.get("sensitivity").map(String::as_str), Some("1.75"));
+        assert_eq!(snap_modern.controls.get("invert_y").map(String::as_str), Some("1"));
+        assert!(!snap_modern.controls.contains_key("move_up"));
+        assert!(!snap_modern.controls.contains_key("sprint"));
+        assert!(!snap_modern.controls.contains_key("flight_fire"));
+
+        // Switch to custom -> updates only profile = custom, preserves bindings & scalars
+        let mut custom_edit = SettingsPatch::default();
+        custom_edit.controls.insert("move_up".into(), "T".into());
+        save_settings_patch(None, None, Some(&controls_path), &custom_edit, false).unwrap();
+        apply_controls_profile(&controls_path, "custom", false).unwrap();
+        let snap_custom = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        assert_eq!(snap_custom.controls.get("profile").map(String::as_str), Some("custom"));
+        assert_eq!(snap_custom.controls.get("move_up").map(String::as_str), Some("T"));
+        assert_eq!(snap_custom.controls.get("sensitivity").map(String::as_str), Some("1.75"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m4_controls_ini_strips_inline_comments_and_reads_case_insensitively() {
+        let dir = temp_dir("m4-controls");
+        let controls_path = dir.join("controls.ini");
+        fs::write(
+            &controls_path,
+            "Sensitivity = 2.25 ; inline semicolon\nMOVE_UP = W # inline hash\nProfile = CLASSIC ; preset\n",
+        )
+        .unwrap();
+
+        let snap = load_all_settings(None, None, Some(&controls_path)).unwrap();
+        assert_eq!(snap.controls.get("sensitivity").map(String::as_str), Some("2.25"));
+        assert_eq!(snap.controls.get("move_up").map(String::as_str), Some("W"));
+        assert_eq!(snap.controls.get("profile").map(String::as_str), Some("CLASSIC"));
+
+        let mut patch = SettingsPatch::default();
+        patch.controls.insert("sensitivity".into(), "1.5".into());
+        save_settings_patch(None, None, Some(&controls_path), &patch, false).unwrap();
+        let raw = fs::read_to_string(&controls_path).unwrap();
+        assert!(raw.contains("sensitivity = 1.5 ; inline semicolon"));
+        assert_eq!(
+            raw.lines().filter(|l| l.to_ascii_lowercase().contains("sensitivity")).count(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m6_keep_graphics_pipelines_requires_exact_on_or_removed() {
+        let dir = temp_dir("m6-layer");
+        let settings_path = dir.join("settings.ini");
+
+        // Reject "1" and "true"
+        for bad_val in ["1", "true", "ON", "yes"] {
+            let mut bad = SettingsPatch::default();
+            bad.layer
+                .insert("keep_graphics_pipelines".into(), bad_val.into());
+            assert!(
+                save_settings_patch(Some(&settings_path), None, None, &bad, false).is_err(),
+                "must reject keep_graphics_pipelines={bad_val}"
+            );
+        }
+
+        // Exact "on" succeeds
+        let mut on = SettingsPatch::default();
+        on.layer
+            .insert("keep_graphics_pipelines".into(), "on".into());
+        let snap = save_settings_patch(Some(&settings_path), None, None, &on, false).unwrap();
+        assert_eq!(
+            snap.layer.get("keep_graphics_pipelines").map(String::as_str),
+            Some("on")
+        );
+
+        // Blank removes the key
+        let mut off = SettingsPatch::default();
+        off.layer
+            .insert("keep_graphics_pipelines".into(), String::new());
+        let snap2 = save_settings_patch(Some(&settings_path), None, None, &off, false).unwrap();
+        assert!(!snap2.layer.contains_key("keep_graphics_pipelines"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m7_import_tolerates_engine_aliases_and_custom_stream_budget_validation() {
+        let dir = temp_dir("m7-budget");
+        let src_path = dir.join("import.ini");
+        let dst_path = dir.join("settings.ini");
+        let menu_path = dir.join("menu_style.ini");
+
+        fs::write(
+            &src_path,
+            "[picture]\nresolution = 1440p\nexposure = 0.5\nframe_generator = auto\nupscaler = XeSS\n",
+        )
+        .unwrap();
+
+        let warnings = import_settings_ini(&src_path, &dst_path, false).unwrap();
+        assert!(warnings.is_empty(), "expected 0 warnings, got {warnings:?}");
+        let snap = load_all_settings(Some(&dst_path), None, None).unwrap();
+        assert_eq!(snap.settings.get("resolution").map(String::as_str), Some("2560x1440"));
+        assert_eq!(snap.settings.get("exposure").map(String::as_str), Some("+0.5"));
+        assert_eq!(
+            snap.settings.get("frame_generator").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(snap.settings.get("upscaler").map(String::as_str), Some("xess"));
+
+        // Custom stream_budget validation: 3400 writes "3400", "0" / blank removes key, out-of-range errors
+        let mut p3400 = SettingsPatch::default();
+        p3400.menu.insert("stream_budget".into(), "3400".into());
+        let snap_m = save_settings_patch(None, Some(&menu_path), None, &p3400, false).unwrap();
+        assert_eq!(snap_m.menu.get("stream_budget").map(String::as_str), Some("3400"));
+
+        let mut p0 = SettingsPatch::default();
+        p0.menu.insert("stream_budget".into(), "0".into());
+        let snap_m0 = save_settings_patch(None, Some(&menu_path), None, &p0, false).unwrap();
+        assert!(!snap_m0.menu.contains_key("stream_budget"));
+
+        let mut p_bad = SettingsPatch::default();
+        p_bad.menu.insert("stream_budget".into(), "2000000".into());
+        assert!(save_settings_patch(None, Some(&menu_path), None, &p_bad, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

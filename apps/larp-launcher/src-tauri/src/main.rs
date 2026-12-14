@@ -370,6 +370,11 @@ async fn load_all_settings(app: State<'_, AppState>) -> Reply<AllSettingsSnapsho
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
         let resolved = st.resolved_paths();
+        if !st.runner.is_busy()
+            && let Some(sp) = resolved.settings_ini.as_deref()
+        {
+            let _ = settings_io::scrub_settings_ini(Path::new(sp), false);
+        }
         settings_io::load_all_settings(
             resolved.settings_ini.as_deref().map(Path::new),
             resolved.menu_style_ini.as_deref().map(Path::new),
@@ -406,6 +411,30 @@ async fn save_settings_patch(
 }
 
 #[tauri::command]
+async fn apply_controls_profile(
+    app: State<'_, AppState>,
+    profile: String,
+) -> Reply<AllSettingsSnapshot> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let _io = st.settings_io.lock().unwrap();
+        let resolved = st.resolved_paths();
+        let running = st.runner.is_busy();
+        let path = resolved
+            .controls_ini
+            .as_deref()
+            .ok_or_else(|| "controls.ini path is not resolved.".to_owned())?;
+        settings_io::apply_controls_profile(Path::new(path), &profile, running)?;
+        settings_io::load_all_settings(
+            resolved.settings_ini.as_deref().map(Path::new),
+            resolved.menu_style_ini.as_deref().map(Path::new),
+            resolved.controls_ini.as_deref().map(Path::new),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 async fn preset_preview(app: State<'_, AppState>, preset_id: PresetId) -> Reply<Vec<PresetDiffRow>> {
     let st = app.inner().clone();
     blocking(move || {
@@ -422,6 +451,7 @@ async fn preset_preview(app: State<'_, AppState>, preset_id: PresetId) -> Reply<
             preset_id,
             &current,
             &hw,
+            scan.xess_sr_ready,
             scan.xess_fg_ready,
         ))
     })
@@ -437,7 +467,12 @@ async fn apply_preset(app: State<'_, AppState>, preset_id: PresetId) -> Reply<Al
         let running = st.runner.is_busy();
         let hw = doctor::detect_hardware();
         let scan = sdk::sdk_scan(resolved.larp_exe.as_deref().map(Path::new), &st.hash_cache);
-        let patch = settings_io::compute_preset_patch(preset_id, &hw, scan.xess_fg_ready);
+        let patch = settings_io::compute_preset_patch(
+            preset_id,
+            &hw,
+            scan.xess_sr_ready,
+            scan.xess_fg_ready,
+        );
         settings_io::save_settings_patch(
             resolved.settings_ini.as_deref().map(Path::new),
             resolved.menu_style_ini.as_deref().map(Path::new),
@@ -1003,6 +1038,7 @@ fn assemble_tester_report(st: &AppState) -> (ResolvedPaths, String) {
         launch: &state_val.launch,
         telemetry: &state_val.telemetry,
         cache: &cache,
+        xess_sr_installed: scan.xess_sr_ready,
         xess_fg_installed: scan.xess_fg_ready,
     });
     (resolved, report_md)
@@ -1105,6 +1141,7 @@ fn main() {
             load_all_settings,
             reload_all_settings,
             save_settings_patch,
+            apply_controls_profile,
             preset_preview,
             apply_preset,
             export_settings_ini,
@@ -1142,5 +1179,5 @@ fn main() {
             export_tester_bundle,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("Battlemage Unified failed to start");
 }

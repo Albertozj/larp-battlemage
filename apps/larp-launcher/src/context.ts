@@ -70,6 +70,7 @@ export interface LauncherContextValue {
   setSettingValue: (setting: SettingDto, value: string) => Promise<void>;
   setStartValue: (start: StartDto, value: string) => Promise<void>;
   setControlValue: (key: string, value: string) => Promise<void>;
+  applyControlsProfile: (profile: "classic" | "modern" | "custom") => Promise<void>;
   currentValue: (key: string) => string | undefined;
   settingDefault: (s: SettingDto) => string;
   isModified: (key: string, def: string | undefined) => boolean;

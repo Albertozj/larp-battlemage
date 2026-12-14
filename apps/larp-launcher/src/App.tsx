@@ -79,6 +79,16 @@ const NAV: { id: PageId; label: string; icon: typeof Play }[] = [
   { id: "sdk", label: "SDK & Cache", icon: Puzzle },
 ];
 
+const DEAD_START_KEYS = new Set(["panel_shown", "graphics_preset"]);
+
+const PRESET_TITLES: Record<PresetId, string> = {
+  recommended: "Recommended (This PC)",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  ultra: "Ultra",
+};
+
 const CONTROLS_START_KEYS = new Set([
   "sensitivity",
   "invert_y",
@@ -508,8 +518,10 @@ export default function App() {
     [snap]
   );
 
-  const settingDefault = useCallback((s: SettingDto): string => {
-    return s.defaultValue ?? "default";
+  // M1: Always write wire value "default" when resetting/reverting a SETTINGS key.
+  // `s.defaultValue` is a human-readable display description only, never an INI wire value.
+  const settingDefault = useCallback((_s: SettingDto): string => {
+    return "default";
   }, []);
 
   const isModified = useCallback(
@@ -572,6 +584,29 @@ export default function App() {
     [patch]
   );
 
+  const applyControlsProfile = useCallback(
+    async (profile: "classic" | "modern" | "custom") => {
+      if (disabled) {
+        notify("Settings are locked while the game or shader pre-compilation is running.");
+        throw new Error("locked");
+      }
+      try {
+        const next = await ipc.applyControlsProfile(profile);
+        setSnap(next);
+        const label =
+          profile === "classic"
+            ? "Classic PC"
+            : profile === "modern"
+              ? "Modern PC"
+              : "Custom";
+        notify(`Input profile switched to ${label}.`);
+      } catch (e) {
+        notify(`Switch input profile failed: ${errText(e)}`);
+      }
+    },
+    [disabled, notify]
+  );
+
   const recommendedMap = useMemo(() => {
     const m: Record<string, string> = {};
     recommendedRows.forEach((r) => {
@@ -623,7 +658,7 @@ export default function App() {
       const next = await ipc.applyPreset(id);
       setSnap(next);
       setPresetModal(null);
-      notify(`Preset "${id}" applied.`);
+      notify(`Preset "${PRESET_TITLES[id]}" applied.`);
       void refreshRecommended();
       void refreshBootstrap();
     } catch (e) {
@@ -742,6 +777,7 @@ export default function App() {
     if (q.length < 2 || !schema) return [];
     const out: { key: string; label: string; page: PageId; kind: "setting" | "start" }[] = [];
     schema.settings.forEach((s) => {
+      if (s.noReader) return;
       if (
         s.key.toLowerCase().includes(q) ||
         s.label.toLowerCase().includes(q) ||
@@ -751,6 +787,7 @@ export default function App() {
       }
     });
     schema.starts.forEach((s) => {
+      if (DEAD_START_KEYS.has(s.key)) return;
       if (s.key.toLowerCase().includes(q) || humanizeKey(s.key).toLowerCase().includes(q)) {
         out.push({
           key: s.key,
@@ -858,6 +895,7 @@ export default function App() {
     setSettingValue,
     setStartValue,
     setControlValue,
+    applyControlsProfile,
     currentValue,
     settingDefault,
     isModified,
@@ -931,7 +969,7 @@ export default function App() {
   }
 
   const runtimeReady = Boolean(resolved?.larpExe);
-  const appVersion = bootstrap?.appVersion ?? "0.1.0";
+  const appVersion = bootstrap?.appVersion ?? "0.3.0";
 
   return (
     <LauncherContext.Provider value={ctxValue}>
@@ -1233,7 +1271,7 @@ export default function App() {
           <p className="text-sm leading-relaxed">
             {warming && !running
               ? "Shader pre-compilation is still running. Stop it cleanly before quitting so cached shaders flush safely, or keep it running."
-              : `LARP is still running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}. Quitting the launcher now would orphan the game. Stop the game cleanly first, or keep playing.`}
+              : `The game (larp.exe) is still running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}. Quitting the launcher now would orphan the game. Stop the game cleanly first, or keep playing.`}
           </p>
           <div className="flex gap-2 justify-end mt-5 flex-wrap">
             <button type="button" className="l-btn" onClick={() => setCloseModalOpen(false)}>
@@ -1257,7 +1295,7 @@ export default function App() {
 
       {/* Preset diff modal */}
       {presetModal && (
-        <Modal title={`Apply preset: ${presetModal.id}`} onClose={closePreset} wide>
+        <Modal title={`Apply preset: ${PRESET_TITLES[presetModal.id]}`} onClose={closePreset} wide>
           <p className="text-sm mb-3" style={{ color: "var(--text-muted)" }}>
             Every change below will be written on confirm. <span className="tnum">When</span> = Now (live),
             Re-init (re-initializes renderer), Start (next launch). Nothing is applied until you confirm.

@@ -11,14 +11,6 @@ pub mod raw;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_locales.rs"));
 
-/// Keys in `SETTINGS` whose title code has no known reader.
-pub const NO_READER_KEYS: &[&str] = &[
-    "desired_fps",
-    "graphics_quality_preset",
-    "texture_quality",
-    "sharpen_intensity",
-];
-
 /// Layer-owned keys under `[layer]` in `settings.ini`.
 pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
 
@@ -143,6 +135,22 @@ pub struct LocaleCatalogDto {
     pub messages: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityPresetEntryDto {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityPresetDto {
+    pub id: String,
+    pub label_key: String,
+    pub about_key: String,
+    pub entries: Vec<QualityPresetEntryDto>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaBundle {
@@ -152,6 +160,7 @@ pub struct SchemaBundle {
     pub layout: Vec<LayoutTabDto>,
     pub untested_tabs: Vec<String>,
     pub layer_keys: Vec<String>,
+    pub quality_presets: Vec<QualityPresetDto>,
     pub locales: Vec<LocaleCatalogDto>,
 }
 
@@ -159,8 +168,85 @@ pub fn find_setting(key: &str) -> Option<&'static raw::Setting> {
     raw::SETTINGS.iter().find(|s| s.key == key)
 }
 
+pub fn find_quality_preset(id: &str) -> Option<&'static raw::QualityPreset> {
+    raw::QUALITY_PRESETS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(id))
+}
+
 pub fn renamed_key(old: &str) -> Option<&'static str> {
     raw::renamed_key(old)
+}
+
+fn output_size_alias(text: &str) -> &str {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
+        "3840x2160"
+    } else if t.eq_ignore_ascii_case("1440p") {
+        "2560x1440"
+    } else if t.eq_ignore_ascii_case("1080p") {
+        "1920x1080"
+    } else if t.eq_ignore_ascii_case("936p") {
+        "1664x936"
+    } else if t.eq_ignore_ascii_case("720p") {
+        "1280x720"
+    } else {
+        t
+    }
+}
+
+/// Validates a `settings.ini` wire value for `key` against `raw::SETTINGS`,
+/// matching `crates/larp-hle/src/settings.rs::parse` tolerance (`default`,
+/// case-insensitive exact choices, `output_size_alias`, numeric choice values
+/// like `exposure=0.5`, and `auto`/`0` on `frame_generator`) while rejecting
+/// display-only `layer_default()` labels such as `"0.0 EV"`, `"150 nits"`,
+/// `"the title's own"`, `"the display's own"`, or upscaler prose descriptions.
+pub fn validate_setting_value(key: &str, value: &str) -> Result<String, String> {
+    let canonical = renamed_key(key).unwrap_or(key);
+    let def = find_setting(canonical)
+        .ok_or_else(|| format!("Unknown setting key '{key}'."))?;
+
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok("default".to_owned());
+    }
+
+    if def.target == raw::Target::FrameGenerator
+        && (trimmed.eq_ignore_ascii_case("auto") || trimmed == "0")
+    {
+        return Ok("default".to_owned());
+    }
+
+    let lookup = if matches!(def.target, raw::Target::OutputSize { .. }) {
+        output_size_alias(trimmed)
+    } else {
+        trimmed
+    };
+
+    if let Some(choice) = def
+        .choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(lookup))
+    {
+        return Ok(choice.text.to_owned());
+    }
+
+    if let Ok(n) = trimmed.parse::<f64>()
+        && n.is_finite()
+        && let Some(choice) = def.choices.iter().find(|c| (c.value - n).abs() < 1e-4)
+    {
+        return Ok(choice.text.to_owned());
+    }
+
+    let allowed = def
+        .choices
+        .iter()
+        .map(|c| c.text)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "Invalid value '{trimmed}' for '{canonical}' (expected 'default' or one of: {allowed})."
+    ))
 }
 
 pub fn load_embedded_locales() -> Result<Vec<LocaleCatalogDto>, String> {
@@ -193,7 +279,7 @@ pub fn build_schema_bundle() -> Result<SchemaBundle, String> {
             env: s.env.map(str::to_owned),
             default_value: s.target.layer_default().map(str::to_owned),
             in_block: s.target.in_block(),
-            no_reader: NO_READER_KEYS.contains(&s.key),
+            no_reader: raw::is_unused_by_title(s.key),
             untested_tab: matches!(s.page, raw::Page::Untested)
                 .then(|| raw::untested_tab(s.key)),
         })
@@ -250,6 +336,22 @@ pub fn build_schema_bundle() -> Result<SchemaBundle, String> {
         .collect();
 
     let layer_keys = LAYER_KEYS.iter().map(|s| (*s).to_owned()).collect();
+    let quality_presets = raw::QUALITY_PRESETS
+        .iter()
+        .map(|p| QualityPresetDto {
+            id: p.id.to_owned(),
+            label_key: p.label_key.to_owned(),
+            about_key: p.about_key.to_owned(),
+            entries: p
+                .entries
+                .iter()
+                .map(|(k, v)| QualityPresetEntryDto {
+                    key: (*k).to_owned(),
+                    value: (*v).to_owned(),
+                })
+                .collect(),
+        })
+        .collect();
     let locales = load_embedded_locales()?;
 
     Ok(SchemaBundle {
@@ -259,6 +361,7 @@ pub fn build_schema_bundle() -> Result<SchemaBundle, String> {
         layout,
         untested_tabs,
         layer_keys,
+        quality_presets,
         locales,
     })
 }
@@ -303,7 +406,7 @@ mod tests {
             assert_eq!(toggle.default_value, "1");
         }
 
-        for key in NO_READER_KEYS {
+        for key in raw::UNUSED_BY_TITLE_KEYS {
             let s = bundle
                 .settings
                 .iter()
@@ -313,7 +416,50 @@ mod tests {
         }
         assert_eq!(
             bundle.settings.iter().filter(|s| s.no_reader).count(),
-            NO_READER_KEYS.len()
+            raw::UNUSED_BY_TITLE_KEYS.len()
+        );
+        assert_eq!(bundle.quality_presets.len(), 4);
+        assert_eq!(
+            bundle
+                .quality_presets
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "medium", "high", "ultra"]
+        );
+    }
+
+    #[test]
+    fn validate_setting_value_rejects_display_labels_and_accepts_wire_values() {
+        // Default and blank map to "default"
+        assert_eq!(validate_setting_value("exposure", "default").unwrap(), "default");
+        assert_eq!(validate_setting_value("exposure", "").unwrap(), "default");
+        assert_eq!(validate_setting_value("frame_generator", "auto").unwrap(), "default");
+        assert_eq!(validate_setting_value("frame_generator", "0").unwrap(), "default");
+
+        // Exact choices (case-insensitive) and engine-accepted aliases / numerics
+        assert_eq!(validate_setting_value("upscaler", "XeSS").unwrap(), "xess");
+        assert_eq!(validate_setting_value("exposure", "0.5").unwrap(), "+0.5");
+        assert_eq!(validate_setting_value("exposure", "-0.25").unwrap(), "-0.25");
+        assert_eq!(validate_setting_value("resolution", "1440p").unwrap(), "2560x1440");
+        assert_eq!(validate_setting_value("resolution", "4K").unwrap(), "3840x2160");
+        assert_eq!(validate_setting_value("hdr_paper_white", "150").unwrap(), "150");
+        assert_eq!(validate_setting_value("texture_detail", "1 level down").unwrap(), "1 level down");
+
+        // Display-only labels from layer_default() MUST be rejected (M1)
+        assert!(validate_setting_value("exposure", "0.0 EV").is_err());
+        assert!(validate_setting_value("hdr_paper_white", "150 nits").is_err());
+        assert!(validate_setting_value("hdr_peak_nits", "the display's own").is_err());
+        assert!(validate_setting_value("fov_third_on_foot", "the title's own").is_err());
+        assert!(
+            validate_setting_value("upscaler", "DLSS where the card has it, else FSR").is_err()
+        );
+        assert!(
+            validate_setting_value(
+                "frame_generator",
+                "XeSS on Intel Arc where installed, else DLSS or FSR"
+            )
+            .is_err()
         );
     }
 
