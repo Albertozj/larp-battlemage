@@ -15,15 +15,36 @@ use std::ffi::{CStr, OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12Device, ID3D12Device1, ID3D12PipelineLibrary, ID3D12Resource,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+    D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SHADER_VISIBILITY_ALL,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap, ID3D12Device, ID3D12Device1,
+    ID3D12PipelineLibrary, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
-use windows::core::Interface;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_SAMPLE_DESC,
+};
+use windows::core::{Interface, s};
 
 use crate::ffx::{self, Header};
+use crate::host::HostList;
 use crate::object::This;
 
 const DLL: &str = "libxess.dll";
@@ -31,6 +52,7 @@ const SUCCESS: i32 = 0;
 
 /// What the card's time in a XeSS dispatch goes under (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: XeSS upscaling";
+const CARD_SANITIZE: &str = "layer: XeSS sanitize";
 
 // XeSS SDK 2.x/3.x types (xess.h, xess_d3d12.h).
 type XessContext = *mut c_void;
@@ -586,10 +608,425 @@ fn legacy_state(state: u32) -> u32 {
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
+/// Pre-XeSS HDR color sanitizer (always active on HDR float inputs):
+/// - Zeroes stale/uninitialized sub-rect border texels (`id.x >= width || id.y >= height`)
+///   so non-native scale boundaries never bleed into XMX blocks.
+/// - Replaces NaN/±Inf and isolated HDR firefly spikes (`mx > 1024` or
+///   `mx > hdr_cap && mx > mn * 8 + 16`) with a clamped 4-neighbor average.
+/// - Clamps negative channels to `0` and hue-preserving caps HDR luminance at `SANITIZE_HDR_CAP`.
+const SANITIZE_HDR_CAP: f32 = 64.0;
+const SANITIZE_THREADS: u32 = 8;
+const SANITIZE_CONSTANTS: u32 = 5;
+/// Ring buffer of shader-visible descriptor pairs `[SRV(t0), UAV(u0)]` (32 in-flight dispatches).
+const SANITIZE_VIEWS: u32 = 64;
+
+const SANITIZE_HLSL: &str = r#"
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+cbuffer Extent : register(b0) { uint width; uint height; uint tex_w; uint tex_h; float hdr_cap; };
+
+bool is_nonfinite_rgb(float3 rgb) {
+    uint3 b = asuint(rgb);
+    return any((b & 0x7F800000u) == 0x7F800000u);
+}
+
+bool is_firefly_rgb(float3 rgb, float cap) {
+    if (is_nonfinite_rgb(rgb)) return true;
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    float mn = max(0.0, min(rgb.x, min(rgb.y, rgb.z)));
+    if (mx > 1024.0) return true;
+    if (mx > cap && mx > mn * 8.0 + 16.0) return true;
+    return false;
+}
+
+float3 clamp_hdr(float3 rgb, float cap) {
+    rgb = max(rgb, 0.0.xxx);
+    float mx = max(rgb.x, max(rgb.y, rgb.z));
+    if (mx > cap) {
+        rgb *= (cap / mx);
+    }
+    return rgb;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= tex_w || id.y >= tex_h) return;
+    if (id.x >= width || id.y >= height) {
+        dst[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    float4 c = src.Load(int3(id.xy, 0));
+    uint a_bits = asuint(c.w);
+    float a = ((a_bits & 0x7F800000u) != 0x7F800000u) ? clamp(c.w, 0.0, 1.0) : 1.0;
+    bool nonfin = is_nonfinite_rgb(c.xyz);
+    float3 rgb;
+    if (nonfin || is_firefly_rgb(c.xyz, hdr_cap)) {
+        float3 sum = 0.0.xxx;
+        float cnt = 0.0;
+        int2 p = int2(id.xy);
+        int2 lim = int2(width - 1, height - 1);
+        int2 offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll]
+        for (int i = 0; i < 4; ++i) {
+            int2 q = clamp(p + offs[i], int2(0, 0), lim);
+            float3 n = src.Load(int3(q, 0)).xyz;
+            if (!is_firefly_rgb(n, hdr_cap)) {
+                sum += clamp_hdr(n, hdr_cap);
+                cnt += 1.0;
+            }
+        }
+        if (nonfin) {
+            if (cnt > 0.0) {
+                rgb = sum / cnt;
+            } else {
+                float3 fsum = 0.0.xxx;
+                float fcnt = 0.0;
+                [unroll]
+                for (int i = 0; i < 4; ++i) {
+                    int2 q = clamp(p + offs[i], int2(0, 0), lim);
+                    float3 n = src.Load(int3(q, 0)).xyz;
+                    if (!is_nonfinite_rgb(n)) {
+                        fsum += clamp_hdr(n, hdr_cap);
+                        fcnt += 1.0;
+                    }
+                }
+                rgb = (fcnt > 0.0) ? (fsum / fcnt) : 0.0.xxx;
+            }
+        } else if (cnt >= 3.0) {
+            rgb = sum / cnt;
+        } else {
+            rgb = clamp_hdr(c.xyz, hdr_cap);
+        }
+    } else {
+        rgb = clamp_hdr(c.xyz, hdr_cap);
+    }
+    dst[id.xy] = float4(rgb, a);
+}
+"#;
+
+/// Maps HDR floating-point texture formats (including typeless variants) to their typed SRV format.
+/// Non-HDR / integer / UNORM formats return `None` so the raw color resource passes through unchanged.
+fn hdr_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => {
+            Some(DXGI_FORMAT_R16G16B16A16_FLOAT)
+        }
+        DXGI_FORMAT_R11G11B10_FLOAT => Some(DXGI_FORMAT_R11G11B10_FLOAT),
+        DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => {
+            Some(DXGI_FORMAT_R32G32B32A32_FLOAT)
+        }
+        _ => None,
+    }
+}
+
+/// Computes root constants `[dispatch_w, dispatch_h, tex_w, tex_h, hdr_cap_bits]` and
+/// 8x8 thread-group counts covering the full `(tex_w, tex_h)` texture (including border clear).
+fn sanitize_constants(render: [u32; 2], tex: [u32; 2]) -> Option<([u32; 5], [u32; 2])> {
+    let [tex_w, tex_h] = tex;
+    let dispatch_w = render[0].min(tex_w);
+    let dispatch_h = render[1].min(tex_h);
+    if dispatch_w == 0 || dispatch_h == 0 {
+        return None;
+    }
+    let groups = [tex_w.div_ceil(SANITIZE_THREADS), tex_h.div_ceil(SANITIZE_THREADS)];
+    Some(([dispatch_w, dispatch_h, tex_w, tex_h, SANITIZE_HDR_CAP.to_bits()], groups))
+}
+
+/// Holds `reset_history` across initial zero-jitter black/loading frames AND on the first frame
+/// with finite non-zero jitter so XeSS auto-exposure and temporal history never calibrate on black.
+fn compute_reset_history(title_reset: bool, jitter: [f32; 2], had_nonzero_jitter: &mut bool) -> bool {
+    let nonzero_jitter =
+        (jitter[0].is_finite() && jitter[0] != 0.0) || (jitter[1].is_finite() && jitter[1] != 0.0);
+    let jitter_started = nonzero_jitter && !*had_nonzero_jitter;
+    if nonzero_jitter {
+        *had_nonzero_jitter = true;
+    }
+    title_reset || !*had_nonzero_jitter || jitter_started
+}
+
+struct SanitizePipeline {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 descriptor heap, root signature, and compute PSO are free-threaded.
+unsafe impl Send for SanitizePipeline {}
+// SAFETY: as above.
+unsafe impl Sync for SanitizePipeline {}
+
+impl SanitizePipeline {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 1,
+            },
+        ];
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            crate::host::root_param_constants(0, SANITIZE_CONSTANTS),
+        ];
+        let root = crate::host::root_signature_from_params(device, &params)?;
+        let code = crate::host::compile(SANITIZE_HLSL, s!("main"), s!("cs_5_1"))?;
+        // SAFETY: live device, root signature, and compiled CS bytecode.
+        unsafe {
+            let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })?;
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: SANITIZE_VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            Ok(Self {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                root,
+                pipeline,
+            })
+        }
+    }
+}
+
+fn sanitize_pipeline(device: &ID3D12Device) -> Option<&'static SanitizePipeline> {
+    static PIPELINE: OnceLock<Option<SanitizePipeline>> = OnceLock::new();
+    PIPELINE
+        .get_or_init(|| match SanitizePipeline::new(device) {
+            Ok(p) => Some(p),
+            Err(error) => {
+                tracing::warn!(%error, "XeSS: could not create pre-XeSS HDR sanitizer pipeline; falling back to raw color");
+                None
+            }
+        })
+        .as_ref()
+}
+
+fn uav_store_supported(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: plain query into a struct of its own size on a live device.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            std::mem::size_of_val(&support) as u32,
+        )
+    };
+    ok.is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+}
+
+fn choose_sanitize_uav_format(device: &ID3D12Device, srv_fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    if srv_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || uav_store_supported(device, srv_fmt) {
+        srv_fmt
+    } else {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    }
+}
+
+/// Cached per-`(width, height, format)` legacy-state UAV scratch texture owned by [`RuntimeState`].
+/// Stays in `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` between dispatches and drops cleanly when
+/// the XeSS [`Runtime`] is recreated or input dimensions/format change.
+struct SanitizeScratch {
+    tex: ID3D12Resource,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+impl SanitizeScratch {
+    fn allocate(device: &ID3D12Device, width: u32, height: u32, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: valid default-heap 2D UAV texture created directly in UNORDERED_ACCESS.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut tex,
+            )?;
+        }
+        let tex = tex.ok_or_else(windows::core::Error::empty)?;
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &tex);
+        crate::residency::set_resource(device, &tex, crate::residency::Priority::Critical);
+        Ok(Self { tex, width, height, format })
+    }
+}
+
+/// Records the pre-XeSS HDR sanitizer pass into `list`, returning the sanitized scratch texture
+/// transitioned to `NON_PIXEL_SHADER_RESOURCE` (caller MUST call [`restore_sanitize_uav`] after
+/// `xessD3D12Execute`), or `None` to fall back safely to the raw `color_tex`.
+fn record_sanitize(
+    list: &HostList,
+    slot: &mut Option<SanitizeScratch>,
+    color_tex: &ID3D12Resource,
+    render: Size2,
+) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    let pipe = sanitize_pipeline(&host.device)?;
+    // SAFETY: live D3D12 color texture resource.
+    let desc = unsafe { color_tex.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+    {
+        return None;
+    }
+    let srv_fmt = hdr_srv_format(desc.Format)?;
+    let tex_w = u32::try_from(desc.Width).ok()?;
+    let tex_h = desc.Height;
+    let (constants, groups) = sanitize_constants([render.x, render.y], [tex_w, tex_h])?;
+    let uav_fmt = choose_sanitize_uav_format(&host.device, srv_fmt);
+
+    let needs_alloc = slot
+        .as_ref()
+        .is_none_or(|s| s.width != tex_w || s.height != tex_h || s.format != uav_fmt);
+    if needs_alloc {
+        match SanitizeScratch::allocate(&host.device, tex_w, tex_h, uav_fmt) {
+            Ok(new_scratch) => {
+                tracing::debug!(
+                    size = format_args!("{tex_w}x{tex_h}"),
+                    render = format_args!("{}x{}", render.x, render.y),
+                    srv_format = srv_fmt.0,
+                    uav_format = uav_fmt.0,
+                    "XeSS: allocated pre-XeSS HDR sanitizer scratch texture"
+                );
+                *slot = Some(new_scratch);
+            }
+            Err(error) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Relaxed) {
+                    tracing::warn!(
+                        %error,
+                        tex_w,
+                        tex_h,
+                        format = uav_fmt.0,
+                        "XeSS: pre-XeSS sanitizer scratch allocation failed; falling back to raw color (said once)"
+                    );
+                }
+                return None;
+            }
+        }
+    }
+
+    let scratch = slot.as_ref()?;
+    let pair = pipe.next.fetch_add(1, Relaxed) % (SANITIZE_VIEWS / 2) * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pipe.cpu + ((pair + at) * pipe.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pipe.gpu + u64::from(pair * pipe.step) };
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: srv_fmt,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: scratch.format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+        },
+    };
+
+    list.keep(color_tex);
+    list.keep(&scratch.tex);
+    crate::cardzones::own(list, CARD_SANITIZE);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("XeSS HDR sanitize ({}x{} inside {tex_w}x{tex_h})", constants[0], constants[1]));
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_own("layer: XeSS HDR sanitize");
+
+    // SAFETY: live device, open host list, valid descriptors in static ring heap, `color_tex`
+    // in compute-readable state and `scratch.tex` in legacy UNORDERED_ACCESS state.
+    unsafe {
+        host.device.CreateShaderResourceView(color_tex, Some(&srv_desc), cpu(0));
+        crate::shows::wrote(cpu(0), Some(color_tex), "as XeSS sanitizer's view of the HDR colour input");
+        host.device.CreateUnorderedAccessView(&scratch.tex, None::<&ID3D12Resource>, Some(&uav_desc), cpu(1));
+        crate::shows::wrote(cpu(1), Some(&scratch.tex), "as XeSS sanitizer's view of its scratch texture");
+        let l = list.list();
+        l.SetDescriptorHeaps(&[Some(pipe.views.clone())]);
+        l.SetComputeRootSignature(&pipe.root);
+        l.SetPipelineState(&pipe.pipeline);
+        l.SetComputeRootDescriptorTable(0, gpu);
+        l.SetComputeRoot32BitConstants(1, SANITIZE_CONSTANTS, constants.as_ptr().cast(), 0);
+        l.Dispatch(groups[0], groups[1], 1);
+        l.ResourceBarrier(&[crate::host::transition(
+            &scratch.tex,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+    Some(scratch.tex.clone())
+}
+
+fn restore_sanitize_uav(list: &HostList, tex: &ID3D12Resource) {
+    // SAFETY: `tex` is our legacy-state scratch texture transitioned to NON_PIXEL_SHADER_RESOURCE
+    // by `record_sanitize` and kept alive on `list`.
+    unsafe {
+        list.list().ResourceBarrier(&[crate::host::transition(
+            tex,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
+}
+
 struct RuntimeState {
     context: XessContext,
     velocity_scale: Option<[f32; 2]>,
     exposure_multiplier: Option<f32>,
+    had_nonzero_jitter: bool,
+    sanitizer: Option<SanitizeScratch>,
 }
 
 /// An initialized XeSS D3D12 context. Held by `Arc` inside both [`Context`] and
@@ -745,6 +1182,8 @@ fn make_runtime(api: &Api, output: Size2, render: Size2, flags: u32) -> Result<A
             context,
             velocity_scale: None,
             exposure_multiplier: None,
+            had_nonzero_jitter: false,
+            sanitizer: None,
         }),
         output,
         flags,
@@ -835,8 +1274,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 let sx = if title.vectors_scale[0] == 0.0 { 1.0 } else { title.vectors_scale[0] } * mv_mul[0];
                 let sy = if title.vectors_scale[1] == 0.0 { 1.0 } else { title.vectors_scale[1] } * mv_mul[1];
                 let exp_mul = exposure_multiplier_for(flags, title.pre_exposure, pre_exposure_override());
+                let mut xess_state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut next_had_nonzero_jitter = xess_state.had_nonzero_jitter;
+                let reset_history = compute_reset_history(
+                    title.reset != 0,
+                    title.jitter,
+                    &mut next_had_nonzero_jitter,
+                );
+                let sanitized = host[COLOR]
+                    .and_then(|color_tex| record_sanitize(list, &mut xess_state.sanitizer, color_tex, render));
+                let color_raw = sanitized.as_ref().map_or_else(|| raw(COLOR), ID3D12Resource::as_raw);
                 let params = ExecuteParams {
-                    color: raw(COLOR),
+                    color: color_raw,
                     velocity: raw(MOTION),
                     depth: raw(DEPTH),
                     exposure_scale: if has_exposure { raw(EXPOSURE) } else { null_mut() },
@@ -845,7 +1294,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     jitter_x: title.jitter[0],
                     jitter_y: title.jitter[1],
                     exposure_scale_value: 1.0,
-                    reset_history: u32::from(title.reset != 0),
+                    reset_history: u32::from(reset_history),
                     input_width: render.x,
                     input_height: render.y,
                     input_color_base: Size2::default(),
@@ -858,7 +1307,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     descriptor_heap_offset: 0,
                 };
                 crate::cardzones::own(list, CARD_UPSCALING);
-                let mut xess_state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
                 let cmd_raw = list.list().as_raw();
                 // SAFETY: initialized XeSS context, open host list, live resources in required states.
                 let r = unsafe {
@@ -874,6 +1322,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     }
                     (api.execute)(xess_state.context, cmd_raw, &params)
                 };
+                if let Some(ref tex) = sanitized {
+                    restore_sanitize_uav(list, tex);
+                }
+                if r == SUCCESS {
+                    xess_state.had_nonzero_jitter = next_had_nonzero_jitter;
+                }
                 drop(xess_state);
                 let _ = runtime.quality;
                 exec_result = Some((r, runtime, out_raw));
@@ -1078,5 +1532,75 @@ mod tests {
             search_dirs_in(Some(OsStr::new(r"D:\Runners\bin\xess")), Some(exe_dir), |_| false),
             vec![exe_dir.join("xess"), exe_dir.to_path_buf()]
         );
+    }
+
+    #[test]
+    fn zero_jitter_reset_history_state_machine() {
+        let mut had_nonzero = false;
+
+        // Initial zero-jitter black/loading frames keep reset_history = 1.
+        assert!(compute_reset_history(false, [0.0, 0.0], &mut had_nonzero));
+        assert!(!had_nonzero);
+        assert!(compute_reset_history(false, [-0.0, 0.0], &mut had_nonzero));
+        assert!(!had_nonzero);
+        // Non-finite jitter does not falsely latch nonzero jitter during boot.
+        assert!(compute_reset_history(false, [f32::NAN, 0.0], &mut had_nonzero));
+        assert!(!had_nonzero);
+
+        // First real nonzero-jitter frame STILL resets history so XeSS never calibrates on black.
+        assert!(compute_reset_history(false, [0.25, -0.125], &mut had_nonzero));
+        assert!(had_nonzero);
+
+        // Subsequent nonzero-jitter frames accumulate normally without resetting.
+        assert!(!compute_reset_history(false, [-0.25, 0.125], &mut had_nonzero));
+        assert!(!compute_reset_history(false, [0.0, 0.5], &mut had_nonzero));
+        // Later zero-jitter frames after 3D has started do not spurious-reset.
+        assert!(!compute_reset_history(false, [0.0, 0.0], &mut had_nonzero));
+
+        // Explicit title reset always resets even after nonzero jitter has been seen.
+        assert!(compute_reset_history(true, [0.1, -0.1], &mut had_nonzero));
+        assert!(had_nonzero);
+    }
+
+    #[test]
+    fn sanitize_helpers_formats_dimensions_cap_and_hlsl() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_UNKNOWN,
+        };
+
+        assert_eq!(SANITIZE_HDR_CAP, 64.0);
+        assert_eq!(SANITIZE_CONSTANTS, 5);
+        assert_eq!(SANITIZE_THREADS, 8);
+
+        // HDR formats resolve to typed float SRV formats; non-HDR formats skip sanitizer.
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_R16G16B16A16_TYPELESS), Some(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_R11G11B10_FLOAT), Some(DXGI_FORMAT_R11G11B10_FLOAT));
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_R32G32B32A32_FLOAT), Some(DXGI_FORMAT_R32G32B32A32_FLOAT));
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_R32G32B32A32_TYPELESS), Some(DXGI_FORMAT_R32G32B32A32_FLOAT));
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_R8G8B8A8_UNORM), None);
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_R10G10B10A2_UNORM), None);
+        assert_eq!(hdr_srv_format(DXGI_FORMAT_UNKNOWN), None);
+
+        // Sub-rect Balanced render (1136x640) inside 1920x1080 dispatches over full texture so border clears.
+        let (consts, groups) = sanitize_constants([1136, 640], [1920, 1080]).expect("valid extent");
+        assert_eq!(consts, [1136, 640, 1920, 1080, 64.0f32.to_bits()]);
+        assert_eq!(groups, [240, 135]);
+
+        // Render larger than backing texture clamps active extent cleanly; non-multiple-of-8 rounds up.
+        let (consts, groups) = sanitize_constants([1920, 1080], [1285, 723]).expect("clamped extent");
+        assert_eq!(consts, [1285, 723, 1285, 723, 64.0f32.to_bits()]);
+        assert_eq!(groups, [161, 91]);
+
+        // Zero dimensions reject cleanly.
+        assert!(sanitize_constants([0, 640], [1920, 1080]).is_none());
+        assert!(sanitize_constants([1136, 0], [1920, 1080]).is_none());
+        assert!(sanitize_constants([1136, 640], [0, 1080]).is_none());
+        assert!(sanitize_constants([1136, 640], [1920, 0]).is_none());
+
+        // HLSL source must compile cleanly via D3DCompile (cs_5_1).
+        let bytecode = crate::host::compile(SANITIZE_HLSL, s!("main"), s!("cs_5_1"))
+            .expect("pre-XeSS sanitizer HLSL must compile");
+        assert!(!bytecode.is_empty());
     }
 }

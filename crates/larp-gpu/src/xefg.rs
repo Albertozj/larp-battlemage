@@ -9,7 +9,7 @@
 //! - **Hazard B3 (Legacy-Only Inputs):** `xefgSwapChainD3D12TagFrameResource` records
 //!   legacy D3D12 `ResourceBarrier` transitions internally. Callers MUST NEVER pass an
 //!   Enhanced-Barrier title texture (`shown.texture`); only legacy-state layer textures
-//!   (from `hudless::presented` or a cached legacy-state scratch copy) are tagged.
+//!   (depth and motion-vector copies) are tagged, with `UI_MODE_AUTO` handling UI.
 //! - **Hazard B4 (Init Flag Mismatch):** Context initializes with `INIT_INVERTED_DEPTH`;
 //!   if the first active world frame reports different `(depth_inverted, vectors_jittered,
 //!   vectors_at_output)` bits, the host settles once and re-initializes the context with
@@ -56,13 +56,11 @@ pub(crate) const INIT_JITTERED_MV: u32 = 1 << 4;
 #[allow(dead_code)]
 const INIT_UITEXTURE_NOT_PREMUL_ALPHA: u32 = 1 << 5;
 
-const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
 
 const RV_ONLY_NOW: u32 = 1;
-const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
-const UI_COMPOSITION_STATE_ENABLED: u32 = 1;
+const UI_MODE_AUTO: u32 = 0;
 const LOG_WARNING: u32 = 2;
 
 const XELL_SIMULATION_START: u32 = 0;
@@ -214,7 +212,6 @@ struct Api {
     swap_chain_ptr: unsafe extern "C" fn(Handle, *const GUID, *mut *mut c_void) -> i32,
     properties: unsafe extern "C" fn(Handle, *mut Properties) -> i32,
     set_interpolated: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
-    set_ui_composition_state: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
     set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
     tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
@@ -437,13 +434,11 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
         }
     }
     let set_interpolated = opt_f!(fg, c"xefgSwapChainSetNumInterpolatedFrames");
-    let set_ui_composition_state = opt_f!(fg, c"xefgSwapChainSetUiCompositionState");
     tracing::info!(
         dir = %dir.display(),
         xefg = VERSION.get().map_or("?", String::as_str),
         xell = XELL_VERSION.get().map_or("?", String::as_str),
         multi_frame = set_interpolated.is_some(),
-        ui_comp_state_api = set_ui_composition_state.is_some(),
         "XeSS-FG + XeLL: libraries loaded"
     );
     Ok(Api {
@@ -455,7 +450,6 @@ fn load_from_dir(dir: &Path) -> Result<Api, String> {
         swap_chain_ptr: f!(fg, c"xefgSwapChainD3D12GetSwapChainPtr"),
         properties: f!(fg, c"xefgSwapChainGetProperties"),
         set_interpolated,
-        set_ui_composition_state,
         set_enabled: f!(fg, c"xefgSwapChainSetEnabled"),
         tag_resource: f!(fg, c"xefgSwapChainD3D12TagFrameResource"),
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
@@ -528,6 +522,7 @@ struct Running {
     enabled: bool,
     tagged: bool,
     slept: Option<u32>,
+    last_present: Option<std::time::Instant>,
     meter: Meter,
 }
 
@@ -658,19 +653,15 @@ pub(crate) fn swap_chain(
         temp_texture_heap: null_mut(),
         texture_heap_offset: 0,
         pipeline_library: null_mut(),
-        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
+        ui_mode: UI_MODE_AUTO,
     };
     let mut chain = null_mut();
-    let mut ui_comp_code: Option<i32> = None;
     // SAFETY: live handles; desc, factory, and queue outlive the call.
     let code = unsafe {
         (api.set_logging)(fg, LOG_WARNING, log, null_mut());
         (api.set_latency)(fg, xell);
         let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
         if code == SUCCESS {
-            if let Some(set_ui) = api.set_ui_composition_state {
-                ui_comp_code = Some(set_ui(fg, UI_COMPOSITION_STATE_ENABLED));
-            }
             (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain)
         } else {
             code
@@ -722,12 +713,11 @@ pub(crate) fn swap_chain(
         version = VERSION.get().map_or("?", String::as_str),
         xell_version = XELL_VERSION.get().map_or("?", String::as_str),
         init_flags = format_args!("{flags:#x}"),
-        ui_comp_result = ?ui_comp_code,
         asked = asked(),
         most = most + 1,
         back_buffer = format_args!("{}x{} format {}", desc.Width, desc.Height, desc.Format.0),
         multiplier = interpolated + 1,
-        ui_mode = "backbuffer_hudless",
+        ui_mode = "auto",
         "XeSS frame generation: its swap chain presents"
     );
     *held() = Some(Running {
@@ -740,6 +730,7 @@ pub(crate) fn swap_chain(
         enabled: false,
         tagged: false,
         slept: None,
+        last_present: None,
         meter: Meter::new(),
     });
     MADE.store(true, Relaxed);
@@ -754,6 +745,7 @@ pub(crate) fn before_resize() {
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
     r.tagged = false;
+    r.last_present = None;
     set_enabled(api, r, false);
 }
 
@@ -820,20 +812,33 @@ fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
 
 const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
+/// Clamps elapsed frame render time in milliseconds to a finite strictly-positive value (or `0.0`).
+fn frame_render_time_ms(elapsed_ms: f32) -> f32 {
+    if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+        elapsed_ms
+    } else {
+        0.0
+    }
+}
+
+fn elapsed_frame_ms(last_present: Option<std::time::Instant>, now: std::time::Instant) -> f32 {
+    last_present.map_or(0.0, |last| {
+        frame_render_time_ms(now.saturating_duration_since(last).as_secs_f32() * 1000.0)
+    })
+}
+
 /// Tags the frame about to be presented on `copy` (the present copy list, never split by
-/// `LARP_LIST_CUT`): depth, motion vectors, legacy-state pre-UI `hudless` texture, and camera
-/// constants.
+/// `LARP_LIST_CUT`): legacy-state depth, motion vectors, and camera/timing constants.
 ///
-/// **Hazard B3:** `hudless` MUST be a legacy-state layer resource (NEVER Enhanced-Barrier
-/// `shown.texture`). Passing `None` cleanly skips/pauses XeFG interpolation for this frame
-/// while keeping XeLL markers intact.
+/// With `UI_MODE_AUTO`, XeSS-FG handles UI automatically without `RES_HUDLESS_COLOR`, so
+/// `_hudless` is intentionally unused and frames without a hudless capture are never dropped.
 ///
 /// Returns any `(depth, vectors)` input textures taken so the caller can retire them after
 /// `copy` is submitted.
 pub(crate) fn tag(
     copy: &HostList,
     input: Option<XefgInputs>,
-    hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
+    _hudless: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, [u32; 2])>,
 ) -> Option<(ID3D12Resource, ID3D12Resource)> {
     let mut running = held();
     let Some(r) = running.as_mut() else {
@@ -873,11 +878,6 @@ pub(crate) fn tag(
             }
         }
     }
-    let Some((hudless_res, hudless_state, hudless_size)) = hudless else {
-        r.meter.untagged += 1;
-        set_enabled(api, r, false);
-        return input.map(|i| (i.depth, i.vectors));
-    };
     let Some(input) = input else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
@@ -899,7 +899,6 @@ pub(crate) fn tag(
     }
     if input.render.contains(&0)
         || input.vectors_size.contains(&0)
-        || hudless_size.contains(&0)
         || !input.jitter.iter().chain(&input.vectors_scale).all(|v| v.is_finite())
     {
         r.meter.untagged += 1;
@@ -917,13 +916,15 @@ pub(crate) fn tag(
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
     let motion_scale = input.vectors_scale.map(|v| if v == 0.0 || !v.is_finite() { 1.0 } else { v });
+    let now = std::time::Instant::now();
+    let frame_ms = if r.enabled { elapsed_frame_ms(r.last_present, now) } else { 0.0 };
     let constants = FrameConstants {
         view,
         projection,
         jitter: input.jitter,
         motion_scale,
         reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        frame_render_time: frame_ms,
     };
     {
         static TAGS: AtomicU64 = AtomicU64::new(0);
@@ -939,11 +940,11 @@ pub(crate) fn tag(
                 id,
                 vectors = format_args!("{} tagged {}x{}", desc(&input.vectors), input.vectors_size[0], input.vectors_size[1]),
                 depth = format_args!("{} tagged {}x{}", desc(&input.depth), input.render[0], input.render[1]),
-                hudless = format_args!("{} tagged {}x{} state {:#x}", desc(hudless_res), hudless_size[0], hudless_size[1], hudless_state.0),
                 input_state = format_args!("{:#x}", rest.0),
                 vectors_scale = format_args!("{} {}", motion_scale[0], motion_scale[1]),
                 jitter = format_args!("{:.3} {:.3}", input.jitter[0], input.jitter[1]),
                 reset = constants.reset_history,
+                frame_ms = format_args!("{frame_ms:.2}"),
                 flags = format_args!("depth_inverted {} jittered {} at_output {}", input.depth_inverted, input.vectors_jittered, input.vectors_at_output),
                 camera = input.camera.is_some(),
                 interpolated = r.interpolated,
@@ -958,9 +959,6 @@ pub(crate) fn tag(
         let mut code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_DEPTH, &input.depth, input.render, rest));
         if code == SUCCESS {
             code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
-        }
-        if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag_res(RES_HUDLESS_COLOR, hudless_res, hudless_size, hudless_state));
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
@@ -981,6 +979,7 @@ pub(crate) fn tag(
     clear_failed();
     r.tagged = true;
     set_enabled(api, r, true);
+    r.last_present = Some(now);
     Some((input.depth, input.vectors))
 }
 
@@ -1002,6 +1001,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         // SAFETY: live context.
         unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
         r.enabled = on;
+        r.last_present = None;
         if !on {
             r.meter.pauses += 1;
             LAST_SHOWN_PER_FRAME.store(1, Relaxed);
@@ -1124,5 +1124,33 @@ mod tests {
         assert_eq!(shown_per_frame_from_status(false, &ok_2x), 1);
         assert_eq!(shown_per_frame_from_status(true, &fg_disabled), 1);
         assert_eq!(shown_per_frame_from_status(true, &fg_error), 1);
+    }
+
+    #[test]
+    fn xefg_init_params_layout_and_ui_mode_auto() {
+        assert_eq!(size_of::<InitParams>(), 72);
+        assert_eq!(offset_of!(InitParams, ui_mode), 64);
+        assert_eq!(UI_MODE_AUTO, 0);
+    }
+
+    #[test]
+    fn xefg_frame_render_time_is_finite_and_non_negative() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(frame_render_time_ms(16.666), 16.666);
+        assert_eq!(frame_render_time_ms(0.0), 0.0);
+        assert_eq!(frame_render_time_ms(-0.0), 0.0);
+        assert_eq!(frame_render_time_ms(-12.5), 0.0);
+        assert_eq!(frame_render_time_ms(f32::NAN), 0.0);
+        assert_eq!(frame_render_time_ms(f32::INFINITY), 0.0);
+        assert_eq!(frame_render_time_ms(f32::NEG_INFINITY), 0.0);
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_micros(16_667);
+        assert_eq!(elapsed_frame_ms(None, t0), 0.0);
+        assert_eq!(elapsed_frame_ms(Some(t0), t0), 0.0);
+        assert_eq!(elapsed_frame_ms(Some(t1), t0), 0.0);
+        let dt = elapsed_frame_ms(Some(t0), t1);
+        assert!((dt - 16.667).abs() < 0.01, "unexpected dt {dt}");
     }
 }
