@@ -156,21 +156,66 @@ impl OpenEvents {
     }
 }
 
-/// Dropped title lists' host lists, kept for the run with `LARP_COMMAND_MEMORY=keep` (the
-/// default on an Intel card under Windows, [`keep_command_memory`]) so their command
-/// memory is never released while other lists run. Empty on every other host.
+/// Dropped title lists' recorded host lists, kept for the run with
+/// `LARP_COMMAND_MEMORY=keep` (the default on an Intel card under Windows,
+/// [`keep_command_memory`]) so their command memory is never released while
+/// other lists run (#2246). Empty on every other host. A dropped host that
+/// holds no recording ([`crate::host::HostList::released`]: the closed spare
+/// a submission left in the title list, or a new closed list) has no command
+/// memory to protect and goes back to [`IDLE`] for reuse instead
+/// ([`dropped_sink`]); only a host a title recorded into and never submitted
+/// stays here for the run.
 static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+
+/// Where a dropped title list's host list goes: back to [`IDLE`] when it was
+/// given back already ([`crate::host::HostList::released`], holding no
+/// allocator and nothing recorded since), so the next [`fresh_list`] /
+/// [`spare_list`] reuses it as it reuses every recycled list; otherwise —
+/// recorded into, submitted or not — into [`KEPT_DROPPED`] for the run, its
+/// command memory never released under [`keep_command_memory`] (#2246).
+/// Releasing a recorded host here instead would reset its allocator under a
+/// recording that never ran, which `HostList::release`'s contract (only once
+/// the last submission finished) does not cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DroppedSink {
+    Idle,
+    Kept,
+}
+
+fn dropped_sink(released: bool) -> DroppedSink {
+    if released {
+        DroppedSink::Idle
+    } else {
+        DroppedSink::Kept
+    }
+}
 
 impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
         if keep_command_memory() {
-            let mut kept = Vec::new();
+            let mut hosts = Vec::new();
             if let Some(host) = self.host.take() {
-                kept.push(Idle(host, 0));
+                hosts.push(host);
             }
-            for part in std::mem::take(&mut self.earlier) {
-                kept.push(Idle(part.host, 0));
+            hosts.extend(std::mem::take(&mut self.earlier).into_iter().map(|part| part.host));
+            let mut idle = Vec::new();
+            let mut kept = Vec::new();
+            for host in hosts {
+                match dropped_sink(host.released()) {
+                    DroppedSink::Idle => {
+                        let bytes = host.scratch_kept();
+                        idle.push(Idle(host, bytes));
+                    }
+                    DroppedSink::Kept => kept.push(Idle(host, 0)),
+                }
+            }
+            if !idle.is_empty() {
+                let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for item in idle {
+                    pool.1 += item.1;
+                    pool.0.push(item);
+                }
             }
             if !kept.is_empty() {
                 KEPT_DROPPED.lock().unwrap_or_else(|e| e.into_inner()).extend(kept);
@@ -5612,6 +5657,18 @@ mod list_cut_tests {
         assert_eq!(close(t_cut), S_OK);
         assert!(!l_cut.earlier[0].host.foldable(), "earlier cut part must never fold");
         assert!(!l_cut.host.as_ref().unwrap().foldable(), "trailing part of cut list must never fold");
+    }
+
+    #[test]
+    fn dropped_sink_recycles_only_released_hosts() {
+        // A host already given back (the closed spare a submission left in
+        // the title list) holds no recording: it rejoins IDLE for reuse
+        // instead of leaking for the run.
+        assert_eq!(dropped_sink(true), DroppedSink::Idle);
+        // A host a title recorded into (its allocator lease still held) is
+        // never released or reused on drop: its command memory stays kept
+        // for the run (#2246, `keep_command_memory`).
+        assert_eq!(dropped_sink(false), DroppedSink::Kept);
     }
 
     #[test]
