@@ -33,7 +33,10 @@ static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
 static CORNER: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The shade's strength in percent (`u8::MAX` unread).
 static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
-/// The background's colour, an index into [`COLOURS`] (`u8::MAX` unread).
+/// Sentinel stored in [`COLOUR`] when `"auto"` (or a removed legacy key) is active,
+/// resolving dynamically from the host GPU vendor on read.
+const AUTO: u8 = u8::MAX - 1;
+/// The background's colour: an index into [`COLOURS`], [`AUTO`], or `u8::MAX` (unread).
 static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
 
 /// Active overlay / menu theme derived from [`COLOURS`] and [`ACCENTS`].
@@ -44,55 +47,76 @@ pub struct Theme {
     pub accent: [u8; 3],
 }
 
-/// The background's colours by their keys in the menu's file, black first (the default); each at
+/// The background's concrete colours by their keys in the menu's file; each at
 /// its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
-pub const COLOURS: [(&str, [[f32; 3]; 4]); 13] = [
-    ("black", [[8.0, 10.0, 16.0], [22.0, 24.0, 32.0], [6.0, 8.0, 12.0], [12.0, 14.0, 20.0]]),
+pub const COLOURS: [(&str, [[f32; 3]; 4]); 4] = [
     ("cobalt", [[8.0, 12.0, 20.0], [18.0, 36.0, 62.0], [6.0, 9.0, 16.0], [12.0, 22.0, 40.0]]),
     ("emerald", [[11.0, 22.0, 32.0], [20.0, 56.0, 52.0], [8.0, 16.0, 26.0], [16.0, 42.0, 40.0]]),
     ("crimson", [[14.0, 10.0, 12.0], [48.0, 16.0, 26.0], [10.0, 7.0, 9.0], [30.0, 12.0, 18.0]]),
-    ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
     ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
-    ("navy", [[14.0, 24.0, 58.0], [32.0, 52.0, 104.0], [10.0, 18.0, 44.0], [18.0, 30.0, 70.0]]),
-    ("petrol", [[8.0, 50.0, 60.0], [18.0, 88.0, 100.0], [6.0, 38.0, 46.0], [10.0, 58.0, 68.0]]),
-    ("forest", [[16.0, 52.0, 30.0], [34.0, 90.0, 52.0], [12.0, 40.0, 22.0], [20.0, 58.0, 34.0]]),
-    ("wine", [[76.0, 14.0, 30.0], [124.0, 30.0, 52.0], [58.0, 10.0, 22.0], [86.0, 18.0, 34.0]]),
-    ("violet", [[52.0, 26.0, 96.0], [90.0, 52.0, 150.0], [40.0, 18.0, 76.0], [60.0, 30.0, 106.0]]),
-    ("brown", [[64.0, 40.0, 22.0], [104.0, 70.0, 42.0], [50.0, 30.0, 16.0], [72.0, 46.0, 26.0]]),
-    ("midnight", [[10.0, 12.0, 30.0], [26.0, 30.0, 64.0], [6.0, 8.0, 22.0], [14.0, 16.0, 38.0]]),
 ];
 
 /// Dynamic accent RGB paired 1:1 with [`COLOURS`].
-pub const ACCENTS: [(&str, [u8; 3]); 13] = [
-    ("black", [56, 189, 248]),     // #38BDF8
+pub const ACCENTS: [(&str, [u8; 3]); 4] = [
     ("cobalt", [56, 189, 248]),    // #38BDF8 Arc Cobalt
     ("emerald", [52, 211, 153]),   // #34D399 Emerald
     ("crimson", [244, 63, 94]),    // #F43F5E Radeon Crimson
-    ("plum", [232, 121, 249]),     // #E879F9 Orchid
     ("graphite", [148, 163, 184]), // #94A3B8 Slate
-    ("navy", [96, 165, 250]),      // #60A5FA Royal Blue
-    ("petrol", [45, 212, 191]),    // #2DD4BF Teal
-    ("forest", [74, 222, 128]),    // #4ADE80 Forest Green
-    ("wine", [251, 113, 133]),     // #FB7185 Rose Wine
-    ("violet", [167, 139, 250]),   // #A78BFA Violet
-    ("brown", [251, 191, 36]),     // #FBBF24 Warm Amber
-    ("midnight", [129, 140, 248]), // #818CF8 Indigo
 ];
 
-/// Accent RGB for a named `panel_color` key (falls back to the default accent).
+const VENDOR_AMD: u32 = 0x1002;
+const VENDOR_NVIDIA: u32 = 0x10de;
+
+/// Resolves `"auto"` to an index in [`COLOURS`] from the active GPU vendor:
+/// Intel -> `cobalt`, AMD -> `crimson`, NVIDIA -> `emerald`, unknown -> `graphite`.
+fn auto_index_for(is_intel: bool, is_amd: bool, vendor: u32) -> usize {
+    if is_intel || vendor == crate::host::INTEL {
+        0 // cobalt
+    } else if is_amd {
+        2 // crimson
+    } else if vendor == VENDOR_NVIDIA {
+        1 // emerald
+    } else {
+        3 // graphite
+    }
+}
+
+fn active_auto_index() -> usize {
+    let vendor = crate::host::host_vendor();
+    let is_intel = crate::host::is_intel() || crate::host::is_intel_vendor();
+    let is_amd = crate::host::host_if_initialized().map_or(vendor == VENDOR_AMD, |h| h.is_amd());
+    auto_index_for(is_intel, is_amd, vendor)
+}
+
+fn colour_slot_of(value: &str) -> u8 {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return AUTO;
+    }
+    COLOURS.iter().position(|c| c.0 == trimmed).map_or(AUTO, |idx| idx as u8)
+}
+
+/// Accent RGB for a named `panel_color` key (`"auto"` and removed legacy keys resolve by GPU vendor).
 pub fn accent_for(key: &str) -> [u8; 3] {
     let key = key.trim();
-    ACCENTS.iter().find(|(k, _)| *k == key).map_or(ACCENTS[0].1, |(_, rgb)| *rgb)
+    ACCENTS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or_else(|| ACCENTS[active_auto_index()].1, |(_, rgb)| *rgb)
 }
 
 fn colour_index() -> usize {
-    let mut i = COLOUR.load(Ordering::Relaxed);
-    if i == u8::MAX {
+    let mut slot = COLOUR.load(Ordering::Relaxed);
+    if slot == u8::MAX {
         let wanted = var("panel_color").unwrap_or_default();
-        i = COLOURS.iter().position(|c| c.0 == wanted.trim()).unwrap_or(0) as u8;
-        COLOUR.store(i, Ordering::Relaxed);
+        slot = colour_slot_of(&wanted);
+        COLOUR.store(slot, Ordering::Relaxed);
     }
-    usize::from(i).min(COLOURS.len() - 1)
+    if slot == AUTO {
+        active_auto_index()
+    } else {
+        usize::from(slot).min(COLOURS.len() - 1)
+    }
 }
 
 /// The active theme (key, corner background gradient, and accent RGB).
@@ -198,7 +222,7 @@ pub fn set(key: &str, value: &str) -> bool {
         "panel_corner" => CORNER.store(corner_of(value), Ordering::Relaxed),
         "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Relaxed),
         "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
-        "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),
+        "panel_color" => COLOUR.store(colour_slot_of(value), Ordering::Relaxed),
         _ => {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1u32 << part as u32;
@@ -228,17 +252,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colours_include_cobalt_emerald_and_crimson_with_matching_accents() {
+    fn colours_have_four_palettes_with_matching_accents() {
+        assert_eq!(COLOURS.len(), 4);
         assert_eq!(COLOURS.len(), ACCENTS.len());
+        let expected_keys = ["cobalt", "emerald", "crimson", "graphite"];
         for (idx, (key, _)) in COLOURS.iter().enumerate() {
+            assert_eq!(*key, expected_keys[idx]);
             assert_eq!(ACCENTS[idx].0, *key, "COLOURS and ACCENTS must align at {idx}");
         }
-        assert!(COLOURS.iter().any(|(k, _)| *k == "cobalt"));
-        assert!(COLOURS.iter().any(|(k, _)| *k == "emerald"));
-        assert!(COLOURS.iter().any(|(k, _)| *k == "crimson"));
         assert_eq!(accent_for("cobalt"), [0x38, 0xBD, 0xF8]);
         assert_eq!(accent_for("emerald"), [0x34, 0xD3, 0x99]);
         assert_eq!(accent_for("crimson"), [0xF4, 0x3F, 0x5E]);
+        assert_eq!(accent_for("graphite"), [0x94, 0xA3, 0xB8]);
+    }
+
+    #[test]
+    fn auto_resolution_matches_gpu_vendor_and_legacy_keys_fall_back_cleanly() {
+        // Pure GPU vendor resolution.
+        assert_eq!(COLOURS[auto_index_for(true, false, crate::host::INTEL)].0, "cobalt");
+        assert_eq!(COLOURS[auto_index_for(false, false, crate::host::INTEL)].0, "cobalt");
+        assert_eq!(COLOURS[auto_index_for(false, true, VENDOR_AMD)].0, "crimson");
+        assert_eq!(COLOURS[auto_index_for(false, false, VENDOR_NVIDIA)].0, "emerald");
+        assert_eq!(COLOURS[auto_index_for(false, false, 0)].0, "graphite");
+        assert_eq!(COLOURS[auto_index_for(false, false, 0x1414)].0, "graphite");
+        // DXVK reporting NVIDIA with AMD's PCI vendor ID must not force crimson when !is_amd.
+        assert_eq!(COLOURS[auto_index_for(false, false, VENDOR_AMD)].0, "graphite");
+
+        // Slot mapping for all 5 supported keys and every removed legacy key.
+        assert_eq!(colour_slot_of("cobalt"), 0);
+        assert_eq!(colour_slot_of("emerald"), 1);
+        assert_eq!(colour_slot_of("crimson"), 2);
+        assert_eq!(colour_slot_of("graphite"), 3);
+        assert_eq!(colour_slot_of("auto"), AUTO);
+        assert_eq!(colour_slot_of("AUTO"), AUTO);
+        assert_eq!(colour_slot_of(""), AUTO);
+        for legacy in ["black", "plum", "brown", "navy", "petrol", "forest", "wine", "violet", "midnight"] {
+            assert_eq!(colour_slot_of(legacy), AUTO, "legacy key {legacy:?} must map to AUTO");
+        }
+
+        // Live set() + colour() round-trip across concrete keys, auto, and legacy keys.
+        let prev = COLOUR.load(Ordering::Relaxed);
+        for key in ["cobalt", "emerald", "crimson", "graphite"] {
+            assert!(set("panel_color", key));
+            assert_eq!(colour().key, key);
+            assert_eq!(colour().accent, accent_for(key));
+        }
+        let expected_auto = COLOURS[active_auto_index()].0;
+        for key in ["auto", "black", "plum", "midnight"] {
+            assert!(set("panel_color", key));
+            assert_eq!(colour().key, expected_auto, "{key:?} should resolve to active GPU auto palette");
+        }
+        COLOUR.store(prev, Ordering::Relaxed);
     }
 
     #[test]

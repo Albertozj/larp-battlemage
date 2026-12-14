@@ -996,19 +996,11 @@ pub const STARTS: &[Start] = &[
         key: "panel_color",
         store: Store::Menu,
         values: &[
-            ("black", "look.color.black"),
+            ("auto", "look.color.auto"),
             ("cobalt", "look.color.cobalt"),
             ("emerald", "look.color.emerald"),
             ("crimson", "look.color.crimson"),
-            ("plum", "look.color.plum"),
             ("graphite", "look.color.graphite"),
-            ("navy", "look.color.navy"),
-            ("petrol", "look.color.petrol"),
-            ("forest", "look.color.forest"),
-            ("wine", "look.color.wine"),
-            ("violet", "look.color.violet"),
-            ("brown", "look.color.brown"),
-            ("midnight", "look.color.midnight"),
         ],
         first: Some("LARP_PANEL_COLOR"),
     },
@@ -1297,9 +1289,16 @@ mod renamed_tests {
         assert_eq!(scale.values[default_start_index(scale)].0, "100");
         let color = STARTS.iter().find(|s| s.key == "panel_color").expect("panel_color");
         assert_eq!(default_start_index(color), 0);
-        assert!(color.values.contains(&("cobalt", "look.color.cobalt")));
-        assert!(color.values.contains(&("emerald", "look.color.emerald")));
-        assert!(color.values.contains(&("crimson", "look.color.crimson")));
+        assert_eq!(
+            color.values,
+            &[
+                ("auto", "look.color.auto"),
+                ("cobalt", "look.color.cobalt"),
+                ("emerald", "look.color.emerald"),
+                ("crimson", "look.color.crimson"),
+                ("graphite", "look.color.graphite"),
+            ]
+        );
         for key in ["panel_graph", "panel_vram", "panel_fg"] {
             let toggle = STARTS.iter().find(|s| s.key == key).expect(key);
             assert_eq!(toggle.first, None, "{key} must not introduce a new env var");

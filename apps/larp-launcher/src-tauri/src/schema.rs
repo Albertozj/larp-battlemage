@@ -286,9 +286,12 @@ mod tests {
             .iter()
             .find(|s| s.key == "panel_color")
             .expect("panel_color present");
-        assert!(color.values.iter().any(|c| c.value == "cobalt"));
-        assert!(color.values.iter().any(|c| c.value == "emerald"));
-        assert!(color.values.iter().any(|c| c.value == "crimson"));
+        assert_eq!(color.default_value, "auto");
+        assert_eq!(color.values.len(), 5);
+        assert_eq!(
+            color.values.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            vec!["auto", "cobalt", "emerald", "crimson", "graphite"]
+        );
 
         for key in ["panel_graph", "panel_vram", "panel_fg"] {
             let toggle = bundle

@@ -812,13 +812,14 @@ struct Sum {
     longest: u64,
 }
 
-/// Per-mark and per-render-phase [`Sum`]s collected together for one host queue
-/// since the last report, kept under one lock so updates and report snapshots
-/// always cover the same completed lists.
+/// Per-mark, per-render-phase, and per-(phase, mark) [`Sum`]s collected together
+/// for one host queue since the last report, kept under one lock so updates and
+/// report snapshots always cover the same completed lists.
 #[derive(Default)]
 struct QueueSums {
     marks: std::collections::HashMap<String, Sum>,
     phases: std::collections::HashMap<&'static str, Sum>,
+    phase_marks: std::collections::HashMap<&'static str, std::collections::HashMap<String, Sum>>,
 }
 
 /// [`QueueSums`] per host queue.
@@ -847,10 +848,8 @@ fn accumulate_phase_spans(
     }
 }
 
-/// Adds a landed list's per-mark and per-phase stretches to `queue` atomically.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.get_or_insert_with(Default::default);
+/// Adds a landed list's per-mark, per-phase, and per-(phase, mark) stretches into `entry`.
+fn accumulate_into(entry: &mut QueueSums, marks: &[Mark], t: &[u64]) {
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match entry.marks.get_mut(mark.name.as_ref()) {
@@ -860,8 +859,48 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+
+        let scope = mark.scope.unwrap_or(OUTSIDE_PHASES);
+        let by_name = entry.phase_marks.entry(scope).or_default();
+        let ps = match by_name.get_mut(mark.name.as_ref()) {
+            Some(s) => s,
+            None => by_name.entry(mark.name.as_ref().to_owned()).or_default(),
+        };
+        ps.stretches += 1;
+        ps.ticks += ticks;
+        ps.longest = ps.longest.max(ticks);
     }
     accumulate_phase_spans(&mut entry.phases, marks, t);
+}
+
+/// Adds a landed list's per-mark, per-phase, and per-(phase, mark) stretches to `queue` atomically.
+fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+    let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get_or_insert_with(Default::default);
+    accumulate_into(entry, marks, t);
+}
+
+fn format_top_work_by_phase(
+    phases_all: &[(f64, f64, f64, String)],
+    phase_marks_all: &mut std::collections::HashMap<String, Vec<(f64, String)>>,
+) -> Vec<String> {
+    phases_all
+        .iter()
+        .take(5)
+        .filter_map(|(_, _, _, phase_key)| {
+            let marks = phase_marks_all.get_mut(phase_key)?;
+            if marks.is_empty() {
+                return None;
+            }
+            marks.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let top: Vec<String> = marks
+                .iter()
+                .take(4)
+                .map(|(ms, name)| format!("{name} {ms:.3}"))
+                .collect();
+            Some(format!("{phase_key} [{}]", top.join(", ")))
+        })
+        .collect()
 }
 
 /// Drains a queue's per-mark and per-phase sums in one atomic snapshot.
@@ -1010,13 +1049,14 @@ pub(crate) fn report() {
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     let mut phases_all: Vec<(f64, f64, f64, String)> = Vec::new();
+    let mut phase_marks_all: std::collections::HashMap<String, Vec<(f64, String)>> = Default::default();
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(QueueSums { marks: sums, phases: phase_sums }) = take_sums(queue) else {
+        let Some(QueueSums { marks: sums, phases: phase_sums, phase_marks }) = take_sums(queue) else {
             continue;
         };
         let Some(hz) = hz else {
@@ -1030,6 +1070,10 @@ pub(crate) fn report() {
                 .into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
         );
+        for (phase, by_name) in phase_marks {
+            let entry = phase_marks_all.entry(format!("{phase}{tag}")).or_default();
+            entry.extend(by_name.into_iter().map(|(name, s)| (ms(s.ticks) / frames, name)));
+        }
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
@@ -1112,6 +1156,14 @@ pub(crate) fn report() {
              (stretches a frame, the longest stretch in ms): {}",
             by_phase.join("; ")
         );
+        let top_work = format_top_work_by_phase(&phases_all, &mut phase_marks_all);
+        if !top_work.is_empty() {
+            tracing::info!(
+                "the card's top work inside each render phase (LARP_CARD_TIMES), per frame over {frames:.0} frames as \
+                 ms a frame: {}",
+                top_work.join("; ")
+            );
+        }
     }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
@@ -1374,7 +1426,7 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod phase_tests {
-    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans, sum, take_sums};
+    use super::{Mark, OUTSIDE_PHASES, QueueSums, accumulate_into, accumulate_phase_spans, format_top_work_by_phase, sum, take_sums};
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1469,9 +1521,19 @@ mod phase_tests {
             if let Some(snapshot) = take_sums(queue) {
                 let mark_ticks: u64 = snapshot.marks.values().map(|s| s.ticks).sum();
                 let phase_ticks: u64 = snapshot.phases.values().map(|s| s.ticks).sum();
+                let phase_mark_ticks: u64 = snapshot
+                    .phase_marks
+                    .values()
+                    .flat_map(|by_name| by_name.values())
+                    .map(|s| s.ticks)
+                    .sum();
                 assert_eq!(
                     mark_ticks, phase_ticks,
                     "per-mark and per-phase totals diverged across a report snapshot boundary"
+                );
+                assert_eq!(
+                    mark_ticks, phase_mark_ticks,
+                    "per-mark and per-(phase, name) totals diverged across a report snapshot boundary"
                 );
                 total_mark_ticks += mark_ticks;
                 total_phase_ticks += phase_ticks;
@@ -1488,5 +1550,76 @@ mod phase_tests {
         let expected_ticks = ITERS * (530 - 100);
         assert_eq!(total_mark_ticks, expected_ticks);
         assert_eq!(total_phase_ticks, expected_ticks);
+    }
+
+    #[test]
+    fn phase_marks_cross_tab_aggregates_per_scope_and_name_across_phases() {
+        const P58: &str = "phase 58";
+        const P78: &str = "phase 78: post";
+
+        let marks = [
+            Mark { scope: Some(P58), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { scope: Some(P58), name: Cow::Borrowed("barriers") },
+            Mark { scope: Some(P78), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { scope: Some(P78), name: Cow::Borrowed("cs fog") },
+            Mark { scope: None, name: Cow::Borrowed("barriers") },
+            Mark { scope: Some(P58), name: Cow::Borrowed("draws: vs a + ps b") },
+        ];
+        let t = [0u64, 100, 130, 330, 380, 405, 555];
+        let mut snapshot = QueueSums::default();
+        accumulate_into(&mut snapshot, &marks, &t);
+
+        let p58 = snapshot.phase_marks.get(P58).expect("phase 58 present");
+        let p58_draw = p58.get("draws: vs a + ps b").copied().expect("p58 draw");
+        assert_eq!(p58_draw.stretches, 2);
+        assert_eq!(p58_draw.ticks, 100 + 150);
+        assert_eq!(p58_draw.longest, 150);
+        let p58_barriers = p58.get("barriers").copied().expect("p58 barriers");
+        assert_eq!(p58_barriers.stretches, 1);
+        assert_eq!(p58_barriers.ticks, 30);
+
+        let p78 = snapshot.phase_marks.get(P78).expect("phase 78 present");
+        let p78_draw = p78.get("draws: vs a + ps b").copied().expect("p78 draw");
+        assert_eq!(p78_draw.stretches, 1);
+        assert_eq!(p78_draw.ticks, 200);
+        let p78_fog = p78.get("cs fog").copied().expect("p78 fog");
+        assert_eq!(p78_fog.stretches, 1);
+        assert_eq!(p78_fog.ticks, 50);
+
+        let outside = snapshot.phase_marks.get(OUTSIDE_PHASES).expect("outside present");
+        let out_barriers = outside.get("barriers").copied().expect("outside barriers");
+        assert_eq!(out_barriers.stretches, 1);
+        assert_eq!(out_barriers.ticks, 25);
+
+        let phases_all = vec![
+            (5.0, 2.0, 3.0, "phase 58".to_owned()),
+            (4.0, 1.0, 2.0, "phase 78".to_owned()),
+            (3.0, 1.0, 1.5, "phase 3".to_owned()),
+            (2.0, 1.0, 1.0, "phase 4".to_owned()),
+            (1.0, 1.0, 0.5, "phase 5".to_owned()),
+            (0.5, 1.0, 0.2, "phase 6".to_owned()),
+        ];
+        let mut by_phase = HashMap::from([
+            (
+                "phase 58".to_owned(),
+                vec![
+                    (0.5, "m5".to_owned()),
+                    (2.5, "m1".to_owned()),
+                    (1.5, "m2".to_owned()),
+                    (0.9, "m3".to_owned()),
+                    (0.7, "m4".to_owned()),
+                ],
+            ),
+            ("phase 78".to_owned(), vec![(2.0, "draws".to_owned())]),
+            ("phase 3".to_owned(), vec![(1.0, "a".to_owned())]),
+            ("phase 4".to_owned(), vec![(1.0, "b".to_owned())]),
+            ("phase 5".to_owned(), vec![(1.0, "c".to_owned())]),
+            ("phase 6".to_owned(), vec![(0.5, "d".to_owned())]),
+        ]);
+        let lines = format_top_work_by_phase(&phases_all, &mut by_phase);
+        assert_eq!(lines.len(), 5, "capped to top 5 phases");
+        assert_eq!(lines[0], "phase 58 [m1 2.500, m2 1.500, m3 0.900, m4 0.700]");
+        assert_eq!(lines[1], "phase 78 [draws 2.000]");
+        assert!(!lines.iter().any(|l| l.starts_with("phase 6")));
     }
 }

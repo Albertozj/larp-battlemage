@@ -679,22 +679,15 @@ function PanelColorRow({ startKey }: { startKey: string }) {
   const ctx = useLauncher();
   const start = ctx.schema?.starts.find((s) => s.key === startKey);
   if (!start) return null;
-  const current = ctx.currentValue(startKey) ?? start.defaultValue;
+  const rawCurrent = ctx.currentValue(startKey) ?? start.defaultValue;
+  const current = start.values.some((v) => v.value === rawCurrent) ? rawCurrent : start.defaultValue;
   const activeEnvVal = start.first ? ctx.activeEnv[start.first] : undefined;
   const swatches: Record<string, string> = {
-    black: "#111827",
+    auto: "linear-gradient(135deg, #38bdf8 0%, #34d399 50%, #f43f5e 100%)",
     cobalt: "#38bdf8",
     emerald: "#34d399",
     crimson: "#f43f5e",
-    plum: "#581c87",
-    graphite: "#374151",
-    navy: "#1e3a8a",
-    petrol: "#0f766e",
-    forest: "#166534",
-    wine: "#7f1d1d",
-    violet: "#6d28d9",
-    brown: "#92400e",
-    midnight: "#0b1220",
+    graphite: "#94a3b8",
   };
   return (
     <RowShell
