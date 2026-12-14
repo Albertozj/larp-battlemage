@@ -689,7 +689,7 @@ mod tests {
     fn intel_forms_exact_f16_changes_the_translation_identity() {
         use larp_shader::emit::{
             INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
-            INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
+            INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
             INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS,
             INTEL_WAVE64_BALLOT_CACHE,
         };
@@ -730,6 +730,26 @@ mod tests {
         assert_ne!(
             only_scalar_fuse, only_raw_fuse,
             "bit 512 and bit 1024 must produce distinct manifest translation identities"
+        );
+        let only_native_f16 = translation_settings_for(0, None, INTEL_NATIVE_F16, false);
+        let exact_and_native_f16 =
+            translation_settings_for(0, None, INTEL_EXACT_F16 | INTEL_NATIVE_F16, false);
+        assert_ne!(zero, only_native_f16, "setting bit 2048 must change manifest translation identity");
+        assert_ne!(
+            only_f16, only_native_f16,
+            "bit 32 and bit 2048 must produce distinct manifest translation identities"
+        );
+        assert_ne!(
+            only_raw_fuse, only_native_f16,
+            "bit 1024 and bit 2048 must produce distinct manifest translation identities"
+        );
+        assert_ne!(
+            zero, exact_and_native_f16,
+            "setting bits 32|2048 must change manifest translation identity"
+        );
+        assert_ne!(
+            only_f16, exact_and_native_f16,
+            "toggling bit 2048 alongside bit 32 must change manifest translation identity"
         );
 
         let base = INTEL_COMMITTED_GUARD
@@ -774,6 +794,18 @@ mod tests {
                 | INTEL_RAW_LOAD_FUSE,
             false,
         );
+        let base_with_native_f16 = translation_settings_for(
+            0,
+            None,
+            base | INTEL_EXACT_F16
+                | INTEL_PERM_UBFE
+                | INTEL_WAVE64_BALLOT_CACHE
+                | INTEL_KEEP_OLD
+                | INTEL_SCALAR_LOAD_FUSE
+                | INTEL_RAW_LOAD_FUSE
+                | INTEL_NATIVE_F16,
+            false,
+        );
         assert_ne!(zero, base_id);
         assert_ne!(base_id, base_with_f16, "toggling bit 32 must change manifest translation identity");
         assert_ne!(
@@ -795,6 +827,10 @@ mod tests {
         assert_ne!(
             base_with_scalar, base_with_all,
             "toggling bit 1024 must change manifest translation identity"
+        );
+        assert_ne!(
+            base_with_all, base_with_native_f16,
+            "toggling bit 2048 must change manifest translation identity"
         );
     }
 

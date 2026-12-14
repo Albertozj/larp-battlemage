@@ -585,8 +585,8 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
 fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     use larp_shader::emit::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
-        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE, INTEL_RAY_ORDERED,
-        INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
+        INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
     };
     let zero_a = build_for(0, false);
     let zero_b = build_for(0, false);
@@ -622,6 +622,26 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
         "bit 512 and bit 1024 must produce distinct shader_cache build keys"
     );
 
+    let only_native_f16 = build_for(INTEL_NATIVE_F16, false);
+    let exact_and_native_f16 = build_for(INTEL_EXACT_F16 | INTEL_NATIVE_F16, false);
+    assert_ne!(zero_a, only_native_f16, "setting bit 2048 must change shader_cache build key");
+    assert_ne!(
+        only_f16, only_native_f16,
+        "bit 32 and bit 2048 must produce distinct shader_cache build keys"
+    );
+    assert_ne!(
+        only_raw_fuse, only_native_f16,
+        "bit 1024 and bit 2048 must produce distinct shader_cache build keys"
+    );
+    assert_ne!(
+        zero_a, exact_and_native_f16,
+        "setting bits 32|2048 must change shader_cache build key"
+    );
+    assert_ne!(
+        only_f16, exact_and_native_f16,
+        "toggling bit 2048 alongside bit 32 must change shader_cache build key"
+    );
+
     let base = INTEL_COMMITTED_GUARD
         | INTEL_TABLE_ATOMICS
         | INTEL_LDS_WAVE_FENCE
@@ -652,6 +672,16 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
             | INTEL_RAW_LOAD_FUSE,
         false,
     );
+    let base_with_native_f16 = build_for(
+        base | INTEL_EXACT_F16
+            | INTEL_PERM_UBFE
+            | INTEL_WAVE64_BALLOT_CACHE
+            | INTEL_KEEP_OLD
+            | INTEL_SCALAR_LOAD_FUSE
+            | INTEL_RAW_LOAD_FUSE
+            | INTEL_NATIVE_F16,
+        false,
+    );
     assert_ne!(zero_a, base_key);
     assert_ne!(base_key, base_with_f16, "toggling bit 32 on Intel forms must change shader_cache build key");
     assert_ne!(
@@ -673,6 +703,10 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     assert_ne!(
         base_with_scalar, base_with_all,
         "toggling bit 1024 on Intel forms must change shader_cache build key"
+    );
+    assert_ne!(
+        base_with_all, base_with_native_f16,
+        "toggling bit 2048 on Intel forms must change shader_cache build key"
     );
 }
 

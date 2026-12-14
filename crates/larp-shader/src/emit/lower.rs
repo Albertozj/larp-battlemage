@@ -2487,6 +2487,7 @@ fn host_amd_windows_for(amd: bool, wine: bool) -> bool {
 }
 
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
 /// default that follows it: `LARP_NO_LIVE_QUADS` under Windows (`super::live_quads_host`).
@@ -2498,6 +2499,16 @@ pub fn set_host_intel(on: bool) {
 /// Whether [`set_host_intel`] said the host GPU is Intel.
 pub(super) fn host_is_intel() -> bool {
     HOST_IS_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator whether the host GPU supports `D3D12_OPTIONS4::Native16BitShaderOpsSupported`.
+pub fn set_host_native_f16(supported: bool) {
+    HOST_NATIVE_F16.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_native_f16`] said the host GPU supports native 16-bit shader ops.
+pub(super) fn host_native_f16() -> bool {
+    HOST_NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The forms of a translation that are for an Intel card under Windows only (Intel's driver
@@ -2541,6 +2552,10 @@ pub const INTEL_SCALAR_LOAD_FUSE: u32 = 512;
 /// same-block `rawBufferLoad` calls (`align = 4`, proven non-wrapping offsets) into wider
 /// 2..=4 dword loads on Windows Intel (`C2`).
 pub const INTEL_RAW_LOAD_FUSE: u32 = 1024;
+/// See [`native_f16`]: 1-op SM 6.2 `fptrunc float to half` for non-constant RNE (`!rtz`)
+/// `f16_bits` lowering on Windows Intel, hard-clamped by `intel && !wine && host_native_f16()`
+/// (RTZ continues to use [`INTEL_EXACT_F16`]'s `f16_bits_rtz_split`).
+pub const INTEL_NATIVE_F16: u32 = 2048;
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2586,6 +2601,12 @@ fn lds_wave_fence_for(asked: Option<LdsWaveFenceMode>, intel: bool, wine: bool) 
     } else {
         LdsWaveFenceMode::Off
     })
+}
+
+/// Effective [`INTEL_NATIVE_F16`] bit for the given host: on only for Windows Intel with
+/// hardware `D3D12_OPTIONS4::Native16BitShaderOpsSupported` (`intel && !wine && native16_cap`).
+fn native_f16_for(intel: bool, wine: bool, native16_cap: bool) -> bool {
+    intel && !wine && native16_cap
 }
 
 /// Canonicalize `INTEL_*` form bits: clear [`INTEL_LDS_WAVE_FENCE_COALESCED`] whenever
@@ -2657,7 +2678,7 @@ pub fn intel_forms() -> u32 {
             parse_lds_wave_fence(std::env::var("LARP_LDS_WAVE_FENCE").ok().as_deref()),
         )
     });
-    let (intel, wine) = (host_is_intel(), super::on_wine());
+    let (intel, wine, native16_cap) = (host_is_intel(), super::on_wine(), host_native_f16());
     let mut forms = 0u32;
     for (bit, asked) in [INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_RAY_ORDERED]
         .into_iter()
@@ -2679,6 +2700,9 @@ pub fn intel_forms() -> u32 {
             | INTEL_KEEP_OLD
             | INTEL_SCALAR_LOAD_FUSE
             | INTEL_RAW_LOAD_FUSE;
+    }
+    if native_f16_for(intel, wine, native16_cap) {
+        forms |= INTEL_NATIVE_F16;
     }
     normalize_intel_forms(forms)
 }
@@ -2707,6 +2731,12 @@ pub(super) fn keep_old_elision() -> bool {
 /// ([`Lower::f16_bits_rne`] for RNE, [`Lower::f16_bits_rtz_split`] for RTZ) on Windows Intel.
 pub(super) fn exact_f16() -> bool {
     intel_forms() & INTEL_EXACT_F16 != 0
+}
+
+/// [`INTEL_NATIVE_F16`]: use 1-op SM 6.2 `fptrunc float to half` for non-constant RNE (`!rtz`)
+/// `f16_bits` lowering on Windows Intel with `Native16BitShaderOpsSupported`.
+pub(super) fn native_f16() -> bool {
+    intel_forms() & INTEL_NATIVE_F16 != 0
 }
 
 /// [`INTEL_PERM_UBFE`]: lower multi-byte constant `v_perm_b32` (with no sign-fill bytes) via
@@ -5985,15 +6015,31 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        // On Windows Intel (`INTEL_EXACT_F16`), lower non-constant inputs with conversion-free
-        // exact FP32/I32 ops (17-op RNE via plain `fadd`, 18-op NaN-payload-exact RTZ split).
-        // Constants keep the integer path, which the clean-up folds to a single constant.
-        if exact_f16() && self.s.m.float_k(f).is_none() {
-            return if rtz {
-                self.f16_bits_rtz_split(f)
-            } else {
-                self.f16_bits_rne(f)
-            };
+        // Constants keep the integer path, which the clean-up folds to a single constant
+        // (and never pulls in SM 6.2 native 16-bit flags for dead/constant conversions).
+        if self.s.m.float_k(f).is_none() {
+            // On Windows Intel with `Native16BitShaderOpsSupported` (`INTEL_NATIVE_F16`),
+            // lower non-constant RNE (`!rtz`) via 1-op SM 6.2 `fptrunc float to half` so
+            // heavy f16-packing shaders avoid Xe2 GRF spilling. `SFI0::UseNativeLowPrecision`
+            // and native datalayout are derived post-opt in `Shader::finish`.
+            if !rtz && native_f16() {
+                let c = self.cur;
+                let half_ty = self.s.m.half();
+                let i16_ty = self.s.m.int(16);
+                let h = self.s.m.cast(c, Cast::FpTrunc, f, half_ty);
+                let bits = self.s.m.cast(c, Cast::Bitcast, h, i16_ty);
+                return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
+            }
+            // Otherwise on Windows Intel (`INTEL_EXACT_F16`), lower non-constant inputs with
+            // conversion-free exact FP32/I32 ops (17-op RNE via plain `fadd`, 18-op
+            // NaN-payload-exact RTZ split).
+            if exact_f16() {
+                return if rtz {
+                    self.f16_bits_rtz_split(f)
+                } else {
+                    self.f16_bits_rne(f)
+                };
+            }
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -18427,12 +18473,12 @@ mod walked_tests {
 mod intel_form_tests {
     use super::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
-        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE, INTEL_RAY_ORDERED,
-        INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE, LdsWaveFenceMode,
-        TEST_INTEL_FORMS, committed_guard, exact_f16, intel_form_for, intel_forms,
-        keep_old_elision, lds_wave_fence_for, lds_wave_fence_mode, lds_wave_fence_on,
-        normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, raw_load_fuse, ray_ordered,
-        scalar_load_fuse, wave64_ballot_cache,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE,
+        INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
+        LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard, exact_f16, intel_form_for,
+        intel_forms, keep_old_elision, lds_wave_fence_for, lds_wave_fence_mode, lds_wave_fence_on,
+        native_f16, native_f16_for, normalize_intel_forms, parse_lds_wave_fence, perm_ubfe,
+        raw_load_fuse, ray_ordered, scalar_load_fuse, wave64_ballot_cache,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -18558,6 +18604,47 @@ mod intel_form_tests {
         TEST_INTEL_FORMS.set(Some(INTEL_EXACT_F16));
         assert_eq!(intel_forms(), INTEL_EXACT_F16);
         assert!(exact_f16());
+        TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn native_f16_host_matrix_and_canonical_bits() {
+        // Hard-clamped by `intel && !wine && native16_cap` (no env-var override).
+        for intel in [false, true] {
+            for wine in [false, true] {
+                for native16_cap in [false, true] {
+                    let want = intel && !wine && native16_cap;
+                    assert_eq!(
+                        native_f16_for(intel, wine, native16_cap),
+                        want,
+                        "native_f16_for(intel={intel}, wine={wine}, native16_cap={native16_cap})"
+                    );
+                }
+            }
+        }
+
+        // Normalization preserves bit 2048 while still clearing orphaned bit 16.
+        assert_eq!(normalize_intel_forms(INTEL_NATIVE_F16), INTEL_NATIVE_F16);
+        assert_eq!(
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_NATIVE_F16),
+            INTEL_NATIVE_F16
+        );
+        let combined = INTEL_EXACT_F16 | INTEL_NATIVE_F16;
+        assert_eq!(normalize_intel_forms(combined), combined);
+
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!exact_f16());
+        assert!(!native_f16());
+        TEST_INTEL_FORMS.set(Some(INTEL_EXACT_F16));
+        assert!(exact_f16());
+        assert!(!native_f16());
+        TEST_INTEL_FORMS.set(Some(INTEL_NATIVE_F16));
+        assert!(!exact_f16());
+        assert!(native_f16());
+        TEST_INTEL_FORMS.set(Some(combined));
+        assert_eq!(intel_forms(), combined);
+        assert!(exact_f16());
+        assert!(native_f16());
         TEST_INTEL_FORMS.set(was);
     }
 
@@ -19049,8 +19136,8 @@ mod lds_fence_tests {
 mod exact_f16_tests {
     use super::{
         F16_RNE_K, F16_RNE_STEP, INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE,
-        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, Parts,
-        TEST_HOST_NVIDIA, TEST_HOST_WAVE32, TEST_INTEL_FORMS, lower,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_NATIVE_F16, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
+        Parts, TEST_HOST_NVIDIA, TEST_HOST_WAVE32, TEST_INTEL_FORMS, lower,
     };
     use crate::emit::validator;
     use crate::native::{
@@ -19061,6 +19148,8 @@ mod exact_f16_tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
     const LEGACY_DL: &str =
         "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
+    const NATIVE_DL: &str =
+        "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
     const NATIVE_16BIT_FLAGS: u64 = (1 << 23) | (1 << 5);
 
     /// Golden BLAKE3 DXIL hashes recorded on unmodified `v0.3-unified` (`235411c`, matching
@@ -19657,6 +19746,131 @@ mod exact_f16_tests {
             }
         }
         assert_eq!(checked, 3 << 20);
+    }
+
+    #[test]
+    fn native_f16_rne_emits_fptrunc_while_rtz_keeps_split_and_exact_or_zero_fallback() {
+        let rtne_words = [
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 1, 0),
+            vop1(0x00a, 0, 256 + 1), // v_cvt_f16_f32 v0, v1
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        let rtz_words = [
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 1, 0),
+            vop1(0x001, 2, 1),
+            vop2(0x2f, 0, 2, 256 + 1), // v_cvt_pkrtz_f16_f32 v0, v1, v2
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+
+        // 1. `!rtz` under `INTEL_EXACT_F16 | INTEL_NATIVE_F16` (and `INTEL_NATIVE_F16` alone)
+        //    emits 1-op SM 6.2 `fptrunc` (`Cast::FpTrunc` == 7) + native datalayout + SFI0 0x40000.
+        let rne_zero = lower_f16_cs(&rtne_words, 0);
+        let rne_exact = lower_f16_cs(&rtne_words, INTEL_EXACT_F16);
+        let rne_both = lower_f16_cs(&rtne_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16);
+        let rne_native_only = lower_f16_cs(&rtne_words, INTEL_NATIVE_F16);
+        assert_eq!(blake3::hash(&rne_zero).to_hex().as_str(), GOLDEN_RTNE_OFF);
+        assert_eq!(
+            rne_both, rne_native_only,
+            "INTEL_NATIVE_F16 takes precedence over INTEL_EXACT_F16 for non-constant RNE"
+        );
+        assert_ne!(rne_both, rne_exact, "INTEL_NATIVE_F16 RNE must differ from f16_bits_rne");
+        assert_ne!(rne_both, rne_zero, "INTEL_NATIVE_F16 RNE must differ from integer path");
+        assert!(
+            rne_both.len() < rne_exact.len(),
+            "native fptrunc ({} B) should be smaller than f16_bits_rne ({} B)",
+            rne_both.len(),
+            rne_exact.len()
+        );
+        let rne_both_info = dxil_inspect(&rne_both);
+        assert_eq!(rne_both_info.datalayout, NATIVE_DL);
+        assert!(
+            rne_both_info.casts.contains(&7),
+            "INTEL_EXACT_F16 | INTEL_NATIVE_F16 RNE must emit Cast::FpTrunc (7): {:?}",
+            rne_both_info.casts
+        );
+        assert!(!rne_both_info.names.iter().any(|n| n == "dx.op.legacyF32ToF16"));
+        assert_ne!(rne_both_info.shader_flags.unwrap_or(0) & (1 << 23), 0);
+        assert_ne!(rne_both_info.sfi0 & 0x4_0000, 0, "SFI0 UseNativeLowPrecision must be set");
+        assert_eq!(rne_both_info.sfi0 & 0x10, 0, "SFI0 min-precision bit 0x10 must stay 0");
+        validate_dxil(&rne_both, "INTEL_EXACT_F16 | INTEL_NATIVE_F16 RNE");
+
+        // 2. `INTEL_EXACT_F16` alone still emits `f16_bits_rne` (no fptrunc / native flags).
+        let rne_exact_info = dxil_inspect(&rne_exact);
+        assert_eq!(rne_exact_info.datalayout, LEGACY_DL);
+        assert!(!rne_exact_info.casts.contains(&7));
+        assert_eq!(rne_exact_info.sfi0 & 0x4_0000, 0);
+
+        // 3. `rtz` under `INTEL_EXACT_F16 | INTEL_NATIVE_F16` still emits `f16_bits_rtz_split`
+        //    (byte-identical to `INTEL_EXACT_F16` alone, no `fptrunc`, no native 16-bit flags).
+        let rtz_zero = lower_f16_cs(&rtz_words, 0);
+        let rtz_exact = lower_f16_cs(&rtz_words, INTEL_EXACT_F16);
+        let rtz_both = lower_f16_cs(&rtz_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16);
+        let rtz_native_only = lower_f16_cs(&rtz_words, INTEL_NATIVE_F16);
+        assert_eq!(blake3::hash(&rtz_zero).to_hex().as_str(), GOLDEN_RTZ_OFF);
+        assert_eq!(
+            rtz_both, rtz_exact,
+            "RTZ under INTEL_EXACT_F16 | INTEL_NATIVE_F16 must stay on f16_bits_rtz_split"
+        );
+        assert_eq!(
+            rtz_native_only, rtz_zero,
+            "RTZ with INTEL_NATIVE_F16 alone (no INTEL_EXACT_F16) must stay on golden integer path"
+        );
+        let rtz_both_info = dxil_inspect(&rtz_both);
+        assert_eq!(rtz_both_info.datalayout, LEGACY_DL);
+        assert!(!rtz_both_info.casts.contains(&7), "RTZ must never emit FpTrunc");
+        assert!(rtz_both_info.casts.contains(&3), "RTZ must emit Cast::FpToUi (3)");
+        assert_eq!(rtz_both_info.sfi0 & 0x4_0000, 0);
+        validate_dxil(&rtz_both, "INTEL_EXACT_F16 | INTEL_NATIVE_F16 RTZ");
+
+        // 4. Constant RNE input and dead RNE conversion stay free of native 16-bit flags.
+        let const_words = [
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x00a, 0, 0xF2), // v_cvt_f16_f32 v0, 1.0
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        let const_zero = lower_f16_cs(&const_words, 0);
+        let const_both = lower_f16_cs(&const_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16);
+        assert_eq!(
+            const_both, const_zero,
+            "constant RNE input must keep the folded integer path"
+        );
+        let const_info = dxil_inspect(&const_both);
+        assert_eq!(const_info.datalayout, LEGACY_DL);
+        assert!(!const_info.casts.contains(&7));
+        assert_eq!(const_info.sfi0 & 0x4_0000, 0);
+
+        let dead_words = [
+            s_mov_b32(5, 0x80),
+            s_load_dwordx4(8, 4)[0],
+            s_load_dwordx4(8, 4)[1],
+            vop1(0x001, 1, 0),
+            vop1(0x00a, 0, 256 + 1), // dead v_cvt_f16_f32 v0, v1
+            vop1(0x001, 0, 256 + 1), // overwrite v0
+            buffer_store_dword(0, 8, 0)[0],
+            buffer_store_dword(0, 8, 0)[1],
+            S_ENDPGM,
+        ];
+        let dead_both = lower_f16_cs(&dead_words, INTEL_EXACT_F16 | INTEL_NATIVE_F16);
+        let dead_info = dxil_inspect(&dead_both);
+        assert_eq!(dead_info.datalayout, LEGACY_DL);
+        assert!(!dead_info.casts.contains(&7));
+        assert_eq!(dead_info.shader_flags.unwrap_or(0) & NATIVE_16BIT_FLAGS, 0);
+        assert_eq!(dead_info.sfi0 & 0x4_0000, 0);
+        validate_dxil(&dead_both, "INTEL_EXACT_F16 | INTEL_NATIVE_F16 dead DCE");
     }
 }
 
