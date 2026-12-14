@@ -250,6 +250,19 @@ input[type="checkbox"] {
   accent-color: var(--accent);
 }
 
+@keyframes l-warm-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.l-warm-indeterminate {
+  animation: l-warm-slide 1.25s ease-in-out infinite;
+}
+
 [data-theme="high-contrast"] :focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 2px;

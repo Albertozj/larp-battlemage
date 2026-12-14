@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "LARP Launcher",
+  "productName": "Battlemage Unified",
   "version": "0.1.0",
   "identifier": "org.larpcity.launcher",
   "build": {
@@ -15,7 +15,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "LARP Launcher",
+        "title": "Battlemage Unified",
         "width": 1160,
         "height": 760,
         "minWidth": 900,

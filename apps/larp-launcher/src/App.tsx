@@ -38,7 +38,9 @@ import {
   type SnapshotInfo,
   type StartDto,
   type UiPrefs,
+  type WarmProgressPayload,
 } from "./ipc-contract";
+import brandIcon from "./assets/brand-icon.png";
 import {
   LauncherContext,
   PAGE_ORDER,
@@ -163,6 +165,8 @@ export default function App() {
     startedEpoch: null,
     message: "",
   });
+  const [warmProgress, setWarmProgress] = useState<WarmProgressPayload | null>(null);
+  const warmDismissTimer = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -190,7 +194,8 @@ export default function App() {
   const searchRef = useRef<HTMLInputElement>(null);
 
   const running = gameStatus.running;
-  const disabled = running;
+  const warming = Boolean(warmProgress?.running);
+  const disabled = running || warming;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -395,12 +400,44 @@ export default function App() {
         void refreshSaves();
       })
     );
+    track(
+      onLauncherEvent(IPC_EVENTS.WARM_PROGRESS, (payload) => {
+        if (warmDismissTimer.current) {
+          window.clearTimeout(warmDismissTimer.current);
+          warmDismissTimer.current = null;
+        }
+        setWarmProgress(payload);
+        if (!payload.running && payload.stage !== "idle") {
+          void refreshCache();
+          if (payload.stage === "done") {
+            if (payload.message.toLowerCase().includes("no shader catalog")) {
+              notify(payload.message);
+            } else if (payload.elapsedMs != null) {
+              notify(`Shaders pre-compiled in ${(payload.elapsedMs / 1000).toFixed(1)}s`);
+            } else {
+              notify(payload.message || "Shaders pre-compiled.");
+            }
+            warmDismissTimer.current = window.setTimeout(() => {
+              setWarmProgress((cur) => (cur && !cur.running ? null : cur));
+            }, 12000);
+          } else if (payload.stage === "cancelled") {
+            notify("Shader pre-compilation cancelled.");
+          } else if (payload.stage === "error") {
+            notify(`Shader pre-compilation failed: ${payload.message}`);
+          }
+        }
+      })
+    );
 
     return () => {
       disposed = true;
+      if (warmDismissTimer.current) {
+        window.clearTimeout(warmDismissTimer.current);
+        warmDismissTimer.current = null;
+      }
       unlistens.forEach((u) => u());
     };
-  }, [notify, refreshRecommended, refreshSaves]);
+  }, [notify, refreshCache, refreshRecommended, refreshSaves]);
 
   const persistUi = useCallback(
     async (overrides: Partial<UiPrefs>) => {
@@ -491,7 +528,7 @@ export default function App() {
   const patch = useCallback(
     async (p: SettingsPatch) => {
       if (disabled) {
-        notify("Settings are locked while the game is running (D4 read-only lock).");
+        notify("Settings are locked while the game or shader pre-compilation is running (D4 lock).");
         throw new Error("locked");
       }
       const next = await ipc.saveSettingsPatch(p);
@@ -620,6 +657,39 @@ export default function App() {
       notify(`Stop failed: ${errText(e)}`);
     }
   }, [notify]);
+
+  const startWarm = useCallback(
+    async (shadersOnly?: boolean, jobs?: number) => {
+      if (warmDismissTimer.current) {
+        window.clearTimeout(warmDismissTimer.current);
+        warmDismissTimer.current = null;
+      }
+      try {
+        const initial = await ipc.startWarm(shadersOnly ?? null, jobs ?? null);
+        setWarmProgress(initial);
+      } catch (e) {
+        notify(`Pre-compile Shaders failed: ${errText(e)}`);
+      }
+    },
+    [notify]
+  );
+
+  const stopWarm = useCallback(async () => {
+    try {
+      await ipc.stopWarm();
+      notify("Cancelling shader pre-compilation…");
+    } catch (e) {
+      notify(`Cancel pre-compilation failed: ${errText(e)}`);
+    }
+  }, [notify]);
+
+  const dismissWarm = useCallback(() => {
+    if (warmDismissTimer.current) {
+      window.clearTimeout(warmDismissTimer.current);
+      warmDismissTimer.current = null;
+    }
+    setWarmProgress((cur) => (cur?.running ? cur : null));
+  }, []);
 
   const applySavePaths = useCallback(
     (r: { state: BootstrapPayload["state"]; resolvedPaths: BootstrapPayload["resolvedPaths"] }) => {
@@ -761,6 +831,8 @@ export default function App() {
     snap,
     gameStatus,
     running,
+    warmProgress,
+    warming,
     loading,
     fatalError,
     toast,
@@ -811,6 +883,9 @@ export default function App() {
     jumpTo,
     startGame,
     stopGame,
+    startWarm,
+    stopWarm,
+    dismissWarm,
     applyBootstrap,
     applySavePaths,
     refreshBootstrap,
@@ -820,7 +895,7 @@ export default function App() {
   if (loading) {
     return (
       <div className="h-full flex items-center justify-center" style={{ background: "var(--bg-canvas)" }}>
-        <p style={{ color: "var(--text-muted)" }}>Loading LARP Launcher…</p>
+        <p style={{ color: "var(--text-muted)" }}>Loading Battlemage Unified…</p>
       </div>
     );
   }
@@ -855,7 +930,7 @@ export default function App() {
     );
   }
 
-  const engineOk = !!bootstrap;
+  const runtimeReady = Boolean(resolved?.larpExe);
   const appVersion = bootstrap?.appVersion ?? "0.1.0";
 
   return (
@@ -867,22 +942,16 @@ export default function App() {
           style={{ background: "var(--bg-sidebar)", borderRight: "var(--border-width) solid var(--border)" }}
         >
           <div className="flex items-center gap-2 px-3 py-3" style={{ borderBottom: "var(--border-width) solid var(--border)" }}>
-            {logo ? (
-              <img src={logo} alt="" className="w-8 h-8 object-contain flex-none" />
-            ) : (
-              <span
-                className="w-8 h-8 flex items-center justify-center font-black text-lg flex-none"
-                style={{ background: "var(--accent)", color: "var(--accent-text)", borderRadius: 4 }}
-                aria-hidden
-              >
-                L
-              </span>
-            )}
+            <img
+              src={brandIcon}
+              alt="Battlemage Unified"
+              className="w-8 h-8 object-contain flex-none"
+            />
             {!sidebarCollapsed && (
               <div className="min-w-0 flex-1">
-                <div className="font-black leading-tight truncate">LARP</div>
+                <div className="font-black leading-tight truncate">Battlemage</div>
                 <div className="text-[10px] uppercase tracking-widest" style={{ color: "var(--text-faint)" }}>
-                  Launcher
+                  UNIFIED
                 </div>
               </div>
             )}
@@ -933,10 +1002,13 @@ export default function App() {
             )}
             <ul className="flex flex-col gap-1.5 text-xs">
               <li className="flex items-center gap-2">
-                <span className={`l-dot ${engineOk ? "l-dot-ok" : "l-dot-bad"}`} />
+                <span className={`l-dot ${runtimeReady ? "l-dot-ok" : "l-dot-bad"}`} />
                 {!sidebarCollapsed && (
                   <span className="truncate">
-                    Engine <span style={{ color: engineOk ? "var(--ok)" : "var(--danger)" }}>{engineOk ? "Ready" : "Error"}</span>
+                    Runtime{" "}
+                    <span style={{ color: runtimeReady ? "var(--ok)" : "var(--danger)" }}>
+                      {runtimeReady ? "Ready" : "Missing"}
+                    </span>
                   </span>
                 )}
               </li>
@@ -960,9 +1032,15 @@ export default function App() {
                 )}
               </li>
               <li className="flex items-center gap-2">
-                <span className={`l-dot ${running ? "l-dot-ok" : "l-dot-off"}`} />
+                <span className={`l-dot ${running ? "l-dot-ok" : warming ? "l-dot-warn" : "l-dot-off"}`} />
                 {!sidebarCollapsed && (
-                  <span>{running ? `Running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}` : "Idle"}</span>
+                  <span>
+                    {running
+                      ? `Running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}`
+                      : warming
+                        ? "Pre-compiling…"
+                        : "Idle"}
+                  </span>
                 )}
               </li>
             </ul>
@@ -1099,15 +1177,17 @@ export default function App() {
           </header>
 
           {/* D4 read-only lock banner */}
-          {running && (
+          {(running || warming) && (
             <div
               className="flex items-center gap-2 px-4 py-2 text-sm font-semibold flex-none"
               style={{ background: "var(--warn)", color: "#1c1005" }}
               role="alert"
             >
               <Lock size={16} />
-              Game is running — settings &amp; saves are read-only until it exits. (D4 lock)
-              {gameStatus.pid != null && <span className="tnum font-normal">PID {gameStatus.pid}</span>}
+              Game or shader pre-compilation running — settings locked (D4 lock)
+              {running && gameStatus.pid != null && (
+                <span className="tnum font-normal">PID {gameStatus.pid}</span>
+              )}
             </div>
           )}
 
@@ -1146,14 +1226,18 @@ export default function App() {
 
       {/* CloseRequested confirmation */}
       {closeModalOpen && (
-        <Modal title="Quit while the game is running?" onClose={() => setCloseModalOpen(false)}>
+        <Modal
+          title={warming && !running ? "Quit while pre-compiling shaders?" : "Quit while the game is running?"}
+          onClose={() => setCloseModalOpen(false)}
+        >
           <p className="text-sm leading-relaxed">
-            LARP is still running{gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}. Quitting the launcher
-            now would orphan the game. Stop the game cleanly first, or keep playing.
+            {warming && !running
+              ? "Shader pre-compilation is still running. Stop it cleanly before quitting so cached shaders flush safely, or keep it running."
+              : `LARP is still running${gameStatus.pid ? ` (PID ${gameStatus.pid})` : ""}. Quitting the launcher now would orphan the game. Stop the game cleanly first, or keep playing.`}
           </p>
           <div className="flex gap-2 justify-end mt-5 flex-wrap">
             <button type="button" className="l-btn" onClick={() => setCloseModalOpen(false)}>
-              Keep Playing
+              {warming && !running ? "Keep Running" : "Keep Playing"}
             </button>
             <button
               type="button"
@@ -1165,7 +1249,7 @@ export default function App() {
                   .catch((e) => notify(`Force quit failed: ${errText(e)}`));
               }}
             >
-              Stop Game Cleanly &amp; Quit
+              {warming && !running ? "Stop Pre-compilation & Quit" : "Stop Game Cleanly & Quit"}
             </button>
           </div>
         </Modal>

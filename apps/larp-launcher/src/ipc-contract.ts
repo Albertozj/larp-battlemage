@@ -19,6 +19,7 @@ export const IPC_EVENTS = {
   SESSION_ENDED: "larp://session-ended",
   CLOSE_REQUESTED: "larp://close-requested",
   SAVE_SNAPSHOT: "larp://save-snapshot",
+  WARM_PROGRESS: "larp://warm-progress",
 } as const;
 
 export interface GameStatusPayload {
@@ -50,12 +51,33 @@ export interface CloseRequestedPayload {
   message: string;
 }
 
+export type WarmStageKind =
+  | "idle"
+  | "shaders"
+  | "pipelines"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface WarmProgressPayload {
+  running: boolean;
+  stage: WarmStageKind;
+  done: number;
+  total: number;
+  cached: number;
+  built: number;
+  failed: number;
+  elapsedMs: number | null;
+  message: string;
+}
+
 export interface EventPayloads {
   [IPC_EVENTS.STATUS]: GameStatusPayload;
   [IPC_EVENTS.LOG]: LogLinePayload;
   [IPC_EVENTS.SESSION_ENDED]: SessionEndedPayload;
   [IPC_EVENTS.CLOSE_REQUESTED]: CloseRequestedPayload;
   [IPC_EVENTS.SAVE_SNAPSHOT]: SnapshotInfo;
+  [IPC_EVENTS.WARM_PROGRESS]: WarmProgressPayload;
 }
 
 export function onLauncherEvent<K extends keyof EventPayloads>(
@@ -556,6 +578,12 @@ export const ipc = {
   startGame: (mode: LaunchMode) =>
     invoke<GameStatusPayload>("start_game", { mode }),
   stopGame: () => invoke<boolean>("stop_game"),
+  startWarm: (shadersOnly?: boolean | null, jobs?: number | null) =>
+    invoke<WarmProgressPayload>("start_warm", {
+      shadersOnly: shadersOnly ?? null,
+      jobs: jobs ?? null,
+    }),
+  stopWarm: () => invoke<boolean>("stop_warm"),
   forceQuitApp: (stopRunningGame: boolean) =>
     invoke<void>("force_quit_app", { stopRunningGame }),
   startPresentmonCapture: () =>

@@ -1,10 +1,11 @@
 import { useEffect } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, Copy, ExternalLink, FolderOpen, Info, RefreshCw, Upload, XCircle } from "lucide-react";
+import { CheckCircle2, Copy, ExternalLink, Flame, FolderOpen, Info, RefreshCw, Upload, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type OpenFolderKind, type SdkScanResult, type SdkVendor } from "../ipc-contract";
 import { errText, fmtBytes } from "../lib/format";
 import { Card } from "../components/ui";
+import { WarmProgressCard } from "../components/WarmProgressCard";
 
 type BadgeTone = "ok" | "warn" | "neutral";
 
@@ -234,11 +235,33 @@ export default function SdkPage() {
         title="Cache & Folders"
         subtitle="Pipeline cache reuse is scoped per-adapter/driver (never share blobs across GPUs)."
         right={
-          <button type="button" className="l-btn" onClick={() => void ctx.refreshCache()}>
-            <RefreshCw size={14} /> Refresh sizes
-          </button>
+          <>
+            <button
+              type="button"
+              className="l-btn l-btn-primary"
+              disabled={ctx.running || ctx.warming || !ctx.resolved?.larpExe}
+              title={
+                !ctx.resolved?.larpExe
+                  ? "Configure larp.exe path first"
+                  : ctx.warming
+                    ? "Shader pre-compilation in progress"
+                    : "Pre-translate cached shaders and compile GPU pipelines offline"
+              }
+              onClick={() => void ctx.startWarm()}
+            >
+              <Flame size={14} /> Pre-compile Shaders
+            </button>
+            <button type="button" className="l-btn" onClick={() => void ctx.refreshCache()}>
+              <RefreshCw size={14} /> Refresh sizes
+            </button>
+          </>
         }
       >
+        {ctx.warmProgress && ctx.warmProgress.stage !== "idle" && (
+          <div className="mb-4">
+            <WarmProgressCard compact />
+          </div>
+        )}
         <div className="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-3 text-sm mb-4">
           <div>
             <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Total cache</div>
@@ -247,10 +270,12 @@ export default function SdkPage() {
           <div>
             <div className="text-xs uppercase tracking-wide" style={{ color: "var(--text-faint)" }}>Pipeline cache</div>
             <div className="font-bold tnum text-lg mt-0.5">
-              {ctx.cacheInfo?.pipelineCache ? fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes) : "—"}
+              {ctx.cacheInfo?.pipelineCache?.exists ? fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes) : "—"}
             </div>
             <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-              {ctx.cacheInfo?.pipelineCache ? `${ctx.cacheInfo.pipelineCache.fileCount} files` : ""}
+              {ctx.cacheInfo?.pipelineCache?.exists
+                ? `${ctx.cacheInfo.pipelineCache.fileCount} files`
+                : "No pipeline cache yet"}
             </div>
           </div>
           <div>

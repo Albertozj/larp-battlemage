@@ -19,6 +19,7 @@ import type {
   SettingsPatch,
   SnapshotInfo,
   StartDto,
+  WarmProgressPayload,
 } from "./ipc-contract";
 
 export type PageId = "play" | "graphics" | "controls" | "saves" | "doctor" | "sdk";
@@ -40,6 +41,8 @@ export interface LauncherContextValue {
   snap: AllSettingsSnapshot | null;
   gameStatus: GameStatusPayload;
   running: boolean;
+  warmProgress: WarmProgressPayload | null;
+  warming: boolean;
   loading: boolean;
   fatalError: string | null;
   toast: string | null;
@@ -60,7 +63,7 @@ export interface LauncherContextValue {
   t: (key: string) => string;
   hardware: HardwareInfo | null;
   activeEnv: Record<string, string>;
-  /** D4 read-only lock: true while the game is running. */
+  /** D4 read-only lock: true while the game or shader pre-compilation is running. */
   disabled: boolean;
 
   patch: (p: SettingsPatch) => Promise<void>;
@@ -98,6 +101,9 @@ export interface LauncherContextValue {
 
   startGame: (mode: LaunchMode) => Promise<void>;
   stopGame: () => Promise<void>;
+  startWarm: (shadersOnly?: boolean, jobs?: number) => Promise<void>;
+  stopWarm: () => Promise<void>;
+  dismissWarm: () => void;
   applyBootstrap: (b: BootstrapPayload) => void;
   applySavePaths: (r: { state: LauncherState; resolvedPaths: ResolvedPaths }) => void;
   refreshBootstrap: () => Promise<void>;

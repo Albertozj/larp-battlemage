@@ -22,7 +22,7 @@ use doctor::{CacheInfo, DevModeResult, DoctorReport, HardwareInfo, NvProfileResu
 use paths::{ResolvedPaths, SplashKind, resolve_paths, validate_data_dir, validate_larp_exe};
 use runner::{
     EVENT_CLOSE_REQUESTED, GameRunner, GameStatusPayload, LaunchMode, PresentMonResult,
-    RecommendResult, ZipLogsResult,
+    RecommendResult, WarmProgressPayload, ZipLogsResult,
 };
 use saves::{
     ImportSavesResult, PlayerProfileInfo, RestoreResult, SaveSlotInfo, SnapshotInfo,
@@ -390,7 +390,7 @@ async fn save_settings_patch(
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
         let resolved = st.resolved_paths();
-        let running = st.runner.is_any_running();
+        let running = st.runner.is_busy();
         settings_io::save_settings_patch(
             resolved.settings_ini.as_deref().map(Path::new),
             resolved.menu_style_ini.as_deref().map(Path::new),
@@ -431,7 +431,7 @@ async fn apply_preset(app: State<'_, AppState>, preset_id: PresetId) -> Reply<Al
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
         let resolved = st.resolved_paths();
-        let running = st.runner.is_any_running();
+        let running = st.runner.is_busy();
         let hw = doctor::detect_hardware();
         let scan = sdk::sdk_scan(resolved.larp_exe.as_deref().map(Path::new), &st.hash_cache);
         let patch = settings_io::compute_preset_patch(preset_id, &hw, scan.xess_fg_ready);
@@ -470,7 +470,7 @@ async fn import_settings_ini(
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
         let resolved = st.resolved_paths();
-        let running = st.runner.is_any_running();
+        let running = st.runner.is_busy();
         let dst = resolved
             .settings_ini
             .as_deref()
@@ -538,7 +538,7 @@ async fn switch_profile(
     let st = app.inner().clone();
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
-        let running = st.runner.is_any_running();
+        let running = st.runner.is_busy();
         let resolved = st.resolved_paths();
         let tdir = resolved
             .title_data_dir
@@ -641,7 +641,7 @@ async fn restore_snapshot(app: State<'_, AppState>, snapshot_id: String) -> Repl
     let st = app.inner().clone();
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
-        let running = st.runner.is_any_running();
+        let running = st.runner.is_busy();
         let resolved = st.resolved_paths();
         let saves_dir = resolved
             .saves_dir
@@ -667,7 +667,7 @@ async fn import_saves_zip(app: State<'_, AppState>, zip_path: String) -> Reply<I
     let st = app.inner().clone();
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
-        let running = st.runner.is_any_running();
+        let running = st.runner.is_busy();
         let resolved = st.resolved_paths();
         let saves_dir = resolved
             .saves_dir
@@ -696,7 +696,7 @@ async fn import_saves_folder(
     let st = app.inner().clone();
     blocking(move || {
         let _io = st.settings_io.lock().unwrap();
-        let running = st.runner.is_any_running();
+        let running = st.runner.is_busy();
         let resolved = st.resolved_paths();
         let saves_dir = resolved
             .saves_dir
@@ -784,6 +784,8 @@ async fn cache_info(app: State<'_, AppState>) -> Reply<CacheInfo> {
             )
             .ok()
             .and_then(|s| s.layer.get("pipeline_cache_dir").cloned())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
         };
         Ok(doctor::collect_cache_info(
             resolved.cache_dir.as_deref().map(Path::new),
@@ -878,6 +880,27 @@ async fn stop_game(app: State<'_, AppState>) -> Reply<bool> {
 }
 
 #[tauri::command]
+async fn start_warm(
+    app_handle: AppHandle,
+    app: State<'_, AppState>,
+    shaders_only: Option<bool>,
+    jobs: Option<u32>,
+) -> Reply<WarmProgressPayload> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let resolved = st.resolved_paths();
+        st.runner.start_warm(app_handle, resolved, shaders_only, jobs)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn stop_warm(app: State<'_, AppState>) -> Reply<bool> {
+    let st = app.inner().clone();
+    blocking(move || st.runner.stop_warm()).await
+}
+
+#[tauri::command]
 async fn force_quit_app(
     app_handle: AppHandle,
     app: State<'_, AppState>,
@@ -887,6 +910,7 @@ async fn force_quit_app(
     if stop_running_game {
         blocking(move || {
             let _ = st.runner.stop_game();
+            let _ = st.runner.stop_warm();
             st.force_quit.store(true, Ordering::Relaxed);
             Ok(())
         })
@@ -976,16 +1000,22 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                if !state.force_quit.load(Ordering::Relaxed) && state.runner.is_tracked_running() {
+                if !state.force_quit.load(Ordering::Relaxed) && state.runner.is_tracked_busy() {
                     api.prevent_close();
                     let status = state.runner.status();
+                    let message = if state.runner.is_warm_running() {
+                        "Shader pre-compilation is currently running. Stop it cleanly before quitting, or cancel."
+                            .to_owned()
+                    } else {
+                        "larp.exe is currently running. Stop the game before quitting, or cancel."
+                            .to_owned()
+                    };
                     let _ = window.emit(
                         EVENT_CLOSE_REQUESTED,
                         CloseRequestedPayload {
                             running: true,
                             pid: status.pid,
-                            message: "larp.exe is currently running. Stop the game before quitting, or cancel."
-                                .to_owned(),
+                            message,
                         },
                     );
                 }
@@ -1030,6 +1060,8 @@ fn main() {
             game_status,
             start_game,
             stop_game,
+            start_warm,
+            stop_warm,
             force_quit_app,
             start_presentmon_capture,
             run_zip_logs,

@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronRight,
+  Flame,
   FolderOpen,
   History,
   Play,
@@ -17,6 +18,7 @@ import { useLauncher } from "../context";
 import { ipc, type ConfiguredPaths, type LaunchMode, type PathValidationKind } from "../ipc-contract";
 import { errText, fmtBytes, fmtEpoch, fmtPlaytime } from "../lib/format";
 import { Card, SegmentedControl } from "../components/ui";
+import { WarmProgressCard } from "../components/WarmProgressCard";
 
 const LAUNCH_MODES: { id: LaunchMode; label: string }[] = [
   { id: "normal", label: "Normal" },
@@ -83,6 +85,8 @@ export default function PlayPage() {
   }, [ctx.logs, autoScroll, logOpen]);
 
   const running = ctx.running;
+  const warming = ctx.warming;
+  const canWarm = !running && !warming && Boolean(ctx.resolved?.larpExe);
   const telemetry = ctx.state?.telemetry;
   const manifest = ctx.resolved?.manifest;
   const title = manifest?.displayName ?? "LARP";
@@ -266,6 +270,7 @@ export default function PlayPage() {
             <button
               type="button"
               className="l-btn !text-base !px-8 !py-2.5 font-black shadow-md"
+              disabled={!running && warming}
               style={
                 running
                   ? { background: "var(--danger)", borderColor: "var(--danger)", color: "#fff" }
@@ -284,7 +289,7 @@ export default function PlayPage() {
             <select
               className="l-select"
               value={mode}
-              disabled={running}
+              disabled={running || warming}
               aria-label="Launch mode"
               onChange={(e) => setMode(e.target.value as LaunchMode)}
             >
@@ -297,14 +302,34 @@ export default function PlayPage() {
             <button type="button" className="l-btn" onClick={() => void measure()}>
               <Activity size={15} /> Measure (PresentMon)
             </button>
+            <button
+              type="button"
+              className="l-btn"
+              disabled={!canWarm}
+              title={
+                !ctx.resolved?.larpExe
+                  ? "Configure larp.exe path first"
+                  : warming
+                    ? "Shader pre-compilation in progress"
+                    : "Pre-translate cached shaders and compile GPU pipelines offline"
+              }
+              onClick={() => void ctx.startWarm()}
+            >
+              <Flame size={15} /> Pre-compile Shaders
+            </button>
           </div>
           <p className="text-xs text-slate-300">
             {running
               ? "Game is running — settings & saves are read-only until it exits (D4 lock)."
-              : "Settings apply on launch; changes marked Start or Re-init take effect on next restart or renderer re-init."}
+              : warming
+                ? "Shader pre-compilation is running — settings & saves are locked until it finishes (D4 lock)."
+                : "Settings apply on launch; changes marked Start or Re-init take effect on next restart or renderer re-init."}
           </p>
         </div>
       </section>
+
+      {/* Live Shader Pre-compilation Progress Card */}
+      <WarmProgressCard />
 
       {/* Smart optimization banner */}
       {showOptimize && (
@@ -365,7 +390,7 @@ export default function PlayPage() {
             {ctx.cacheInfo ? fmtBytes(ctx.cacheInfo.totalBytes) : "—"}
           </div>
           <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
-            {ctx.cacheInfo?.pipelineCache
+            {ctx.cacheInfo?.pipelineCache?.exists
               ? `Pipeline ${fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes)} · ${ctx.cacheInfo.pipelineCache.fileCount} files`
               : "No pipeline cache yet"}
           </div>

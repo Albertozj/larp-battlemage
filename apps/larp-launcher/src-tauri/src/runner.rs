@@ -26,6 +26,70 @@ pub const EVENT_LOG: &str = "larp://log";
 pub const EVENT_SESSION_ENDED: &str = "larp://session-ended";
 pub const EVENT_CLOSE_REQUESTED: &str = "larp://close-requested";
 pub const EVENT_SAVE_SNAPSHOT: &str = "larp://save-snapshot";
+pub const EVENT_WARM_PROGRESS: &str = "larp://warm-progress";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WarmStageKind {
+    Idle,
+    Shaders,
+    Pipelines,
+    Done,
+    Cancelled,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmProgressPayload {
+    pub running: bool,
+    pub stage: WarmStageKind,
+    pub done: usize,
+    pub total: usize,
+    pub cached: usize,
+    pub built: usize,
+    pub failed: usize,
+    pub elapsed_ms: Option<u64>,
+    pub message: String,
+}
+
+impl Default for WarmProgressPayload {
+    fn default() -> Self {
+        Self {
+            running: false,
+            stage: WarmStageKind::Idle,
+            done: 0,
+            total: 0,
+            cached: 0,
+            built: 0,
+            failed: 0,
+            elapsed_ms: None,
+            message: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarmLineEvent {
+    Stage {
+        stage: WarmStageKind,
+        done: usize,
+        total: usize,
+        cached: usize,
+        built: usize,
+        failed: usize,
+    },
+    Done {
+        shaders_done: usize,
+        shaders_total: usize,
+        pipelines_done: usize,
+        pipelines_total: usize,
+        elapsed_ms: u64,
+    },
+    NoCatalog {
+        message: String,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,9 +231,18 @@ struct RunningSession {
     watcher_stop: Arc<AtomicBool>,
 }
 
+struct RunningWarm {
+    pid: u32,
+    cancel_requested: Arc<AtomicBool>,
+    #[cfg(windows)]
+    job: Option<JobHandle>,
+}
+
 #[derive(Clone, Default)]
 pub struct GameRunner {
     active: Arc<Mutex<Option<RunningSession>>>,
+    warm: Arc<Mutex<Option<RunningWarm>>>,
+    warm_progress: Arc<Mutex<WarmProgressPayload>>,
 }
 
 impl GameRunner {
@@ -177,8 +250,16 @@ impl GameRunner {
         self.active.lock().unwrap().is_some()
     }
 
-    pub fn is_any_running(&self) -> bool {
-        is_any_larp_running(self.is_tracked_running())
+    pub fn is_warm_running(&self) -> bool {
+        self.warm.lock().unwrap().is_some()
+    }
+
+    pub fn is_tracked_busy(&self) -> bool {
+        self.is_tracked_running() || self.is_warm_running()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        is_any_larp_running(self.is_tracked_busy())
     }
 
     pub fn status(&self) -> GameStatusPayload {
@@ -211,8 +292,8 @@ impl GameRunner {
         state_lock: Arc<Mutex<LauncherState>>,
         settings_io_lock: Arc<Mutex<()>>,
     ) -> Result<GameStatusPayload, String> {
-        if self.is_any_running() {
-            return Err("larp.exe is already running.".to_owned());
+        if self.is_busy() {
+            return Err("Cannot start game while larp.exe or shader pre-compilation is running.".to_owned());
         }
 
         let larp_exe = resolved
@@ -458,6 +539,521 @@ impl GameRunner {
         }
         Ok(true)
     }
+
+    /// Spawns `<larp.exe> warm [--shaders-only] [--jobs N]` inside a Win32 Job Object
+    /// (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) and streams progress over
+    /// `larp://warm-progress` and `larp://log`.
+    pub fn start_warm(
+        &self,
+        app: AppHandle,
+        resolved: ResolvedPaths,
+        shaders_only: Option<bool>,
+        jobs: Option<u32>,
+    ) -> Result<WarmProgressPayload, String> {
+        if self.is_busy() {
+            return Err(
+                "Cannot pre-compile shaders while larp.exe or another pre-compilation is running."
+                    .to_owned(),
+            );
+        }
+
+        let larp_exe = resolved
+            .larp_exe
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| "larp.exe path is not configured.".to_owned())?;
+        validate_larp_exe(&larp_exe)?;
+        if !larp_exe.is_file() {
+            return Err(format!("larp.exe not found at {}", larp_exe.display()));
+        }
+
+        let args = build_larp_warm_args(shaders_only.unwrap_or(false), jobs);
+        let mut cmd = Command::new(&larp_exe);
+        if let Some(root) = resolved.larp_root.as_deref() {
+            cmd.current_dir(root);
+        }
+        cmd.args(&args);
+
+        scrub_larp_env(&mut cmd);
+        if let Some(cache) = resolved.cache_dir.as_deref() {
+            cmd.env("LARP_CACHE_DIR", cache);
+        }
+        if let Some(data) = resolved.data_dir.as_deref() {
+            cmd.env("LARP_DATA_DIR", data);
+        }
+        if let Some(game) = resolved.game_dir.as_deref() {
+            cmd.env("LARP_GAME_DIR", game);
+        }
+        if let Some(sr) = detect_shader_replace_dir(&larp_exe, resolved.larp_root.as_deref()) {
+            cmd.env("LARP_SHADER_REPLACE", sr);
+        }
+
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {} warm: {e}", larp_exe.display()))?;
+        let pid = child.id();
+
+        #[cfg(windows)]
+        let job = match JobHandle::create_kill_on_close() {
+            Ok(j) => {
+                let _ = j.assign_pid(pid);
+                Some(j)
+            }
+            Err(_) => None,
+        };
+
+        let cancel_requested = Arc::new(AtomicBool::new(false));
+        let started_instant = Instant::now();
+
+        let initial = WarmProgressPayload {
+            running: true,
+            stage: WarmStageKind::Shaders,
+            done: 0,
+            total: 0,
+            cached: 0,
+            built: 0,
+            failed: 0,
+            elapsed_ms: None,
+            message: "Starting shader pre-compilation…".to_owned(),
+        };
+
+        {
+            let mut warm_guard = self.warm.lock().unwrap();
+            *warm_guard = Some(RunningWarm {
+                pid,
+                cancel_requested: cancel_requested.clone(),
+                #[cfg(windows)]
+                job,
+            });
+            *self.warm_progress.lock().unwrap() = initial.clone();
+        }
+        let _ = app.emit(EVENT_WARM_PROGRESS, &initial);
+
+        let stdout_handle = child.stdout.take().map(|stdout| {
+            let runner_p = self.clone();
+            let app_p = app.clone();
+            thread::spawn(move || pump_warm_stdout(stdout, runner_p, app_p))
+        });
+
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            let app_e = app.clone();
+            thread::spawn(move || pump_warm_stderr(stderr, app_e))
+        });
+
+        let runner_wait = self.clone();
+        thread::spawn(move || {
+            wait_for_warm_end(
+                child,
+                runner_wait,
+                app,
+                started_instant,
+                cancel_requested,
+                stdout_handle,
+                stderr_handle,
+            );
+        });
+
+        Ok(initial)
+    }
+
+    /// Gracefully stops an active `larp.exe warm` run: sends `CTRL_BREAK_EVENT` first so
+    /// queued shader/pipeline caches flush atomically, escalating to Job termination after 4 s.
+    pub fn stop_warm(&self) -> Result<bool, String> {
+        let pid = {
+            let guard = self.warm.lock().unwrap();
+            match guard.as_ref() {
+                Some(w) => {
+                    w.cancel_requested.store(true, Ordering::SeqCst);
+                    w.pid
+                }
+                None => return Ok(false),
+            }
+        };
+
+        #[cfg(windows)]
+        {
+            let _ = send_ctrl_break(pid);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if !self.is_warm_running() {
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let guard = self.warm.lock().unwrap();
+        if let Some(w) = guard.as_ref()
+            && w.pid == pid
+        {
+            #[cfg(windows)]
+            if let Some(job) = &w.job {
+                job.terminate();
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Builds the `larp.exe warm` argument list.
+pub fn build_larp_warm_args(shaders_only: bool, jobs: Option<u32>) -> Vec<String> {
+    let mut args = vec!["warm".to_owned()];
+    if shaders_only {
+        args.push("--shaders-only".to_owned());
+    }
+    if let Some(n) = jobs
+        && n > 0
+    {
+        args.push("--jobs".to_owned());
+        args.push(n.to_string());
+    }
+    args
+}
+
+/// Auto-detects the `shader-replace` directory beside `larp.exe` (`<larp_exe_dir>\shader-replace`,
+/// `<larp_root>\bin\shader-replace`, or `<larp_root>\shader-replace`).
+fn detect_shader_replace_dir(larp_exe: &Path, larp_root: Option<&str>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(exe_dir) = larp_exe.parent() {
+        candidates.push(exe_dir.join("shader-replace"));
+    }
+    if let Some(root) = larp_root {
+        let root_path = Path::new(root);
+        candidates.push(root_path.join("bin").join("shader-replace"));
+        candidates.push(root_path.join("shader-replace"));
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn parse_slash_pair(token: &str) -> Option<(usize, usize)> {
+    let (a, b) = token.split_once('/')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// Parses machine-readable stdout lines emitted by `apps/larp/src/warm.rs`:
+/// - `WARM_STAGE shaders {done}/{total} (cached={cached} translated={translated} failed={failed})`
+/// - `WARM_STAGE pipelines {done}/{total} (cached={cached} compiled={compiled} failed={failed})`
+/// - `WARM_DONE shaders={sd}/{st} pipelines={pd}/{pt} elapsed_ms={ms}`
+/// - `No shader catalog found yet — run the game once to record shaders.`
+pub fn parse_warm_line(line: &str) -> Option<WarmLineEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.starts_with("No shader catalog found yet") {
+        return Some(WarmLineEvent::NoCatalog {
+            message: trimmed.to_owned(),
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("WARM_STAGE ") {
+        let mut parts = rest.splitn(3, ' ');
+        let stage_tok = parts.next()?;
+        let ratio_tok = parts.next()?;
+        let detail_tok = parts.next()?.trim();
+
+        let (stage, built_key) = match stage_tok {
+            "shaders" => (WarmStageKind::Shaders, "translated"),
+            "pipelines" => (WarmStageKind::Pipelines, "compiled"),
+            _ => return None,
+        };
+        let (done, total) = parse_slash_pair(ratio_tok)?;
+        let inner = detail_tok.strip_prefix('(')?.strip_suffix(')')?;
+
+        let mut cached = None;
+        let mut built = None;
+        let mut failed = None;
+        for kv in inner.split_whitespace() {
+            let (k, v) = kv.split_once('=')?;
+            let num = v.parse::<usize>().ok()?;
+            match k {
+                "cached" => cached = Some(num),
+                key if key == built_key => built = Some(num),
+                "failed" => failed = Some(num),
+                _ => {}
+            }
+        }
+        return Some(WarmLineEvent::Stage {
+            stage,
+            done,
+            total,
+            cached: cached?,
+            built: built?,
+            failed: failed?,
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("WARM_DONE ") {
+        let mut shaders = None;
+        let mut pipelines = None;
+        let mut elapsed_ms = None;
+        for kv in rest.split_whitespace() {
+            let (k, v) = kv.split_once('=')?;
+            match k {
+                "shaders" => shaders = parse_slash_pair(v),
+                "pipelines" => pipelines = parse_slash_pair(v),
+                "elapsed_ms" => elapsed_ms = v.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        let (shaders_done, shaders_total) = shaders?;
+        let (pipelines_done, pipelines_total) = pipelines?;
+        return Some(WarmLineEvent::Done {
+            shaders_done,
+            shaders_total,
+            pipelines_done,
+            pipelines_total,
+            elapsed_ms: elapsed_ms?,
+        });
+    }
+
+    None
+}
+
+#[derive(Default)]
+struct WarmStdoutSummary {
+    no_catalog: Option<String>,
+    done: Option<(usize, usize, usize, usize, u64)>,
+    last_stage: Option<(usize, usize, usize, usize, usize)>,
+}
+
+fn pump_warm_stdout<R: std::io::Read>(
+    reader: R,
+    runner: GameRunner,
+    app: AppHandle,
+) -> WarmStdoutSummary {
+    let mut summary = WarmStdoutSummary::default();
+    let mut buf = BufReader::new(reader);
+    let mut line = String::new();
+    while let Ok(n) = buf.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        let _ = app.emit(
+            EVENT_LOG,
+            LogLinePayload {
+                stream: "warm".to_owned(),
+                text: trimmed.clone(),
+            },
+        );
+        if let Some(ev) = parse_warm_line(&trimmed) {
+            match ev {
+                WarmLineEvent::Stage {
+                    stage,
+                    done,
+                    total,
+                    cached,
+                    built,
+                    failed,
+                } => {
+                    summary.last_stage = Some((done, total, cached, built, failed));
+                    let label = match stage {
+                        WarmStageKind::Shaders => format!(
+                            "Translating shaders ({done}/{total} · {cached} cached, {built} new)"
+                        ),
+                        WarmStageKind::Pipelines => format!(
+                            "Compiling GPU pipelines ({done}/{total} · {cached} cached, {built} new)"
+                        ),
+                        _ => trimmed.clone(),
+                    };
+                    let payload = WarmProgressPayload {
+                        running: true,
+                        stage,
+                        done,
+                        total,
+                        cached,
+                        built,
+                        failed,
+                        elapsed_ms: None,
+                        message: label,
+                    };
+                    *runner.warm_progress.lock().unwrap() = payload.clone();
+                    let _ = app.emit(EVENT_WARM_PROGRESS, &payload);
+                }
+                WarmLineEvent::NoCatalog { message } => {
+                    summary.no_catalog = Some(message);
+                }
+                WarmLineEvent::Done {
+                    shaders_done,
+                    shaders_total,
+                    pipelines_done,
+                    pipelines_total,
+                    elapsed_ms,
+                } => {
+                    summary.done = Some((
+                        shaders_done,
+                        shaders_total,
+                        pipelines_done,
+                        pipelines_total,
+                        elapsed_ms,
+                    ));
+                }
+            }
+        }
+        line.clear();
+    }
+    summary
+}
+
+fn pump_warm_stderr<R: std::io::Read>(reader: R, app: AppHandle) -> Option<String> {
+    let mut last_non_empty: Option<String> = None;
+    let mut buf = BufReader::new(reader);
+    let mut line = String::new();
+    while let Ok(n) = buf.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        if !trimmed.trim().is_empty() {
+            last_non_empty = Some(trimmed.clone());
+        }
+        let _ = app.emit(
+            EVENT_LOG,
+            LogLinePayload {
+                stream: "warm-err".to_owned(),
+                text: trimmed,
+            },
+        );
+        line.clear();
+    }
+    last_non_empty
+}
+
+fn wait_for_warm_end(
+    mut child: Child,
+    runner: GameRunner,
+    app: AppHandle,
+    started_instant: Instant,
+    cancel_requested: Arc<AtomicBool>,
+    stdout_handle: Option<thread::JoinHandle<WarmStdoutSummary>>,
+    stderr_handle: Option<thread::JoinHandle<Option<String>>>,
+) {
+    let wait_res = child.wait();
+    let stdout_summary = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let last_stderr = stderr_handle.and_then(|h| h.join().ok()).flatten();
+
+    let (exit_code, wait_err) = match wait_res {
+        Ok(status) => (status.code(), None),
+        Err(e) => (None, Some(format!("Failed waiting on larp warm: {e}"))),
+    };
+    let was_cancelled = cancel_requested.load(Ordering::SeqCst);
+    let wall_ms = started_instant.elapsed().as_millis() as u64;
+
+    // Clear active warm handle BEFORE emitting final state so D4 lock & UI unlock cleanly.
+    {
+        let mut guard = runner.warm.lock().unwrap();
+        *guard = None;
+    }
+
+    let (last_done, last_total, last_cached, last_built, last_failed) =
+        stdout_summary.last_stage.unwrap_or((0, 0, 0, 0, 0));
+
+    let final_payload = if was_cancelled {
+        WarmProgressPayload {
+            running: false,
+            stage: WarmStageKind::Cancelled,
+            done: last_done,
+            total: last_total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            elapsed_ms: Some(stdout_summary.done.map_or(wall_ms, |d| d.4)),
+            message: "Shader pre-compilation cancelled — partial progress was saved to cache."
+                .to_owned(),
+        }
+    } else if wait_err.is_some() || exit_code != Some(0) {
+        let msg = wait_err
+            .or(last_stderr)
+            .unwrap_or_else(|| {
+                format!(
+                    "larp warm exited with code {}",
+                    exit_code.map_or_else(|| "?".to_owned(), |c| c.to_string())
+                )
+            });
+        WarmProgressPayload {
+            running: false,
+            stage: WarmStageKind::Error,
+            done: last_done,
+            total: last_total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            elapsed_ms: Some(wall_ms),
+            message: msg,
+        }
+    } else if let Some(no_cat) = stdout_summary.no_catalog {
+        WarmProgressPayload {
+            running: false,
+            stage: WarmStageKind::Done,
+            done: 0,
+            total: 0,
+            cached: 0,
+            built: 0,
+            failed: 0,
+            elapsed_ms: Some(0),
+            message: no_cat,
+        }
+    } else if let Some((sd, st, pd, pt, elapsed_ms)) = stdout_summary.done {
+        let (done, total) = if pt > 0 { (pd, pt) } else { (sd, st) };
+        WarmProgressPayload {
+            running: false,
+            stage: WarmStageKind::Done,
+            done,
+            total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            elapsed_ms: Some(elapsed_ms),
+            message: format!(
+                "Shaders {sd}/{st} · Pipelines {pd}/{pt} ({:.1}s)",
+                (elapsed_ms as f64) / 1000.0
+            ),
+        }
+    } else {
+        WarmProgressPayload {
+            running: false,
+            stage: WarmStageKind::Done,
+            done: last_done,
+            total: last_total,
+            cached: last_cached,
+            built: last_built,
+            failed: last_failed,
+            elapsed_ms: Some(wall_ms),
+            message: format!(
+                "Shader pre-compilation complete ({:.1}s)",
+                (wall_ms as f64) / 1000.0
+            ),
+        }
+    };
+
+    *runner.warm_progress.lock().unwrap() = final_payload.clone();
+    let _ = app.emit(EVENT_WARM_PROGRESS, &final_payload);
+}
+
+#[cfg(windows)]
+fn send_ctrl_break(pid: u32) -> bool {
+    const CTRL_BREAK_EVENT: u32 = 1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GenerateConsoleCtrlEvent(dw_ctrl_event: u32, dw_process_group_id: u32) -> i32;
+    }
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 }
 }
 
 /// Builds the exact `larp.exe run` argument list.
@@ -918,5 +1514,71 @@ mod tests {
 2026-12-08T12:05:21Z INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame (0.0 ms preparing)\n\
 2026-12-08T12:05:29Z INFO larp_gpu::host: 48.6 fps, 20.5 ms/frame (4.2 ms preparing)\n";
         assert_eq!(parse_last_fps_from_text(log), Some(48.6));
+    }
+
+    #[test]
+    fn parses_all_warm_stdout_formats() {
+        assert_eq!(
+            parse_warm_line("WARM_STAGE shaders 120/450 (cached=100 translated=18 failed=2)"),
+            Some(WarmLineEvent::Stage {
+                stage: WarmStageKind::Shaders,
+                done: 120,
+                total: 450,
+                cached: 100,
+                built: 18,
+                failed: 2,
+            })
+        );
+
+        assert_eq!(
+            parse_warm_line("WARM_STAGE pipelines 500/1200 (cached=350 compiled=145 failed=5)"),
+            Some(WarmLineEvent::Stage {
+                stage: WarmStageKind::Pipelines,
+                done: 500,
+                total: 1200,
+                cached: 350,
+                built: 145,
+                failed: 5,
+            })
+        );
+
+        assert_eq!(
+            parse_warm_line("WARM_DONE shaders=450/450 pipelines=1200/1200 elapsed_ms=14230"),
+            Some(WarmLineEvent::Done {
+                shaders_done: 450,
+                shaders_total: 450,
+                pipelines_done: 1200,
+                pipelines_total: 1200,
+                elapsed_ms: 14230,
+            })
+        );
+
+        assert_eq!(
+            parse_warm_line("No shader catalog found yet — run the game once to record shaders."),
+            Some(WarmLineEvent::NoCatalog {
+                message: "No shader catalog found yet — run the game once to record shaders."
+                    .to_owned(),
+            })
+        );
+
+        assert_eq!(parse_warm_line("   "), None);
+        assert_eq!(parse_warm_line("INFO larp_gpu: unrelated log line"), None);
+    }
+
+    #[test]
+    fn warm_args_builder_respects_optional_flags() {
+        assert_eq!(build_larp_warm_args(false, None), vec!["warm"]);
+        assert_eq!(
+            build_larp_warm_args(true, Some(0)),
+            vec!["warm", "--shaders-only"]
+        );
+        assert_eq!(
+            build_larp_warm_args(false, Some(8)),
+            vec!["warm", "--jobs", "8"]
+        );
+        assert_eq!(
+            build_larp_warm_args(true, Some(4)),
+            vec!["warm", "--shaders-only", "--jobs", "4"]
+        );
     }
 }

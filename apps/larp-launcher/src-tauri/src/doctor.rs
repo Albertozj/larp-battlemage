@@ -870,14 +870,70 @@ pub fn walk_dir_stats(root: &Path) -> CacheDirStats {
     }
 }
 
+fn is_same_or_nested_dir(parent: &Path, child: &Path) -> bool {
+    if let (Ok(canon_parent), Ok(canon_child)) = (fs::canonicalize(parent), fs::canonicalize(child))
+    {
+        return canon_child.starts_with(&canon_parent);
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let p_str = norm(parent);
+        let c_str = norm(child);
+        if p_str.is_empty() {
+            return false;
+        }
+        c_str == p_str
+            || (c_str.len() > p_str.len()
+                && c_str.starts_with(&p_str)
+                && c_str.as_bytes()[p_str.len()] == b'\\')
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(parent)
+    }
+}
+
 pub fn collect_cache_info(
     cache_dir: Option<&Path>,
     pipeline_cache_dir: Option<&Path>,
 ) -> CacheInfo {
+    let explicit_pipe = pipeline_cache_dir
+        .filter(|p| !p.to_string_lossy().trim().is_empty())
+        .map(Path::to_path_buf);
+
+    let effective_pipe = explicit_pipe.or_else(|| {
+        let candidate = cache_dir?.join("pipelines");
+        fs::symlink_metadata(&candidate)
+            .is_ok_and(|m| m.is_dir() && !is_reparse_point(&m))
+            .then_some(candidate)
+    });
+
     let cache = cache_dir.map(walk_dir_stats);
-    let pipeline_cache = pipeline_cache_dir.map(walk_dir_stats);
-    let total_bytes = cache.as_ref().map_or(0, |c| c.total_bytes)
-        + pipeline_cache.as_ref().map_or(0, |p| p.total_bytes);
+    let pipeline_cache = effective_pipe.as_deref().map(walk_dir_stats);
+
+    let pipe_inside_cache = match (cache_dir, effective_pipe.as_deref()) {
+        (Some(c), Some(p)) => {
+            let pipe_exists = pipeline_cache.as_ref().is_some_and(|s| s.exists);
+            let cache_exists = cache.as_ref().is_some_and(|s| s.exists);
+            cache_exists && pipe_exists && is_same_or_nested_dir(c, p)
+        }
+        _ => false,
+    };
+
+    let cache_bytes = cache.as_ref().map_or(0, |c| c.total_bytes);
+    let pipe_bytes = pipeline_cache.as_ref().map_or(0, |p| p.total_bytes);
+    let total_bytes = if pipe_inside_cache {
+        cache_bytes
+    } else {
+        cache_bytes.saturating_add(pipe_bytes)
+    };
+
     CacheInfo {
         cache,
         pipeline_cache,
@@ -984,5 +1040,64 @@ mod tests {
             guid2.as_deref(),
             Some("381b4222-f694-41f0-9685-ff5bb260df2e")
         );
+    }
+
+    #[test]
+    fn collect_cache_info_handles_nested_default_and_custom_pipeline_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let shaders_dir = cache_dir.join("shaders");
+        let nested_pipes = cache_dir.join("pipelines");
+        let custom_pipes = base.join("custom-pipelines");
+
+        fs::create_dir_all(&shaders_dir).unwrap();
+        fs::create_dir_all(&nested_pipes).unwrap();
+        fs::create_dir_all(&custom_pipes).unwrap();
+
+        fs::write(shaders_dir.join("s1.dxil"), vec![1u8; 100]).unwrap();
+        fs::write(nested_pipes.join("p1.pso"), vec![2u8; 250]).unwrap();
+        fs::write(nested_pipes.join("p2.pso"), vec![3u8; 150]).unwrap();
+        fs::write(custom_pipes.join("c1.pso"), vec![4u8; 300]).unwrap();
+
+        // 1. Unset pipeline_cache_dir falls back to <cache_dir>\pipelines without double-counting.
+        let nested_info = collect_cache_info(Some(&cache_dir), None);
+        let pipe = nested_info
+            .pipeline_cache
+            .as_ref()
+            .expect("nested pipelines dir should be detected");
+        assert!(pipe.exists);
+        assert_eq!(pipe.file_count, 2);
+        assert_eq!(pipe.total_bytes, 400);
+        assert_eq!(nested_info.cache.as_ref().unwrap().total_bytes, 500);
+        assert_eq!(nested_info.total_bytes, 500);
+
+        // Empty/whitespace override behaves identically to unset.
+        let empty_override = collect_cache_info(Some(&cache_dir), Some(Path::new("   ")));
+        assert_eq!(empty_override.total_bytes, 500);
+        assert_eq!(
+            empty_override.pipeline_cache.as_ref().unwrap().total_bytes,
+            400
+        );
+
+        // Explicit nested pipeline_cache_dir also avoids double-counting.
+        let explicit_nested = collect_cache_info(Some(&cache_dir), Some(&nested_pipes));
+        assert_eq!(explicit_nested.total_bytes, 500);
+
+        // 2. Separate custom pipeline_cache_dir sums cleanly without overlap.
+        let separate_info = collect_cache_info(Some(&cache_dir), Some(&custom_pipes));
+        let custom_stats = separate_info
+            .pipeline_cache
+            .as_ref()
+            .expect("custom pipelines dir should be detected");
+        assert!(custom_stats.exists);
+        assert_eq!(custom_stats.file_count, 1);
+        assert_eq!(custom_stats.total_bytes, 300);
+        assert_eq!(separate_info.total_bytes, 800);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
