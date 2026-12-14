@@ -115,7 +115,21 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     }
     match o.store {
         Store::Menu => menu::value(s, o.key)
-            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+            .and_then(|k| {
+                if o.key == "perf_overlay" {
+                    let lower = k.trim().to_ascii_lowercase();
+                    let canon = match lower.as_str() {
+                        "0" | "off" => "off",
+                        "mini" | "small" | "minimal" => "minimal",
+                        "1" | "medium" | "normal" => "normal",
+                        "dev" | "full" | "detailed" => "dev",
+                        other => other,
+                    };
+                    o.values.iter().position(|(v, _)| *v == canon)
+                } else {
+                    o.values.iter().position(|(v, _)| *v == k)
+                }
+            })
             .unwrap_or_else(|| default_start_index(o)),
         Store::Controls => current_controls_index(o),
     }
@@ -655,5 +669,39 @@ mod tests {
         set(&mut s, ac_idx, pick_auto);
         assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::Auto);
         assert_eq!(current(&s, ac_idx), pick_auto);
+    }
+
+    #[test]
+    fn perf_overlay_legacy_values_resolve_to_new_presets() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-perf-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let idx = start("perf_overlay").expect("perf_overlay start");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        for (raw, expected) in [
+            ("0", "off"),
+            ("off", "off"),
+            ("mini", "minimal"),
+            ("small", "minimal"),
+            ("minimal", "minimal"),
+            ("1", "normal"),
+            ("medium", "normal"),
+            ("normal", "normal"),
+            ("dev", "dev"),
+            ("full", "dev"),
+            ("detailed", "dev"),
+        ] {
+            menu::set_value(&mut s, "perf_overlay", Some(raw));
+            let got = STARTS[idx].values[current(&s, idx)].0;
+            assert_eq!(got, expected, "raw={raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

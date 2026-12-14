@@ -271,7 +271,7 @@ mod tests {
     fn schema_matches_upstream_counts_and_defaults() {
         let bundle = build_schema_bundle().expect("schema bundle builds cleanly");
         assert_eq!(bundle.settings.len(), 115);
-        assert_eq!(bundle.starts.len(), 26);
+        assert_eq!(bundle.starts.len(), 29);
 
         let scale = bundle
             .starts
@@ -286,7 +286,19 @@ mod tests {
             .iter()
             .find(|s| s.key == "panel_color")
             .expect("panel_color present");
+        assert!(color.values.iter().any(|c| c.value == "cobalt"));
         assert!(color.values.iter().any(|c| c.value == "emerald"));
+        assert!(color.values.iter().any(|c| c.value == "crimson"));
+
+        for key in ["panel_graph", "panel_vram", "panel_fg"] {
+            let toggle = bundle
+                .starts
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("missing overlay toggle {key}"));
+            assert_eq!(toggle.first, None);
+            assert_eq!(toggle.default_value, "1");
+        }
 
         for key in NO_READER_KEYS {
             let s = bundle

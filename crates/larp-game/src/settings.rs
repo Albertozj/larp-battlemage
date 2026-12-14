@@ -949,14 +949,24 @@ pub const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[
+            ("off", "menu.choice.off"),
+            ("minimal", "look.perf.minimal"),
+            ("normal", "look.perf.normal"),
+            ("dev", "look.perf.dev"),
+        ],
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[
+            ("off", "menu.choice.off"),
+            ("minimal", "look.perf.minimal"),
+            ("normal", "look.perf.normal"),
+            ("dev", "look.perf.dev"),
+        ],
         first: None,
     },
     Start {
@@ -985,10 +995,27 @@ pub const STARTS: &[Start] = &[
     Start {
         key: "panel_color",
         store: Store::Menu,
-        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight"), ("emerald", "look.color.emerald")],
+        values: &[
+            ("black", "look.color.black"),
+            ("cobalt", "look.color.cobalt"),
+            ("emerald", "look.color.emerald"),
+            ("crimson", "look.color.crimson"),
+            ("plum", "look.color.plum"),
+            ("graphite", "look.color.graphite"),
+            ("navy", "look.color.navy"),
+            ("petrol", "look.color.petrol"),
+            ("forest", "look.color.forest"),
+            ("wine", "look.color.wine"),
+            ("violet", "look.color.violet"),
+            ("brown", "look.color.brown"),
+            ("midnight", "look.color.midnight"),
+        ],
         first: Some("LARP_PANEL_COLOR"),
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
+    Start { key: "panel_graph", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "panel_vram", store: Store::Menu, values: ON_OFF, first: None },
+    Start { key: "panel_fg", store: Store::Menu, values: ON_OFF, first: None },
     Start {
         key: "display_mode",
         store: Store::Menu,
@@ -1062,7 +1089,17 @@ pub const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.indicators", &["+advisor"]),
             (
                 "look.section.panels",
-                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+                &[
+                    "+panel_shown",
+                    "+perf_overlay",
+                    "+panel_corner",
+                    "+panel_scale",
+                    "+panel_opacity",
+                    "+panel_color",
+                    "+panel_graph",
+                    "+panel_vram",
+                    "+panel_fg",
+                ],
             ),
             ("look.section.panel_small", &["+panel_small_detail"]),
         ],
@@ -1255,12 +1292,19 @@ mod renamed_tests {
     #[test]
     fn promoted_starts_layout_and_defaults_stay_intact() {
         use super::{LAYOUT, STARTS, UNTESTED_TABS, default_start_index, untested_tab};
-        assert_eq!(STARTS.len(), 26);
+        assert_eq!(STARTS.len(), 29);
         let scale = STARTS.iter().find(|s| s.key == "panel_scale").expect("panel_scale");
         assert_eq!(scale.values[default_start_index(scale)].0, "100");
         let color = STARTS.iter().find(|s| s.key == "panel_color").expect("panel_color");
         assert_eq!(default_start_index(color), 0);
+        assert!(color.values.contains(&("cobalt", "look.color.cobalt")));
         assert!(color.values.contains(&("emerald", "look.color.emerald")));
+        assert!(color.values.contains(&("crimson", "look.color.crimson")));
+        for key in ["panel_graph", "panel_vram", "panel_fg"] {
+            let toggle = STARTS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(toggle.first, None, "{key} must not introduce a new env var");
+            assert_eq!(toggle.values[default_start_index(toggle)].0, "1");
+        }
         assert_eq!(LAYOUT.len(), 6);
         assert_eq!(UNTESTED_TABS.len(), 4);
         assert_eq!(untested_tab("rt_local_shadows"), 1);

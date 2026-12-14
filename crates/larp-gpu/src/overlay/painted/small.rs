@@ -1,9 +1,9 @@
-//! The small performance panel: one line in the style of the others, the frame rate (and with frame
-//! generation the rate shown), then unless hidden the frame time and the 1 % low.
+//! The minimal performance pill: one compact line in the Battlemage Unified obsidian style:
+//! colored FPS (and `(Shown)` when FG is active) · frame time (ms) · optional 1% low.
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas};
-use super::paint::{O_CYAN, O_LABEL, O_WHITE, Snapshot};
+use super::paint::{O_FG, O_LABEL, O_SEP, O_WHITE, Snapshot, accent};
 
 /// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
 /// screen's own.
@@ -14,59 +14,49 @@ pub(super) fn scale(height: u32) -> f32 {
     (height as f32 / REF_H).max(0.5)
 }
 
-/// The small panel: one line in the medium panel's style, the frame rate (and with frame
-/// generation the rate shown), then unless hidden the frame time and the 1 % low.
+/// The minimal pill: colored `FPS` (`(Shown)` when FG active) · `ms` · `1% low`
+/// (with `panel_small_detail` controlling `1% low`).
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
+    let theme_accent = accent();
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        (format!("{:.0}", s.fps), 600, O_WHITE),
-        ("FPS".into(), 400, O_LABEL),
+        (format!("{:.0}", s.fps), 600, theme_accent),
     ];
     if s.generation.0 > 1 {
-        parts.push(("FG".into(), 400, O_LABEL));
-        parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
+        parts.push((format!("({:.0})", s.screen_fps), 600, O_FG));
     }
-    if panels::shows(Part::SmallDetail) {
-        parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE));
-        parts.push(("ms".into(), 400, O_LABEL));
-        if s.counted {
-            parts.push(("1%".into(), 400, O_LABEL));
-            parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
-            if let Some(low01) = s.low01_fps {
-                parts.push(("0.1%".into(), 400, O_LABEL));
-                parts.push((format!("{low01:.0}"), 600, O_WHITE));
-            }
-        }
+    parts.push(("FPS".into(), 400, O_LABEL));
+    parts.push(("·".into(), 400, O_SEP));
+    parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE));
+    parts.push(("ms".into(), 400, O_LABEL));
+    if panels::shows(Part::SmallDetail) && s.counted {
+        parts.push(("·".into(), 400, O_SEP));
+        parts.push(("1%".into(), 400, O_LABEL));
+        parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
     }
     let size = 18.0;
-    let pad = 14.0;
+    let pad_left = 16.0;
+    let pad_right = 14.0;
     let gaps: Vec<f32> = parts
         .iter()
         .enumerate()
         .map(|(i, p)| {
             if i == 0 {
                 0.0
-            } else if p.1 == 600
-                && parts[i - 1].1 == 400
-                && parts[i - 1].0 != "FG"
-                && parts[i - 1].0 != "1%"
-                && parts[i - 1].0 != "0.1%"
-            {
-                14.0
+            } else if p.0 == "·" || parts[i - 1].0 == "·" {
+                8.0
             } else {
-                6.0
+                5.0
             }
         })
         .collect();
-    // Drawn on a wide picture first, then cut to what it took: the same room at both ends.
+    // Drawn on a wide picture first, then cut to what it took: clean horizontal padding at both ends.
     let h = ((16.0 + 18.0) * k).ceil() as u32;
     let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
     c.k = k;
-    let mut x = pad;
+    let mut x = pad_left;
     for (i, (t, weight, colour)) in parts.iter().enumerate() {
         x += gaps[i];
-        // (Each text's middle on the box's: the figures are drawn larger than the size asked,
-        // `canvas::FIGURES`, and Bahnschrift sits a little lower in its cell.)
         let (drawn, lift) = if *weight >= 600 {
             (size * super::canvas::FIGURES, 1.5)
         } else {
@@ -84,7 +74,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             t,
         ) / k;
     }
-    let w = (((x + pad) * k).ceil() as u32).min(c.w);
+    let w = (((x + pad_right) * k).ceil() as u32).min(c.w);
     let mut out = Canvas::new(w, h);
     out.k = k;
     for row in 0..h {

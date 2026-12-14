@@ -971,16 +971,57 @@ pub(super) fn show(s: &mut State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+const IVORY: Rgb = (0xF8, 0xFA, 0xFC);
+const INK: Rgb = (0x08, 0x0C, 0x14);
+const DIM: Rgb = (0x94, 0xA3, 0xB8);
+const AMBER: Rgb = (0xFB, 0xBF, 0x24);
+const TRACK_OFF: Rgb = (0x33, 0x41, 0x55);
+const TRACK_OFF_PICKED: Rgb = (0x47, 0x55, 0x69);
+
+/// Active F10 obsidian palette derived dynamically from `larp_gpu::overlay::panels::colour()`.
+#[derive(Clone, Copy)]
+struct MenuTheme {
+    bg_tl: Rgb,
+    bg_tr: Rgb,
+    bg_bl: Rgb,
+    bg_br: Rgb,
+    card: Rgb,
+    border: Rgb,
+    accent: Rgb,
+    accent_fill: Rgb,
+    badge_fill: Rgb,
+}
+
+impl MenuTheme {
+    fn active() -> Self {
+        let t = larp_gpu::overlay::panels::colour();
+        let accent: Rgb = (t.accent[0], t.accent[1], t.accent[2]);
+        let darken = |c: [f32; 3], lift: f32| -> Rgb {
+            (
+                (c[0] * 0.34 + 6.0 + lift).round().clamp(6.0, 44.0) as u8,
+                (c[1] * 0.34 + 8.0 + lift).round().clamp(6.0, 44.0) as u8,
+                (c[2] * 0.34 + 12.0 + lift).round().clamp(8.0, 52.0) as u8,
+            )
+        };
+        let bg_tl = darken(t.background[0], 0.0);
+        let bg_tr = darken(t.background[1], 4.0);
+        let bg_bl = darken(t.background[2], 0.0);
+        let bg_br = darken(t.background[3], 2.0);
+        let card = mix_rgb(bg_tl, (12, 16, 24), 0.55);
+        Self {
+            bg_tl,
+            bg_tr,
+            bg_bl,
+            bg_br,
+            card,
+            border: mix_rgb(card, accent, 0.36),
+            accent,
+            accent_fill: mix_rgb(card, accent, 0.22),
+            badge_fill: mix_rgb(card, accent, 0.26),
+        }
+    }
+}
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1355,6 +1396,7 @@ impl Geo {
 fn draw_control(
     c: &mut Canvas,
     geo: Geo,
+    theme: MenuTheme,
     control: Control,
     value: &str,
     values: &[String],
@@ -1362,40 +1404,59 @@ fn draw_control(
     arrow_right: f32,
     picked: bool,
     dim: bool,
+    pending: bool,
     font: Font,
     label_end: f32,
     yes_no: (&str, &str),
 ) {
-    let ink = if picked { INK } else if dim { DIM } else { WHITE };
+    let ink = if dim { DIM } else if picked { WHITE } else { IVORY };
+    let val_ink = if dim {
+        DIM
+    } else if pending || picked {
+        theme.accent
+    } else {
+        WHITE
+    };
     let chevron_h = geo.s(17.0);
     match control {
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+            let track = if on { theme.accent } else if picked { TRACK_OFF_PICKED } else { TRACK_OFF };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            let word = if on { yes_no.0 } else { yes_no.1 };
+            c.text_right(geo.x(855.0), mid, word, font, if on { val_ink } else { ink });
         }
         Control::Choice => {
-            // As Darner's: the value, its place in the list ("1 / 4"), then both arrows at the right.
+            // Value badge, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
             let mut end = geo.x(855.0);
             if let (Some(i), true) = (at, values.len() > 1) {
                 let count = format!("{}  /  {}", i + 1, values.len());
-                c.text_right(end, mid, &count, font, ink);
-                end -= c.width(&count, font) + geo.s(26.0);
+                c.text_right(end, mid, &count, font, if picked { IVORY } else { DIM });
+                end -= c.width(&count, font) + geo.s(24.0);
             }
             let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
             let shown = c.fitted(value, font, room);
-            c.text_right(end, mid, &shown, font, ink);
+            let sw = c.width(&shown, font);
+            if pending || picked {
+                let pad_x = geo.s(10.0);
+                let pad_y = geo.s(16.0);
+                let bx0 = (end - sw - pad_x).max(label_end + geo.s(12.0));
+                let bx1 = end + pad_x * 0.7;
+                c.rect(bx0, mid - pad_y, bx1, mid + pad_y, theme.badge_fill, 0.82, true);
+                c.outline(bx0, mid - pad_y, bx1, mid + pad_y, geo.s(1.2).max(1.0), theme.accent, if pending { 0.78 } else { 0.45 });
+            }
+            c.text_right(end, mid, &shown, font, val_ink);
             if values.len() > 1 {
-                c.chevron(left, mid, chevron_h, false, ink);
-                c.chevron(right, mid, chevron_h, true, ink);
+                let chev_ink = if picked { theme.accent } else { ink };
+                c.chevron(left, mid, chevron_h, false, chev_ink);
+                c.chevron(right, mid, chevron_h, true, chev_ink);
             }
         }
     }
@@ -1448,16 +1509,17 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         return None;
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
+    let theme = MenuTheme::active();
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
+    // The background: obsidian glass gradient tinted by the active panel_color, see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
             let t = y as f32 / fh;
-            let (l, r) = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+            let (l, r) = (mix_rgb(theme.bg_tl, theme.bg_bl, t), mix_rgb(theme.bg_tr, theme.bg_br, t));
             for x in 0..w as usize {
                 let col = mix_rgb(l, r, x as f32 / fw);
                 let i = (y * w as usize + x) * 4;
@@ -1465,6 +1527,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             }
         }
     }
+    // Crisp top 2px theme accent stripe across the F10 header.
+    c.rect(0.0, 0.0, w as f32, geo.s(3.0).max(2.0), theme.accent, 1.0, true);
+
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
@@ -1474,10 +1539,6 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
-    // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
-    // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
-    // is in sight. The keys that turn the tabs at both ends.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
@@ -1515,13 +1576,17 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let active = i == v.tab;
         let (hh, s) = (ty1 - ty0, slant);
-        // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, true, |px, py| {
+        // Both sides lean as "/": active tab is crisp white pill with accent underline bar.
+        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.11 }, true, |px, py| {
             let off = s * ((py - ty0) / hh - 0.5);
             (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
         });
+        if active {
+            let bar_h = geo.s(3.5).max(2.0);
+            c.rect(x0 - s * 0.4, ty1 - bar_h, x1 - s * 0.4, ty1, theme.accent, 1.0, true);
+        }
         let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
+        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { IVORY });
     }
     // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -1556,7 +1621,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
-        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
+        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, theme.accent, 0.92, true);
         c.text(kx - kw / 2.0, tmid, kname, kf, INK);
     }
 
@@ -1565,7 +1630,15 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let scroll = v.layout.scroll;
     let content_end = ys.last().map_or(top, |&(_, end)| end);
     let (lx0, lx1): (f32, f32) = (33.0, 970.0);
+    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let arrow_right = 925.0;
+
+    // Subtle obsidian cards with crisp 1px accent-tinted outer borders for list & details panes.
+    c.rect(geo.x(lx0 - 14.0), geo.y(top - 10.0), geo.x(lx1 + 22.0), geo.y(bottom + 14.0), theme.card, 0.42, false);
+    c.outline(geo.x(lx0 - 14.0), geo.y(top - 10.0), geo.x(lx1 + 22.0), geo.y(bottom + 14.0), geo.s(1.0).max(1.0), theme.border, 0.55);
+    c.rect(geo.x(hx0 - 24.0), geo.y(top - 10.0), geo.x(hx1 + 22.0), geo.y(bottom + 14.0), theme.card, 0.42, false);
+    c.outline(geo.x(hx0 - 24.0), geo.y(top - 10.0), geo.x(hx1 + 22.0), geo.y(bottom + 14.0), geo.s(1.0).max(1.0), theme.border, 0.55);
+
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
@@ -1585,78 +1658,97 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+            Line::Heading(title) => {
+                c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, theme.accent);
+                c.rect(geo.x(lx0), geo.y(y0 + 57.0), geo.x(lx1 - 12.0), geo.y(y0 + 57.0) + line_t, theme.border, 0.45, false);
+            }
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if picked { INK } else if *dim { DIM } else { WHITE };
+                let ink = if *dim { DIM } else if picked { WHITE } else { IVORY };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    // Subtle accent-tinted dark fill + strong 4px left accent indicator bar.
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), theme.accent_fill, 0.92, true);
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx0 + 4.5), geo.y(y1 - 2.0), theme.accent, 1.0, true);
+                    c.outline(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), geo.s(1.0).max(1.0), theme.accent, 0.35);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.09, false);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    c.disc(geo.x(lx0 + 10.0), mid, geo.s(3.5), AMBER);
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
-                let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                let label = c.fitted(label, label_font, geo.s(516.0));
+                c.text(geo.x(lx0 + 20.0), mid, &label, label_font, ink);
+                let label_end = geo.x(lx0 + 20.0) + c.width(&label, label_font);
+                draw_control(
+                    &mut c,
+                    geo,
+                    theme,
+                    *control,
+                    value,
+                    values,
+                    mid,
+                    arrow_right,
+                    picked,
+                    *dim,
+                    *pending,
+                    label_font,
+                    label_end,
+                    yes_no,
+                );
             }
         }
     }
     // Where the row picked is in the list, under it at the left: "17 / 24".
     if counter.0 > 0 {
-        let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(879.0));
+        let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(886.0));
         let here = counter.0.to_string();
         let rest = format!("  /  {}", counter.1);
-        c.text(geo.x(lx0), cy, &here, cf, WHITE);
+        c.text(geo.x(lx0), cy, &here, cf, theme.accent);
         let hw = c.width(&here, cf);
         c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
     }
-    // More above or below: a thin light bar at the list's right, as long as the part shown.
+    // More above or below: a thin accent scrollbar at the list's right.
     let total = content_end - top;
     if total > bottom - top + 0.5 {
         let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
+        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), theme.accent, 0.55, true);
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
+    // The help on the right: the title level with the first heading, an accent rule under it.
     let mut hy = top;
     c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
+    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + geo.s(2.0).max(1.0), theme.accent, 0.9, true);
     hy += 109.0;
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
+        c.text(geo.x(hx0), geo.y(hy), &l, help_font, IVORY);
         hy += step;
     }
     if v.options.len() > 1 {
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
+        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, theme.accent);
         hy += 40.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
             if hy > 960.0 {
                 break;
             }
             if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), theme.accent_fill, 0.85, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 5.0), geo.y(hy + 19.0), theme.accent, 1.0, true);
             }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
+            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { theme.accent } else { WHITE });
             hy += 38.0;
         }
     }
     if !v.notes.is_empty() {
         hy += 18.0;
         for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
+            // A line after a tab: plain help under the amber/accent note, in ivory.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for (part, ink, f) in [(warn, AMBER, (BODY_FACE, geo.px(23.0), 400)), (plain, IVORY, help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
                     if hy > 990.0 {
                         break;
@@ -1681,12 +1773,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let beside = right - geo.x(33.0);
         let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, AMBER);
     }
 
     // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+        c.rect(0.0, 0.0, w as f32, h as f32, theme.card, 0.96, true);
         let big = (HEAD_FACE, geo.px(80.0), 400);
         let mut yy = 448.0;
         for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
@@ -1694,10 +1786,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             yy += 86.0;
         }
         let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8));
+        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), theme.accent, mix_rgb(theme.accent, theme.card, 0.8));
         let mut ty = ly + 45.0;
         for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
+            c.text(geo.x(480.0), geo.y(ty), &l, help_font, IVORY);
             ty += 39.0;
         }
         let mut right = geo.x(1884.0);

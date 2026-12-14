@@ -1040,9 +1040,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-            "mini" => Some("mini"),
-            "1" | "medium" => Some("medium"),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "mini" | "small" => Some("minimal"),
+            "normal" | "medium" | "1" => Some("normal"),
+            "dev" | "full" | "detailed" => Some("dev"),
             _ => None,
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
@@ -1076,6 +1077,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("panel_color", "LARP_PANEL_COLOR", |v| match v {
+            "cobalt" => Some("cobalt"),
+            "emerald" => Some("emerald"),
+            "crimson" => Some("crimson"),
             "plum" => Some("plum"),
             "graphite" => Some("graphite"),
             "navy" => Some("navy"),
@@ -1085,7 +1089,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "violet" => Some("violet"),
             "brown" => Some("brown"),
             "midnight" => Some("midnight"),
-            "emerald" => Some("emerald"),
             _ => None,
         }),
     ];
@@ -1098,6 +1101,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             unsafe { std::env::set_var(var, to) };
             larp_hle::settings::set_by_menu(var);
             println!("settings       menu: {var}={to}");
+        }
+    }
+    // Overlay customization toggles live strictly in `menu_style.ini` (zero new LARP_* env vars).
+    for key in ["panel_graph", "panel_vram", "panel_fg"] {
+        if let Some(val) = value(key) {
+            larp_gpu::overlay::panels::set(key, &val);
         }
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());

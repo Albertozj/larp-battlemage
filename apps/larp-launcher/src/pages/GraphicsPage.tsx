@@ -96,6 +96,9 @@ const CATEGORIES: Category[] = [
       "panel_scale",
       "panel_opacity",
       "panel_color",
+      "panel_graph",
+      "panel_vram",
+      "panel_fg",
       "panel_small_detail",
       "advisor",
     ],
@@ -680,6 +683,9 @@ function PanelColorRow({ startKey }: { startKey: string }) {
   const activeEnvVal = start.first ? ctx.activeEnv[start.first] : undefined;
   const swatches: Record<string, string> = {
     black: "#111827",
+    cobalt: "#38bdf8",
+    emerald: "#34d399",
+    crimson: "#f43f5e",
     plum: "#581c87",
     graphite: "#374151",
     navy: "#1e3a8a",
@@ -689,7 +695,6 @@ function PanelColorRow({ startKey }: { startKey: string }) {
     violet: "#6d28d9",
     brown: "#92400e",
     midnight: "#0b1220",
-    emerald: "#059669",
   };
   return (
     <RowShell

@@ -48,7 +48,7 @@ pub(super) fn frame(presents: u64) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
     // before F9 turned the panel off must not make a record (and a thread) anew.
-    if super::perf::size() != super::perf::Size::Small {
+    if super::perf::size() != super::perf::Size::Minimal {
         return;
     }
     let r = held.get_or_insert_with(|| {
@@ -100,7 +100,7 @@ pub(super) fn sized(size: super::perf::Size) {
     // Under the record's lock, with the painting thread's showing the picture: what it paints for
     // the size left is not shown after this.
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    if size != super::perf::Size::Small {
+    if size != super::perf::Size::Minimal {
         *held = None;
     }
     if size == super::perf::Size::Off {
@@ -184,12 +184,14 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        let opacity = super::panels::opacity();
+        shade(&mut canvas.px, canvas.w, |_| (0.88 * opacity).max(if opacity > 0.0 { 0.45 } else { 0.0 }));
+        frame_pill(&mut canvas.px, canvas.w, canvas.h, super::panels::accent(), opacity);
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
         let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_some() && super::perf::size() == super::perf::Size::Small {
+        if held.is_some() && super::perf::size() == super::perf::Size::Minimal {
             super::show_painted_in_corner(shows(strip));
         }
     }
@@ -220,6 +222,35 @@ fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
             }
             p[3] = ((a + under) * 255.0).round() as u8;
         }
+    }
+}
+
+/// Paints a crisp 1px outer border and a 2px left accent bar onto the minimal pill.
+fn frame_pill(px: &mut [u8], w: u32, h: u32, accent: [u8; 3], opacity: f32) {
+    if w < 4 || h < 4 || opacity <= 0.0 {
+        return;
+    }
+    let border_alpha = (0.36 * opacity).clamp(0.14, 0.55);
+    let accent_alpha = (0.92 * opacity.max(0.65)).clamp(0.45, 0.95);
+    let blend = |px: &mut [u8], x: u32, y: u32, rgb: [u8; 3], alpha: f32| {
+        let i = ((y * w + x) * 4) as usize;
+        let keep = 1.0 - alpha;
+        px[i] = (f32::from(rgb[0]) * alpha + f32::from(px[i]) * keep).round().min(255.0) as u8;
+        px[i + 1] = (f32::from(rgb[1]) * alpha + f32::from(px[i + 1]) * keep).round().min(255.0) as u8;
+        px[i + 2] = (f32::from(rgb[2]) * alpha + f32::from(px[i + 2]) * keep).round().min(255.0) as u8;
+        px[i + 3] = (255.0 * alpha + f32::from(px[i + 3]) * keep).round().min(255.0) as u8;
+    };
+    for x in 0..w {
+        blend(px, x, 0, accent, border_alpha);
+        blend(px, x, h - 1, accent, border_alpha);
+    }
+    for y in 1..h - 1 {
+        blend(px, w - 1, y, accent, border_alpha);
+    }
+    // Crisp 2px accent stripe on the left edge of the pill.
+    for y in 0..h {
+        blend(px, 0, y, accent, accent_alpha);
+        blend(px, 1, y, accent, accent_alpha);
     }
 }
 
