@@ -70,6 +70,16 @@ pub const FIRST: u32 = 32;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+/// Intel-gated (`INTEL_RAW_LOAD_FUSE`, `C2`) fusion of consecutive same-block
+/// `rawBufferLoad` instructions into wider 2..=4 dword `align = 4` loads.
+/// Intentionally excluded from [`MODULE`] and [`ALL`] so non-Intel hosts and
+/// default `shader_opt()` (`127`) have 0-byte DXIL and cache-key delta.
+pub const RAW_FUSE: u32 = 1024;
+
+/// Maximum same-block instruction distance from an anchor `rawBufferLoad` to
+/// any load fused into it, keeping fused multi-dword live ranges short to avoid
+/// Xe2 GRF spills.
+const RAW_FUSE_MAX_WINDOW: usize = 64;
 
 /// [`Module::heap_index_kinds`]: the index of a heap handle that is not marked non-uniform.
 const UNIFORM_INDEX: u8 = 1;
@@ -464,7 +474,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | RAW_FUSE) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
@@ -499,6 +509,12 @@ impl Module {
                 if !changed {
                     break;
                 }
+            }
+        }
+        if passes & RAW_FUSE != 0 {
+            let effects = effects.as_deref().expect("effects computed");
+            if self.fuse_raw_loads(effects) {
+                dead_clean = false;
             }
         }
         if passes & DEAD != 0 {
@@ -2186,6 +2202,808 @@ impl Module {
             }
         }
         u
+    }
+
+    fn is_undef(&self, v: V) -> bool {
+        matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+    }
+
+    fn match_umin_args(&self, f: u32, args: &[V]) -> Option<(V, V)> {
+        if self.funcs[f as usize].name == "dx.op.binary.i32"
+            && args.len() == 3
+            && self.int_k(args[0]) == Some((32, 40))
+        {
+            Some((args[1], args[2]))
+        } else {
+            None
+        }
+    }
+
+    fn match_umax_args(&self, f: u32, args: &[V]) -> Option<(V, V)> {
+        if self.funcs[f as usize].name == "dx.op.binary.i32"
+            && args.len() == 3
+            && self.int_k(args[0]) == Some((32, 39))
+        {
+            Some((args[1], args[2]))
+        } else {
+            None
+        }
+    }
+
+    fn match_umin_const(&self, f: u32, args: &[V]) -> Option<(V, u32)> {
+        let (a, b) = self.match_umin_args(f, args)?;
+        match (self.int_k(a), self.int_k(b)) {
+            (Some((32, c)), _) => Some((b, c as u32)),
+            (_, Some((32, c))) => Some((a, c as u32)),
+            _ => None,
+        }
+    }
+
+    /// Bitmask of bits statically proven to be `0` in 32-bit integer value `v`.
+    fn known_zero_bits(&self, v: V, depth: u32) -> u32 {
+        if depth == 0 {
+            return 0;
+        }
+        if let Some((32, c)) = self.int_k(v) {
+            return !(c as u32);
+        }
+        let V::Inst(id) = v else {
+            return 0;
+        };
+        let inst = &self.insts[id as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return 0;
+        }
+        match &inst.op {
+            Op::Bin(Bin::And, a, b) => {
+                self.known_zero_bits(*a, depth - 1) | self.known_zero_bits(*b, depth - 1)
+            }
+            Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                self.known_zero_bits(*a, depth - 1) & self.known_zero_bits(*b, depth - 1)
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                let Some((32, k)) = self.int_k(*b) else {
+                    return 0;
+                };
+                let k = k as u32;
+                if k >= 32 {
+                    return 0;
+                }
+                let low = if k == 0 { 0 } else { u32::MAX >> (32 - k) };
+                (self.known_zero_bits(*a, depth - 1) << k) | low
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                let Some((32, k)) = self.int_k(*b) else {
+                    return 0;
+                };
+                let k = k as u32;
+                if k >= 32 {
+                    return 0;
+                }
+                let high = if k == 0 { 0 } else { !0u32 << (32 - k) };
+                (self.known_zero_bits(*a, depth - 1) >> k) | high
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let tz = self
+                    .known_zero_bits(*a, depth - 1)
+                    .trailing_ones()
+                    .min(self.known_zero_bits(*b, depth - 1).trailing_ones());
+                if tz == 0 {
+                    0
+                } else if tz >= 32 {
+                    !0
+                } else {
+                    (1u32 << tz) - 1
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let tz = (self.known_zero_bits(*a, depth - 1).trailing_ones()
+                    + self.known_zero_bits(*b, depth - 1).trailing_ones())
+                .min(32);
+                if tz == 0 {
+                    0
+                } else if tz >= 32 {
+                    !0
+                } else {
+                    (1u32 << tz) - 1
+                }
+            }
+            Op::Select(_, a, b) => {
+                self.known_zero_bits(*a, depth - 1) & self.known_zero_bits(*b, depth - 1)
+            }
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(w) if w < 32 => !((1u32 << w) - 1),
+                _ => 0,
+            },
+            Op::Call(f, args) => {
+                if let Some((a, b)) = self.match_umin_args(*f, args) {
+                    let both =
+                        self.known_zero_bits(a, depth - 1) & self.known_zero_bits(b, depth - 1);
+                    let high_from = |x: V| match self.int_k(x) {
+                        Some((32, 0)) => !0,
+                        Some((32, k)) => {
+                            let lz = (k as u32).leading_zeros();
+                            if lz == 0 { 0 } else { !0u32 << (32 - lz) }
+                        }
+                        _ => 0,
+                    };
+                    both | high_from(a) | high_from(b)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Conservative static upper bound on unsigned 32-bit value `v`.
+    /// Returns `Some(m)` only when `v <= m` holds for every runtime input.
+    fn known_u32_max(&self, v: V, depth: u32) -> Option<u32> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some((32, c)) = self.int_k(v) {
+            return Some(c as u32);
+        }
+        let V::Inst(id) = v else {
+            return None;
+        };
+        let inst = &self.insts[id as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return None;
+        }
+        match &inst.op {
+            Op::Bin(Bin::And, a, b) => {
+                match (
+                    self.known_u32_max(*a, depth - 1),
+                    self.known_u32_max(*b, depth - 1),
+                ) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                }
+            }
+            Op::Bin(Bin::LShr, a, b) => {
+                let (32, k) = self.int_k(*b)? else { return None };
+                let k = k as u32;
+                if k == 0 {
+                    self.known_u32_max(*a, depth - 1)
+                } else if k < 32 {
+                    Some(self.known_u32_max(*a, depth - 1).unwrap_or(u32::MAX) >> k)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                let (32, k) = self.int_k(*b)? else { return None };
+                let k = k as u32;
+                if k == 0 {
+                    self.known_u32_max(*a, depth - 1)
+                } else if k < 32 {
+                    if let Some(ma) = self.known_u32_max(*a, depth - 1)
+                        && ma <= (u32::MAX >> k)
+                    {
+                        Some(ma << k)
+                    } else {
+                        Some(u32::MAX << k)
+                    }
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let ma = self.known_u32_max(*a, depth - 1)?;
+                let mb = self.known_u32_max(*b, depth - 1)?;
+                ma.checked_add(mb)
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let sum_bound = self
+                    .known_u32_max(*a, depth - 1)
+                    .zip(self.known_u32_max(*b, depth - 1))
+                    .and_then(|(ma, mb)| ma.checked_add(mb));
+                let bits = !(self.known_zero_bits(*a, depth - 1)
+                    & self.known_zero_bits(*b, depth - 1));
+                let bits_bound = (bits < u32::MAX).then_some(bits);
+                match (sum_bound, bits_bound) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                }
+            }
+            Op::Bin(Bin::UDiv, a, b) => {
+                let (32, d) = self.int_k(*b)? else { return None };
+                let d = d as u32;
+                (d != 0).then(|| self.known_u32_max(*a, depth - 1).unwrap_or(u32::MAX) / d)
+            }
+            Op::Bin(Bin::URem, a, b) => {
+                let (32, d) = self.int_k(*b)? else { return None };
+                let d = d as u32;
+                (d != 0).then(|| (d - 1).min(self.known_u32_max(*a, depth - 1).unwrap_or(u32::MAX)))
+            }
+            Op::Select(_, a, b) => {
+                Some(self.known_u32_max(*a, depth - 1)?.max(self.known_u32_max(*b, depth - 1)?))
+            }
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(w) if w < 32 => Some((1u32 << w) - 1),
+                _ => None,
+            },
+            Op::Call(f, args) => {
+                if let Some((a, b)) = self.match_umin_args(*f, args) {
+                    match (
+                        self.known_u32_max(a, depth - 1),
+                        self.known_u32_max(b, depth - 1),
+                    ) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (Some(x), None) | (None, Some(x)) => Some(x),
+                        (None, None) => None,
+                    }
+                } else if let Some((a, b)) = self.match_umax_args(*f, args) {
+                    Some(
+                        self.known_u32_max(a, depth - 1)?
+                            .max(self.known_u32_max(b, depth - 1)?),
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Strips outermost `UMin(x, limit)` calls only when proven to be mathematical
+    /// no-ops (`x <= limit` for all inputs), never crossing an active clamp.
+    fn strip_noop_umin(&self, mut v: V) -> V {
+        for _ in 0..8 {
+            let V::Inst(id) = v else { break };
+            let Op::Call(f, args) = &self.insts[id as usize].op else {
+                break;
+            };
+            let Some((x, limit)) = self.match_umin_const(*f, args) else {
+                break;
+            };
+            if self.known_u32_max(x, 8).is_some_and(|m| m <= limit) {
+                v = x;
+                continue;
+            }
+            break;
+        }
+        v
+    }
+
+    /// Decomposes a raw-buffer byte offset into `(Const | Dyn(base), byte_delta)`
+    /// by peeling only `Add(x, c)`, disjoint `Or(x, c)`, or proven no-op `UMin(x, limit)`
+    /// (never across `Select` or an active `UMin` clamp).
+    fn decompose_raw_offset(&self, orig: V) -> (Option<V>, u32) {
+        let mut v = orig;
+        let mut delta = 0u32;
+        for _ in 0..8 {
+            if let Some((32, c)) = self.int_k(v) {
+                return match (c as u32).checked_add(delta) {
+                    Some(total) => (None, total),
+                    None => (Some(orig), 0),
+                };
+            }
+            let V::Inst(id) = v else {
+                break;
+            };
+            match &self.insts[id as usize].op {
+                Op::Bin(Bin::Add, a, b) => {
+                    let (inner, c) = match (self.int_k(*a), self.int_k(*b)) {
+                        (Some((32, c)), _) => (*b, c as u32),
+                        (_, Some((32, c))) => (*a, c as u32),
+                        _ => break,
+                    };
+                    let Some(next_delta) = delta.checked_add(c) else {
+                        break;
+                    };
+                    v = inner;
+                    delta = next_delta;
+                }
+                Op::Bin(Bin::Or, a, b) => {
+                    let (inner, c) = match (self.int_k(*a), self.int_k(*b)) {
+                        (Some((32, c)), _) => (*b, c as u32),
+                        (_, Some((32, c))) => (*a, c as u32),
+                        _ => break,
+                    };
+                    if (self.known_zero_bits(inner, 8) & c) != c {
+                        break;
+                    }
+                    let Some(next_delta) = delta.checked_add(c) else {
+                        break;
+                    };
+                    v = inner;
+                    delta = next_delta;
+                }
+                Op::Call(f, args) => {
+                    if let Some((x, limit)) = self.match_umin_const(*f, args) {
+                        if let Some((32, c)) = self.int_k(x) {
+                            let clamped = (c as u32).min(limit);
+                            return match clamped.checked_add(delta) {
+                                Some(total) => (None, total),
+                                None => (Some(orig), 0),
+                            };
+                        }
+                        if self.known_u32_max(x, 8).is_some_and(|m| m <= limit) {
+                            v = x;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        (Some(v), delta)
+    }
+
+    /// [`RAW_FUSE`]: fuses consecutive same-block `dx.op.rawBufferLoad.{f32,i32}` calls
+    /// on the same handle and base into wider 2..=4 dword `align = 4` loads when
+    /// contiguous, proven non-wrapping in `u32`, free of intervening `Effect::Writes`,
+    /// within [`RAW_FUSE_MAX_WINDOW`] instructions, and without residency status reads.
+    fn fuse_raw_loads(&mut self, effects: &[Effect]) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let is_raw_load_fn: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                f.name == "dx.op.rawBufferLoad.f32" || f.name == "dx.op.rawBufferLoad.i32"
+            })
+            .collect();
+        if !is_raw_load_fn.iter().any(|&b| b) {
+            return false;
+        }
+
+        // 1. Identify structurally eligible rawBufferLoad calls (`mask` in {1, 3, 7},
+        //    `elem_off == undef`, `align` in {4, 8, 16}) and validate every use across
+        //    the entire module (only in-mask `Op::Extract`, never component 4 or aggregate).
+        let n_insts = self.insts.len();
+        let mut cand_width = vec![0u8; n_insts];
+        let mut cand_count = 0usize;
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                if !is_raw_load_fn[*f as usize] || args.len() != 6 {
+                    continue;
+                }
+                if self.int_k(args[0]) != Some((32, 139))
+                    || self.int_bits(self.type_of(args[2])) != Some(32)
+                    || !self.is_undef(args[3])
+                {
+                    continue;
+                }
+                let width = match self.int_k(args[4]) {
+                    Some((8, 1)) => 1u8,
+                    Some((8, 3)) => 2u8,
+                    Some((8, 7)) => 3u8,
+                    _ => continue,
+                };
+                let Some((32, align)) = self.int_k(args[5]) else {
+                    continue;
+                };
+                if !matches!(align, 4 | 8 | 16) {
+                    continue;
+                }
+                cand_width[id as usize] = width;
+                cand_count += 1;
+            }
+        }
+        if cand_count < 2 {
+            return false;
+        }
+
+        let mut has_data_use = vec![false; n_insts];
+        let mut bad_use = vec![false; n_insts];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if let Op::Extract(V::Inst(src), comp) = self.insts[id as usize].op {
+                    let w = cand_width[src as usize];
+                    if w != 0 {
+                        if comp < u32::from(w) {
+                            has_data_use[src as usize] = true;
+                        } else {
+                            // Residency status (`comp == 4`) or out-of-mask extract.
+                            bad_use[src as usize] = true;
+                        }
+                    }
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v
+                        && cand_width[src as usize] != 0
+                    {
+                        bad_use[src as usize] = true;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term
+                && cand_width[src as usize] != 0
+            {
+                bad_use[src as usize] = true;
+            }
+        }
+
+        let mut eligible_count = 0usize;
+        for id in 0..n_insts {
+            if cand_width[id] != 0 {
+                if !has_data_use[id] || bad_use[id] {
+                    cand_width[id] = 0;
+                } else {
+                    eligible_count += 1;
+                }
+            }
+        }
+        if eligible_count < 2 {
+            return false;
+        }
+
+        // 2. Dominator-tree Euler tour + instruction def positions for O(1) dominance checks.
+        let tree = self.dominator_tree();
+        let n_blocks = self.blocks.len();
+        let mut tin = vec![usize::MAX; n_blocks];
+        let mut tout = vec![0usize; n_blocks];
+        let mut timer = 0usize;
+        let mut dfs_stack: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((b, exit)) = dfs_stack.pop() {
+            if exit {
+                tout[b] = timer;
+                continue;
+            }
+            tin[b] = timer;
+            timer += 1;
+            dfs_stack.push((b, true));
+            for &c in tree.children[b].iter().rev() {
+                dfs_stack.push((c, false));
+            }
+        }
+        let mut def_block = vec![usize::MAX; n_insts];
+        let mut def_pos = vec![0usize; n_insts];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+                def_pos[p as usize] = 0;
+            }
+            for (pos, &id) in blk.body.iter().enumerate() {
+                def_block[id as usize] = b;
+                def_pos[id as usize] = pos + 1;
+            }
+        }
+        let dominates_anchor = |v: V, b: usize, anchor_pos: usize| -> bool {
+            let V::Inst(id) = v else { return true };
+            let db = def_block[id as usize];
+            if db == usize::MAX {
+                return false;
+            }
+            if db == b {
+                def_pos[id as usize] <= anchor_pos
+            } else {
+                tin[db] != usize::MAX && tin[b] != usize::MAX && tin[db] <= tin[b] && tout[b] <= tout[db]
+            }
+        };
+
+        #[derive(Clone, Copy)]
+        struct LoadCand {
+            inst: u32,
+            pos: usize,
+            offset: u32,
+            width: u8,
+            reuse_off: V,
+        }
+
+        struct FusionPlan {
+            anchor_pos: usize,
+            func: u32,
+            ty: Ty,
+            opcode: V,
+            handle: V,
+            elem_off: V,
+            base: Option<V>,
+            min_off: u32,
+            anchor_reuse_off: Option<V>,
+            fused_mask: u8,
+            members: Vec<(u32, u32)>,
+        }
+
+        let flush_segment = |module: &Self,
+                             b: usize,
+                             bucket_keys: &mut Vec<(u32, V, Option<V>)>,
+                             buckets: &mut Vec<Vec<LoadCand>>,
+                             bucket_map: &mut FxHashMap<(u32, V, Option<V>), usize>,
+                             plans: &mut Vec<FusionPlan>| {
+            for bi in 0..buckets.len() {
+                let cands = &buckets[bi];
+                if cands.len() < 2 {
+                    continue;
+                }
+                let (func, handle, base) = bucket_keys[bi];
+                let base_max = match base {
+                    None => None,
+                    Some(bv) => match module.known_u32_max(bv, 8) {
+                        Some(m) => Some(m),
+                        None => continue, // Dynamic base unproven: cannot prove no u32 wrap.
+                    },
+                };
+                let mut consumed = vec![false; cands.len()];
+                for i in 0..cands.len() {
+                    if consumed[i] {
+                        continue;
+                    }
+                    let anchor = cands[i];
+                    if !dominates_anchor(handle, b, anchor.pos) {
+                        continue;
+                    }
+                    if let Some(bv) = base
+                        && !dominates_anchor(bv, b, anchor.pos)
+                    {
+                        continue;
+                    }
+                    let anchor_align_rem = anchor.offset & 3;
+                    let anchor_w = i64::from(anchor.width);
+
+                    // Collect all unconsumed candidates in the bounded window that are
+                    // 4-byte step-compatible and within +/-3 dwords of the anchor.
+                    let mut nearby: Vec<(usize, i64, i64)> = Vec::new();
+                    for j in i..cands.len() {
+                        if consumed[j] {
+                            continue;
+                        }
+                        if cands[j].pos - anchor.pos > RAW_FUSE_MAX_WINDOW {
+                            break;
+                        }
+                        if (cands[j].offset & 3) != anchor_align_rem {
+                            continue;
+                        }
+                        if cands[j]
+                            .offset
+                            .checked_add(4 * (u32::from(cands[j].width) - 1))
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        let diff = i64::from(cands[j].offset) - i64::from(anchor.offset);
+                        if diff % 4 != 0 {
+                            continue;
+                        }
+                        let lo = diff / 4;
+                        let hi = lo + i64::from(cands[j].width) - 1;
+                        if lo >= -3 && hi <= 3 {
+                            nearby.push((j, lo, hi));
+                        }
+                    }
+                    if nearby.len() < 2 {
+                        continue;
+                    }
+
+                    // Search contiguous windows [win_lo..=win_hi] covering anchor [0..=anchor_w-1],
+                    // widest first (4 -> 3 -> 2), preferring `win_lo == 0` first to avoid extra Adds.
+                    let mut chosen: Option<(u32, u8, Vec<(usize, u32)>)> = None;
+                    'window: for win_w in [4i64, 3, 2] {
+                        if win_w < anchor_w {
+                            continue;
+                        }
+                        let lo_min = anchor_w - win_w;
+                        let lo_max = 0i64;
+                        for win_lo in (lo_min..=lo_max).rev() {
+                            let win_hi = win_lo + win_w - 1;
+                            let min_off_i64 = i64::from(anchor.offset) + 4 * win_lo;
+                            let max_end_i64 = i64::from(anchor.offset) + 4 * win_hi;
+                            if min_off_i64 < 0 || max_end_i64 > i64::from(0xFFFF_FFFCu32) {
+                                continue;
+                            }
+                            let min_off = min_off_i64 as u32;
+                            let max_end = max_end_i64 as u32;
+                            if let Some(bm) = base_max
+                                && bm > 0xFFFF_FFFCu32 - max_end
+                            {
+                                continue;
+                            }
+                            let mut covered = 0u8;
+                            let mut members: Vec<(usize, u32)> = Vec::new();
+                            for &(idx, c_lo, c_hi) in &nearby {
+                                if c_lo >= win_lo && c_hi <= win_hi {
+                                    let shift = (c_lo - win_lo) as u32;
+                                    let w = u32::from(cands[idx].width);
+                                    covered |= (((1u32 << w) - 1) << shift) as u8;
+                                    members.push((idx, shift));
+                                }
+                            }
+                            let full_mask = ((1u32 << (win_w as u32)) - 1) as u8;
+                            if members.len() >= 2 && covered == full_mask {
+                                chosen = Some((min_off, full_mask, members));
+                                break 'window;
+                            }
+                        }
+                    }
+
+                    let Some((min_off, fused_mask, member_indices)) = chosen else {
+                        continue;
+                    };
+                    let anchor_reuse_off = if base.is_some()
+                        && min_off == anchor.offset
+                        && dominates_anchor(anchor.reuse_off, b, anchor.pos)
+                    {
+                        Some(anchor.reuse_off)
+                    } else {
+                        None
+                    };
+                    let Op::Call(_, anchor_args) = &module.insts[anchor.inst as usize].op else {
+                        unreachable!()
+                    };
+                    let members: Vec<(u32, u32)> = member_indices
+                        .iter()
+                        .map(|&(idx, shift)| {
+                            consumed[idx] = true;
+                            (cands[idx].inst, shift)
+                        })
+                        .collect();
+                    plans.push(FusionPlan {
+                        anchor_pos: anchor.pos,
+                        func,
+                        ty: module.insts[anchor.inst as usize].ty,
+                        opcode: anchor_args[0],
+                        handle,
+                        elem_off: anchor_args[3],
+                        base,
+                        min_off,
+                        anchor_reuse_off,
+                        fused_mask,
+                        members,
+                    });
+                }
+            }
+            bucket_keys.clear();
+            buckets.clear();
+            bucket_map.clear();
+        };
+
+        // 3. Walk each block, flushing on Effect::Writes, and apply fusion plans.
+        let mut replace_map: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
+        let mut bucket_keys: Vec<(u32, V, Option<V>)> = Vec::new();
+        let mut buckets: Vec<Vec<LoadCand>> = Vec::new();
+        let mut bucket_map: FxHashMap<(u32, V, Option<V>), usize> = FxHashMap::default();
+        let mut block_plans: Vec<FusionPlan> = Vec::new();
+
+        for b in 0..n_blocks {
+            if tin[b] == usize::MAX || self.blocks[b].body.len() < 2 {
+                continue;
+            }
+            bucket_keys.clear();
+            buckets.clear();
+            bucket_map.clear();
+            block_plans.clear();
+
+            for (pos, &id) in self.blocks[b].body.iter().enumerate() {
+                if self.class(effects, id) == Effect::Writes {
+                    flush_segment(
+                        self,
+                        b,
+                        &mut bucket_keys,
+                        &mut buckets,
+                        &mut bucket_map,
+                        &mut block_plans,
+                    );
+                    continue;
+                }
+                let width = cand_width[id as usize];
+                if width == 0 {
+                    continue;
+                }
+                let Op::Call(func, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let (func, handle, raw_off) = (*func, args[1], args[2]);
+                let (base, offset) = self.decompose_raw_offset(raw_off);
+                let reuse_off = self.strip_noop_umin(raw_off);
+                let key = (func, handle, base);
+                let bi = match bucket_map.get(&key) {
+                    Some(&idx) => idx,
+                    None => {
+                        let idx = buckets.len();
+                        bucket_keys.push(key);
+                        buckets.push(Vec::new());
+                        bucket_map.insert(key, idx);
+                        idx
+                    }
+                };
+                buckets[bi].push(LoadCand {
+                    inst: id,
+                    pos,
+                    offset,
+                    width,
+                    reuse_off,
+                });
+            }
+            flush_segment(
+                self,
+                b,
+                &mut bucket_keys,
+                &mut buckets,
+                &mut bucket_map,
+                &mut block_plans,
+            );
+
+            if block_plans.is_empty() {
+                continue;
+            }
+            block_plans.sort_unstable_by_key(|p| p.anchor_pos);
+
+            let i32t = self.int(32);
+            let align4 = self.i32(4);
+            let mut insert_at: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
+            for plan in block_plans.drain(..) {
+                let mut inserted = Vec::with_capacity(2);
+                let byte_off = match plan.base {
+                    None => self.i32(plan.min_off),
+                    Some(base) if plan.min_off == 0 => base,
+                    Some(_) if plan.anchor_reuse_off.is_some() => {
+                        plan.anchor_reuse_off.expect("checked")
+                    }
+                    Some(base) => {
+                        let k = self.i32(plan.min_off);
+                        let add_id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i32t,
+                            op: Op::Bin(Bin::Add, base, k),
+                        });
+                        inserted.push(add_id);
+                        V::Inst(add_id)
+                    }
+                };
+                let mask_v = self.i8(plan.fused_mask);
+                let fused_id = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: plan.ty,
+                    op: Op::Call(
+                        plan.func,
+                        vec![
+                            plan.opcode,
+                            plan.handle,
+                            byte_off,
+                            plan.elem_off,
+                            mask_v,
+                            align4,
+                        ],
+                    ),
+                });
+                inserted.push(fused_id);
+                insert_at.insert(plan.anchor_pos, inserted);
+                for (old_id, lane_shift) in plan.members {
+                    replace_map.insert(old_id, (fused_id, lane_shift));
+                }
+            }
+
+            let old_body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(old_body.len());
+            for (pos, id) in old_body.into_iter().enumerate() {
+                if let Some(ins) = insert_at.get(&pos) {
+                    new_body.extend_from_slice(ins);
+                }
+                if !replace_map.contains_key(&id) {
+                    new_body.push(id);
+                }
+            }
+            self.blocks[b].body = new_body;
+        }
+
+        if replace_map.is_empty() {
+            return false;
+        }
+
+        // 4. Rewrite all `extractvalue` uses of replaced loads to the fused load's lane.
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Extract(V::Inst(src), comp) = &mut self.insts[id as usize].op
+                    && let Some(&(fused_id, lane_shift)) = replace_map.get(src)
+                {
+                    *src = fused_id;
+                    *comp += lane_shift;
+                }
+            }
+        }
+        true
     }
 
     /// A constant table no remaining load reads leaves the module (the
@@ -4025,5 +4843,441 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+
+    struct RawFuseKit {
+        m: Module,
+        b: usize,
+        i32t: Ty,
+        h_a: V,
+        h_b: V,
+        f_load_f32: V,
+        f_load_i32: V,
+        f_store_i32: V,
+        f_bin_i32: V,
+        f_barrier: V,
+        f_sink: V,
+        op_load: V,
+        op_store: V,
+        op_umin: V,
+        op_barrier: V,
+        undef: V,
+        align4: V,
+    }
+
+    fn raw_fuse_kit() -> RawFuseKit {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ptr_i8 = m.ptr(i8t);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![ptr_i8]);
+        let ret_f32 = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let ret_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        m.ptr(f_bind_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+
+        let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        m.ptr(f_ann_ty);
+        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+
+        let f_load_f32_ty = m.func_ty(ret_f32, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_f32_ty);
+        let f_load_f32 = m.function("dx.op.rawBufferLoad.f32", f_load_f32_ty, Some(Attr::ReadOnly), false);
+
+        let f_load_i32_ty = m.func_ty(ret_i32, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        m.ptr(f_load_i32_ty);
+        let f_load_i32 = m.function("dx.op.rawBufferLoad.i32", f_load_i32_ty, Some(Attr::ReadOnly), false);
+
+        let f_store_i32_ty = m.func_ty(
+            void,
+            vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        );
+        m.ptr(f_store_i32_ty);
+        let f_store_i32 = m.function("dx.op.rawBufferStore.i32", f_store_i32_ty, Some(Attr::NoUnwind), false);
+
+        let f_bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(f_bin_ty);
+        let f_bin_i32 = m.function("dx.op.binary.i32", f_bin_ty, Some(Attr::ReadNone), false);
+
+        let f_bar_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(f_bar_ty);
+        let f_barrier = m.function("dx.op.barrier", f_bar_ty, Some(Attr::NoDuplicate), false);
+
+        let f_sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(f_sink_ty);
+        let f_sink = m.function("test.sink", f_sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let (c0, c1, c11, space) = (m.i32(0), m.i32(1), m.i32(11), m.i32(ROOT_CBV_SPACE));
+        let srv = m.i8(0);
+        let bind_a = m.aggregate(bind_ty, &[c0, c0, space, srv]);
+        let bind_b = m.aggregate(bind_ty, &[c1, c1, space, srv]);
+        let props = m.aggregate(props_ty, &[c11, c0]);
+        let (op_bind, op_ann, bf) = (m.i32(217), m.i32(216), m.bool(false));
+        let ha_raw = m.call(b, f_bind, vec![op_bind, bind_a, c0, bf]);
+        let h_a = m.call(b, f_ann, vec![op_ann, ha_raw, props]);
+        let hb_raw = m.call(b, f_bind, vec![op_bind, bind_b, c1, bf]);
+        let h_b = m.call(b, f_ann, vec![op_ann, hb_raw, props]);
+
+        let op_load = m.i32(139);
+        let op_store = m.i32(140);
+        let op_umin = m.i32(40);
+        let op_barrier = m.i32(80);
+        let undef = m.undef(i32t);
+        let align4 = m.i32(4);
+
+        RawFuseKit {
+            m,
+            b,
+            i32t,
+            h_a,
+            h_b,
+            f_load_f32,
+            f_load_i32,
+            f_store_i32,
+            f_bin_i32,
+            f_barrier,
+            f_sink,
+            op_load,
+            op_store,
+            op_umin,
+            op_barrier,
+            undef,
+            align4,
+        }
+    }
+
+    fn raw_loads_in(m: &Module, b: usize) -> Vec<(String, u8, u32)> {
+        let mut out = Vec::new();
+        for &id in &m.blocks[b].body {
+            if let Op::Call(f, args) = &m.insts[id as usize].op {
+                let name = &m.funcs[*f as usize].name;
+                if name.starts_with("dx.op.rawBufferLoad.") {
+                    let mask = m.int_k(args[4]).map(|k| k.1 as u8).unwrap_or(0);
+                    let align = m.int_k(args[5]).map(|k| k.1 as u32).unwrap_or(0);
+                    out.push((name.clone(), mask, align));
+                }
+            }
+        }
+        out
+    }
+
+    impl RawFuseKit {
+        fn raw_f32(&mut self, h: V, off: V, mask: u8) -> V {
+            let mv = self.m.i8(mask);
+            self.m.call(self.b, self.f_load_f32, vec![self.op_load, h, off, self.undef, mv, self.align4])
+        }
+
+        fn raw_i32(&mut self, h: V, off: V, mask: u8) -> V {
+            let mv = self.m.i8(mask);
+            self.m.call(self.b, self.f_load_i32, vec![self.op_load, h, off, self.undef, mv, self.align4])
+        }
+
+        fn extract_i32_from_f32(&mut self, agg: V, idx: u32) -> V {
+            let f = self.m.extract(self.b, agg, idx);
+            self.m.cast(self.b, Cast::Bitcast, f, self.i32t)
+        }
+
+        fn sink_f32(&mut self, v: V) {
+            let bits = self.m.cast(self.b, Cast::Bitcast, v, self.i32t);
+            self.m.call(self.b, self.f_sink, vec![bits]);
+        }
+    }
+
+    #[test]
+    fn raw_fuse_fuses_constant_and_table_byte_base_chains_with_align4() {
+        // 1. 4 consecutive constant rawBufferLoad.f32 (0, 4, 8, 12) wrapped in Shader::op's
+        //    UMin(..., 0x7FFF_FFC0) collapse to 1 load (mask=15, align=4).
+        let mut k = raw_fuse_kit();
+        let clamp = k.m.i32(0x7FFF_FFC0);
+        let mut sum = k.m.i32(0);
+        let ha = k.h_a;
+        for off in [0u32, 4, 8, 12] {
+            let c = k.m.i32(off);
+            let clamped = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, c, clamp]);
+            let r = k.raw_f32(ha, clamped, 1);
+            let bi = k.extract_i32_from_f32(r, 0);
+            sum = k.m.bin(k.b, Bin::Add, sum, bi);
+        }
+        k.m.call(k.b, k.f_sink, vec![sum]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL | RAW_FUSE);
+        assert_eq!(
+            raw_loads_in(&k.m, k.b),
+            vec![("dx.op.rawBufferLoad.f32".into(), 15, 4)],
+            "4 consecutive constant rawBufferLoad.f32 must collapse to 1 mask=15 align=4 load"
+        );
+        k.m.write();
+
+        // 2. `table_byte_base = (u >> 5) << 2` + 0/4/8/12 (wrapped in UMin(..., 0x7FFF_FFC0))
+        //    collapses to 1 load (mask=15, align=4) and eliminates dead Adds/UMins.
+        let mut k = raw_fuse_kit();
+        let (ha, hb) = (k.h_a, k.h_b);
+        let c0 = k.m.i32(0);
+        let r_u = k.raw_i32(hb, c0, 1);
+        let u = k.m.extract(k.b, r_u, 0);
+        let k5 = k.m.i32(5);
+        let k2 = k.m.i32(2);
+        let slot = k.m.bin(k.b, Bin::LShr, u, k5);
+        let table_base = k.m.bin(k.b, Bin::Shl, slot, k2);
+        let clamp = k.m.i32(0x7FFF_FFC0);
+        let mut acc = k.m.i32(0);
+        for d in [0u32, 4, 8, 12] {
+            let off = if d == 0 {
+                table_base
+            } else {
+                let kd = k.m.i32(d);
+                k.m.bin(k.b, Bin::Add, table_base, kd)
+            };
+            let clamped = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, off, clamp]);
+            let r = k.raw_f32(ha, clamped, 1);
+            let bi = k.extract_i32_from_f32(r, 0);
+            acc = k.m.bin(k.b, Bin::Xor, acc, bi);
+        }
+        k.m.call(k.b, k.f_sink, vec![acc]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL | RAW_FUSE);
+        let loads = raw_loads_in(&k.m, k.b);
+        assert_eq!(
+            loads,
+            vec![
+                ("dx.op.rawBufferLoad.i32".into(), 1, 4),
+                ("dx.op.rawBufferLoad.f32".into(), 15, 4),
+            ],
+            "table_byte_base + 0/4/8/12 must fuse into 1 mask=15 align=4 load"
+        );
+        k.m.write();
+
+        // 3. Disjoint `Or(And(x, 0xFFF0), 4/8/12)`, out-of-order (12, 8, 4, 0),
+        //    and overlapping width-2 + width-2 -> width-3 (mask=7).
+        let mut k = raw_fuse_kit();
+        let (ha, hb) = (k.h_a, k.h_b);
+        let c0 = k.m.i32(0);
+        let r_u = k.raw_i32(hb, c0, 1);
+        let u = k.m.extract(k.b, r_u, 0);
+        let mask_ff0 = k.m.i32(0xFFF0);
+        let base_and = k.m.bin(k.b, Bin::And, u, mask_ff0);
+        let mut acc = k.m.i32(0);
+        for d in [12u32, 8, 4, 0] {
+            let off = if d == 0 {
+                base_and
+            } else {
+                let kd = k.m.i32(d);
+                k.m.bin(k.b, Bin::Or, base_and, kd)
+            };
+            let r = k.raw_f32(ha, off, 1);
+            let bi = k.extract_i32_from_f32(r, 0);
+            acc = k.m.bin(k.b, Bin::Add, acc, bi);
+        }
+        // Separate non-adjacent overlapping pair at base_and + 32 (mask=3) and + 36 (mask=3) -> mask=7
+        let k32 = k.m.i32(32);
+        let k36 = k.m.i32(36);
+        let o32 = k.m.bin(k.b, Bin::Add, base_and, k32);
+        let o36 = k.m.bin(k.b, Bin::Add, base_and, k36);
+        let ra = k.raw_f32(ha, o32, 3);
+        let rb = k.raw_f32(ha, o36, 3);
+        for (agg, idx) in [(ra, 0), (ra, 1), (rb, 0), (rb, 1)] {
+            let bi = k.extract_i32_from_f32(agg, idx);
+            acc = k.m.bin(k.b, Bin::Add, acc, bi);
+        }
+        k.m.call(k.b, k.f_sink, vec![acc]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL | RAW_FUSE);
+        assert_eq!(
+            raw_loads_in(&k.m, k.b),
+            vec![
+                ("dx.op.rawBufferLoad.i32".into(), 1, 4),
+                ("dx.op.rawBufferLoad.f32".into(), 15, 4),
+                ("dx.op.rawBufferLoad.f32".into(), 7, 4),
+            ],
+            "out-of-order disjoint Or chain -> mask=15 and overlapping 2+2 -> mask=7 (both align=4)"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn raw_fuse_blocks_writes_unbounded_residency_window_and_gating() {
+        // 1. Intervening Effect::Writes (rawBufferStore and barrier) must flush the window.
+        let mut k = raw_fuse_kit();
+        let (ha, hb) = (k.h_a, k.h_b);
+        let (k0, k4, k8, k12) = (k.m.i32(0), k.m.i32(4), k.m.i32(8), k.m.i32(12));
+        let r0 = k.raw_f32(ha, k0, 1);
+        let e0 = k.m.extract(k.b, r0, 0);
+        // Intervening store:
+        let m1 = k.m.i8(1);
+        k.m.call(
+            k.b,
+            k.f_store_i32,
+            vec![k.op_store, hb, k0, k.undef, k0, k.undef, k.undef, k.undef, m1, k.align4],
+        );
+        let r1 = k.raw_f32(ha, k4, 1);
+        let e1 = k.m.extract(k.b, r1, 0);
+        // Intervening barrier:
+        let bar_mode = k.m.i32(8);
+        k.m.call(k.b, k.f_barrier, vec![k.op_barrier, bar_mode]);
+        let r2 = k.raw_f32(ha, k8, 1);
+        let e2 = k.m.extract(k.b, r2, 0);
+        let r3 = k.raw_f32(ha, k12, 1);
+        let e3 = k.m.extract(k.b, r3, 0);
+        for v in [e0, e1, e2, e3] {
+            k.sink_f32(v);
+        }
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL | RAW_FUSE);
+        // r0 stays alone (store after), r1 stays alone (barrier after), r2+r3 fuse (no write between)!
+        assert_eq!(
+            raw_loads_in(&k.m, k.b),
+            vec![
+                ("dx.op.rawBufferLoad.f32".into(), 1, 4),
+                ("dx.op.rawBufferLoad.f32".into(), 1, 4),
+                ("dx.op.rawBufferLoad.f32".into(), 3, 4),
+            ],
+            "Effect::Writes (store & barrier) must prevent cross-write fusion while allowing post-barrier fusion"
+        );
+        k.m.write();
+
+        // 2. Unbounded dynamic base (potential u32 wrap) AND active UMin clamp must NOT fuse.
+        let mut k = raw_fuse_kit();
+        let (ha, hb) = (k.h_a, k.h_b);
+        let c0 = k.m.i32(0);
+        let r_u = k.raw_i32(hb, c0, 1);
+        let dyn_base = k.m.extract(k.b, r_u, 0);
+        let clamp = k.m.i32(0x7FFF_FFC0);
+        let mut acc = k.m.i32(0);
+        for d in [0u32, 4] {
+            let off = if d == 0 {
+                dyn_base
+            } else {
+                let kd = k.m.i32(d);
+                k.m.bin(k.b, Bin::Add, dyn_base, kd)
+            };
+            let clamped = k.m.call(k.b, k.f_bin_i32, vec![k.op_umin, off, clamp]);
+            let r = k.raw_f32(ha, clamped, 1);
+            let bi = k.extract_i32_from_f32(r, 0);
+            acc = k.m.bin(k.b, Bin::Add, acc, bi);
+        }
+        // Also `And(dyn_base, !3)` at +0/+4 (0xFFFF_FFFC wraps on +4!).
+        let not3 = k.m.i32(!3);
+        let k4 = k.m.i32(4);
+        let aligned4 = k.m.bin(k.b, Bin::And, dyn_base, not3);
+        let aligned4_p4 = k.m.bin(k.b, Bin::Add, aligned4, k4);
+        let ra0 = k.raw_f32(ha, aligned4, 1);
+        let ra1 = k.raw_f32(ha, aligned4_p4, 1);
+        let ea0 = k.extract_i32_from_f32(ra0, 0);
+        let ea1 = k.extract_i32_from_f32(ra1, 0);
+        acc = k.m.bin(k.b, Bin::Add, acc, ea0);
+        acc = k.m.bin(k.b, Bin::Add, acc, ea1);
+        k.m.call(k.b, k.f_sink, vec![acc]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL | RAW_FUSE);
+        assert_eq!(
+            raw_loads_in(&k.m, k.b).iter().filter(|l| l.0.ends_with(".f32")).count(),
+            4,
+            "unbounded dynamic bases and active UMin clamps must NOT fuse"
+        );
+        k.m.write();
+
+        // 3. Load whose component 4 (residency status) is extracted must NOT fuse.
+        let mut k = raw_fuse_kit();
+        let ha = k.h_a;
+        let (k0, k4) = (k.m.i32(0), k.m.i32(4));
+        let r0 = k.raw_f32(ha, k0, 1);
+        let r1 = k.raw_f32(ha, k4, 1);
+        let d0 = k.extract_i32_from_f32(r0, 0);
+        let status0 = k.m.extract(k.b, r0, 4);
+        let d1 = k.extract_i32_from_f32(r1, 0);
+        let s = k.m.bin(k.b, Bin::Add, d0, status0);
+        let s = k.m.bin(k.b, Bin::Add, s, d1);
+        k.m.call(k.b, k.f_sink, vec![s]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL | RAW_FUSE);
+        assert_eq!(
+            raw_loads_in(&k.m, k.b),
+            vec![
+                ("dx.op.rawBufferLoad.f32".into(), 1, 4),
+                ("dx.op.rawBufferLoad.f32".into(), 1, 4),
+            ],
+            "extractvalue(..., 4) residency check must inhibit fusion"
+        );
+        k.m.write();
+
+        // 4. Exceeding bounded instruction window (> 64 insts) OR different handles must NOT fuse.
+        let mut k = raw_fuse_kit();
+        let (ha, hb) = (k.h_a, k.h_b);
+        let (k0, k4, k16, k20) = (k.m.i32(0), k.m.i32(4), k.m.i32(16), k.m.i32(20));
+        let r0 = k.raw_f32(ha, k0, 1);
+        let mut chain = k.extract_i32_from_f32(r0, 0);
+        // 70 live non-foldable ALU instructions between r0 and r1 (> RAW_FUSE_MAX_WINDOW = 64).
+        for step in 1..=70u32 {
+            let ks = k.m.i32(step);
+            chain = k.m.bin(k.b, Bin::Xor, chain, ks);
+        }
+        let r1 = k.raw_f32(ha, k4, 1);
+        let e1 = k.extract_i32_from_f32(r1, 0);
+        // Different handles (h_a vs h_b) right next to each other:
+        let r_ha = k.raw_f32(ha, k16, 1);
+        let r_hb = k.raw_f32(hb, k20, 1);
+        let ea = k.extract_i32_from_f32(r_ha, 0);
+        let eb = k.extract_i32_from_f32(r_hb, 0);
+        let out = k.m.bin(k.b, Bin::Add, chain, e1);
+        let out = k.m.bin(k.b, Bin::Add, out, ea);
+        let out = k.m.bin(k.b, Bin::Add, out, eb);
+        k.m.call(k.b, k.f_sink, vec![out]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(ALL | RAW_FUSE);
+        assert_eq!(
+            raw_loads_in(&k.m, k.b).len(),
+            4,
+            "loads past window limit or on different handles must stay separate"
+        );
+        k.m.write();
+
+        // 5. `optimise(0)` and `optimise(ALL)` (without RAW_FUSE) leave consecutive loads untouched.
+        let build_four = || {
+            let mut k = raw_fuse_kit();
+            let ha = k.h_a;
+            let mut sum = k.m.i32(0);
+            for off in [0u32, 4, 8, 12] {
+                let c = k.m.i32(off);
+                let r = k.raw_f32(ha, c, 1);
+                let bi = k.extract_i32_from_f32(r, 0);
+                sum = k.m.bin(k.b, Bin::Add, sum, bi);
+            }
+            k.m.call(k.b, k.f_sink, vec![sum]);
+            k.m.terminate(k.b, Term::Ret);
+            k
+        };
+        let mut k_zero = build_four();
+        let before = k_zero.m.write();
+        k_zero.m.optimise(0);
+        assert_eq!(k_zero.m.write(), before, "optimise(0) must have 0-byte delta");
+        let mut k_all = build_four();
+        k_all.m.optimise(ALL);
+        assert_eq!(
+            raw_loads_in(&k_all.m, k_all.b).len(),
+            4,
+            "optimise(ALL) without RAW_FUSE must NOT fuse rawBufferLoads"
+        );
+        // Single-flag RAW_FUSE and idempotency check:
+        let mut k_only = build_four();
+        k_only.m.optimise(RAW_FUSE);
+        assert_eq!(
+            raw_loads_in(&k_only.m, k_only.b),
+            vec![("dx.op.rawBufferLoad.f32".into(), 15, 4)]
+        );
+        let b1 = k_only.m.write();
+        k_only.m.optimise(RAW_FUSE);
+        assert_eq!(k_only.m.write(), b1, "RAW_FUSE must be idempotent");
     }
 }

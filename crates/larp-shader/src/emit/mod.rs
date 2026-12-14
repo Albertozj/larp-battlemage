@@ -125,11 +125,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
-    INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE,
-    INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE, bvh_fences_enabled, coherent_views_enabled,
-    heap_first_lane_enabled, host_amd_windows, host_float_bits, host_nvidia, host_uses_wave32,
-    intel_forms, lds_wave_fence_on, set_host_amd, set_host_intel, set_host_max_wave,
-    set_host_nvidia, table_atomics,
+    INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE, INTEL_RAY_ORDERED,
+    INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE, bvh_fences_enabled,
+    coherent_views_enabled, heap_first_lane_enabled, host_amd_windows, host_float_bits,
+    host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on, set_host_amd, set_host_intel,
+    set_host_max_wave, set_host_nvidia, table_atomics,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -240,6 +240,13 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: overrides [`shader_opt`] (masked to `bitcode::opt::ALL`),
+    /// allowing deterministic testing of `LARP_SHADER_OPT=0`.
+    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -258,6 +265,10 @@ pub fn join_edges() -> bool {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes & bitcode::opt::ALL;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }

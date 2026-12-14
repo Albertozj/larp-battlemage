@@ -37,7 +37,9 @@ mod perm;
 #[path = "lower/keep_old.rs"]
 mod keep_old;
 #[cfg(test)]
-pub(super) use int_image_load_tests::{dxil_binops, dxil_entry_binops, dxil_selects};
+pub(super) use int_image_load_tests::{
+    dxil_binops, dxil_entry_binops, dxil_raw_buffer_loads, dxil_selects,
+};
 
 type Why = &'static str;
 
@@ -2535,6 +2537,10 @@ pub const INTEL_KEEP_OLD: u32 = 256;
 /// into the entry block (`#2805`) and cache dynamic multi-dword `cbuffer_dword` loads across
 /// at most two 16-byte rows (`C1`, or one row when statically 16B-aligned) on Windows Intel.
 pub const INTEL_SCALAR_LOAD_FUSE: u32 = 512;
+/// See [`raw_load_fuse`]: enable [`super::bitcode::opt::RAW_FUSE`] to fuse consecutive
+/// same-block `rawBufferLoad` calls (`align = 4`, proven non-wrapping offsets) into wider
+/// 2..=4 dword loads on Windows Intel (`C2`).
+pub const INTEL_RAW_LOAD_FUSE: u32 = 1024;
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2671,9 +2677,17 @@ pub fn intel_forms() -> u32 {
             | INTEL_PERM_UBFE
             | INTEL_WAVE64_BALLOT_CACHE
             | INTEL_KEEP_OLD
-            | INTEL_SCALAR_LOAD_FUSE;
+            | INTEL_SCALAR_LOAD_FUSE
+            | INTEL_RAW_LOAD_FUSE;
     }
     normalize_intel_forms(forms)
+}
+
+/// [`INTEL_RAW_LOAD_FUSE`]: enable [`super::bitcode::opt::RAW_FUSE`] to fuse consecutive
+/// same-block `rawBufferLoad` instructions (`align = 4`, proven non-wrapping offsets) on
+/// Windows Intel (`C2`).
+pub(super) fn raw_load_fuse() -> bool {
+    intel_forms() & INTEL_RAW_LOAD_FUSE != 0
 }
 
 /// [`INTEL_SCALAR_LOAD_FUSE`]: hoist `RootType::Table` `SLOT_TABLES` base byte offsets into
@@ -18079,6 +18093,99 @@ mod int_image_load_tests {
         n
     }
 
+    /// Every `dx.op.rawBufferLoad.*` call in the emitted DXIL function as `(mask, align)`.
+    pub(in crate::emit) fn dxil_raw_buffer_loads(dxil: &[u8]) -> Vec<(u8, u32)> {
+        let mut void_ty: Option<u64> = None;
+        let mut type_idx: u64 = 0;
+        let mut func_ty_is_void: Vec<bool> = Vec::new();
+        let mut globals_and_funcs: u64 = 0;
+        let mut consts: Vec<Option<u32>> = Vec::new();
+        let mut raw_load_fns: Vec<u64> = Vec::new();
+        let mut inst_id: u64 = 0;
+        let mut fn_started = false;
+        let mut out = Vec::new();
+        dxil_records(dxil, |blk, code, ops| match blk {
+            Some(17) => {
+                // TYPE_BLOCK: code 1 = NUMENTRY, code 19 = STRUCT_NAME (not types).
+                if code == 1 || code == 19 {
+                    return;
+                }
+                let idx = type_idx;
+                type_idx += 1;
+                if code == 2 {
+                    void_ty = Some(idx);
+                }
+                let is_void = code == 21 && ops.get(1).copied() == void_ty && void_ty.is_some();
+                func_ty_is_void.push(is_void);
+            }
+            Some(8) => {
+                // MODULE_BLOCK: code 7 = global, code 8 = function.
+                if code == 7 || code == 8 {
+                    globals_and_funcs += 1;
+                }
+            }
+            Some(11) => {
+                // CONSTANTS_BLOCK: code 1 = SETTYPE; 3 = UNDEF, 4 = INTEGER, 6 = FLOAT, 7 = AGGREGATE.
+                match code {
+                    4 if !ops.is_empty() => {
+                        let v = ops[0] >> 1;
+                        let val = if ops[0] & 1 != 0 { v.wrapping_neg() } else { v } as u32;
+                        consts.push(Some(val));
+                    }
+                    3 | 6 | 7 => consts.push(None),
+                    _ => {}
+                }
+            }
+            Some(14) => {
+                // VALUE_SYMTAB_BLOCK: code 1 = ENTRY [val_id, name_bytes...].
+                if code == 1 && ops.len() > 1 {
+                    let name: Vec<u8> = ops[1..].iter().map(|&b| b as u8).collect();
+                    if name.starts_with(b"dx.op.rawBufferLoad.") {
+                        raw_load_fns.push(ops[0]);
+                    }
+                }
+            }
+            Some(12) => {
+                // FUNCTION_BLOCK
+                if !fn_started {
+                    inst_id = globals_and_funcs + consts.len() as u64;
+                    fn_started = true;
+                }
+                if code == 1 || matches!(code, 10 | 11 | 12 | 15) {
+                    return;
+                }
+                let is_void = match code {
+                    44 => true, // INST_STORE
+                    34 => ops
+                        .get(2)
+                        .and_then(|&ty| func_ty_is_void.get(ty as usize))
+                        .copied()
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if code == 34 && ops.len() == 10 {
+                    let callee = inst_id.wrapping_sub(ops[3]);
+                    if raw_load_fns.contains(&callee) {
+                        let mask_id = inst_id.wrapping_sub(ops[8]);
+                        let align_id = inst_id.wrapping_sub(ops[9]);
+                        let lookup = |id: u64| -> Option<u32> {
+                            let ci = id.checked_sub(globals_and_funcs)? as usize;
+                            *consts.get(ci)?
+                        };
+                        if let (Some(m), Some(a)) = (lookup(mask_id), lookup(align_id)) {
+                            out.push((m as u8, a));
+                        }
+                    }
+                }
+                if !is_void {
+                    inst_id += 1;
+                }
+            }
+            _ => {}
+        });
+        out
+    }
+
     #[test]
     fn interp_p2_f16_op_sel_writes_the_high_half_and_keeps_the_low() {
         // op_sel[3] of `v_interp_p2_f16` puts the f16 result in the destination's high
@@ -18320,12 +18427,12 @@ mod walked_tests {
 mod intel_form_tests {
     use super::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
-        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAY_ORDERED,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE, INTEL_RAY_ORDERED,
         INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE, LdsWaveFenceMode,
         TEST_INTEL_FORMS, committed_guard, exact_f16, intel_form_for, intel_forms,
         keep_old_elision, lds_wave_fence_for, lds_wave_fence_mode, lds_wave_fence_on,
-        normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, ray_ordered, scalar_load_fuse,
-        wave64_ballot_cache,
+        normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, raw_load_fuse, ray_ordered,
+        scalar_load_fuse, wave64_ballot_cache,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -18627,6 +18734,55 @@ mod intel_form_tests {
         TEST_INTEL_FORMS.set(Some(INTEL_SCALAR_LOAD_FUSE));
         assert_eq!(intel_forms(), INTEL_SCALAR_LOAD_FUSE);
         assert!(scalar_load_fuse());
+        TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn raw_load_fuse_host_matrix_and_canonical_bits() {
+        // Default host matrix (via `intel_form_for(None, intel, wine)`): Windows Intel -> ON;
+        // Intel under Wine, NVIDIA, and AMD -> OFF.
+        assert!(intel_form_for(None, true, false), "Windows Intel defaults bit 1024 ON");
+        assert!(!intel_form_for(None, true, true), "Intel under Wine defaults bit 1024 OFF");
+        assert!(!intel_form_for(None, false, false), "NVIDIA/AMD on Windows default bit 1024 OFF");
+        assert!(!intel_form_for(None, false, true), "NVIDIA/AMD under Wine default bit 1024 OFF");
+
+        // Normalization preserves bit 1024 while still clearing orphaned bit 16.
+        assert_eq!(normalize_intel_forms(INTEL_RAW_LOAD_FUSE), INTEL_RAW_LOAD_FUSE);
+        assert_eq!(
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_RAW_LOAD_FUSE),
+            INTEL_RAW_LOAD_FUSE
+        );
+        let all_bits = INTEL_COMMITTED_GUARD
+            | INTEL_TABLE_ATOMICS
+            | INTEL_LDS_WAVE_FENCE
+            | INTEL_RAY_ORDERED
+            | INTEL_LDS_WAVE_FENCE_COALESCED
+            | INTEL_EXACT_F16
+            | INTEL_PERM_UBFE
+            | INTEL_WAVE64_BALLOT_CACHE
+            | INTEL_KEEP_OLD
+            | INTEL_SCALAR_LOAD_FUSE
+            | INTEL_RAW_LOAD_FUSE;
+        assert_eq!(normalize_intel_forms(all_bits), all_bits);
+
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!raw_load_fuse());
+        TEST_INTEL_FORMS.set(Some(
+            INTEL_COMMITTED_GUARD
+                | INTEL_TABLE_ATOMICS
+                | INTEL_LDS_WAVE_FENCE
+                | INTEL_RAY_ORDERED
+                | INTEL_LDS_WAVE_FENCE_COALESCED
+                | INTEL_EXACT_F16
+                | INTEL_PERM_UBFE
+                | INTEL_WAVE64_BALLOT_CACHE
+                | INTEL_KEEP_OLD
+                | INTEL_SCALAR_LOAD_FUSE,
+        ));
+        assert!(!raw_load_fuse());
+        TEST_INTEL_FORMS.set(Some(INTEL_RAW_LOAD_FUSE));
+        assert_eq!(intel_forms(), INTEL_RAW_LOAD_FUSE);
+        assert!(raw_load_fuse());
         TEST_INTEL_FORMS.set(was);
     }
 }

@@ -585,8 +585,8 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
 fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     use larp_shader::emit::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
-        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_SCALAR_LOAD_FUSE,
-        INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAW_LOAD_FUSE, INTEL_RAY_ORDERED,
+        INTEL_SCALAR_LOAD_FUSE, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
     };
     let zero_a = build_for(0, false);
     let zero_b = build_for(0, false);
@@ -615,6 +615,13 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
         "bit 256 and bit 512 must produce distinct shader_cache build keys"
     );
 
+    let only_raw_fuse = build_for(INTEL_RAW_LOAD_FUSE, false);
+    assert_ne!(zero_a, only_raw_fuse, "setting bit 1024 must change shader_cache build key");
+    assert_ne!(
+        only_scalar_fuse, only_raw_fuse,
+        "bit 512 and bit 1024 must produce distinct shader_cache build keys"
+    );
+
     let base = INTEL_COMMITTED_GUARD
         | INTEL_TABLE_ATOMICS
         | INTEL_LDS_WAVE_FENCE
@@ -628,12 +635,21 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
         base | INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE | INTEL_KEEP_OLD,
         false,
     );
-    let base_with_all = build_for(
+    let base_with_scalar = build_for(
         base | INTEL_EXACT_F16
             | INTEL_PERM_UBFE
             | INTEL_WAVE64_BALLOT_CACHE
             | INTEL_KEEP_OLD
             | INTEL_SCALAR_LOAD_FUSE,
+        false,
+    );
+    let base_with_all = build_for(
+        base | INTEL_EXACT_F16
+            | INTEL_PERM_UBFE
+            | INTEL_WAVE64_BALLOT_CACHE
+            | INTEL_KEEP_OLD
+            | INTEL_SCALAR_LOAD_FUSE
+            | INTEL_RAW_LOAD_FUSE,
         false,
     );
     assert_ne!(zero_a, base_key);
@@ -651,8 +667,12 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
         "toggling bit 256 on Intel forms must change shader_cache build key"
     );
     assert_ne!(
-        base_with_keep_old, base_with_all,
+        base_with_keep_old, base_with_scalar,
         "toggling bit 512 on Intel forms must change shader_cache build key"
+    );
+    assert_ne!(
+        base_with_scalar, base_with_all,
+        "toggling bit 1024 on Intel forms must change shader_cache build key"
     );
 }
 

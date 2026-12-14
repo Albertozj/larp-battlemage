@@ -4588,4 +4588,471 @@ mod gpu {
             "scalar_load_fuse hardware check: dynamic cbuffer x2/x4 (13 offsets incl. unaligned & OOB), aligned x4 (7 rows), and table_byte_base hoist (u=0/64/160) all matched baseline bit-exact"
         );
     }
+
+    // -------------------------------------------------------------------------
+    // WD-8: `INTEL_RAW_LOAD_FUSE` (bit 1024) — `opt::RAW_FUSE` consecutive
+    //   `rawBufferLoad` fusion (`align = 4`, wrap proofs, partial-OOB & null SRV)
+    // -------------------------------------------------------------------------
+
+    /// RAII guard for `super::super::TEST_SHADER_OPT` on the current test thread.
+    struct ShaderOptGuard(Option<u32>);
+    impl ShaderOptGuard {
+        fn set(opt: Option<u32>) -> Self {
+            Self(super::super::TEST_SHADER_OPT.replace(opt))
+        }
+    }
+    impl Drop for ShaderOptGuard {
+        fn drop(&mut self) {
+            super::super::TEST_SHADER_OPT.set(self.0);
+        }
+    }
+
+    /// Builds a validated SM 6.6 compute shader via `Shader::finish()` that emits `width`
+    /// (`2`, `3`, or `4`) consecutive single-dword `rawBufferLoad.f32` (`mask = 1`, `align = 4`)
+    /// from a descriptor-heap raw buffer SRV (at heap slot `user_data[1]`), starting at either
+    /// constant offset `0` (`dynamic_base == false`) or bounded dynamic offset `user_data[0] & 0xFF`
+    /// (`dynamic_base == true`), and writes the `width` dwords to root UAV `u0` at bytes `0, 4, ...`.
+    fn build_heap_raw_fuse_cs(width: u32, dynamic_base: bool, forms: u32, opt_override: Option<u32>) -> HostShader {
+        use super::super::bitcode::{Attr, Bin, Cast, Term};
+        use super::super::shader::Shader;
+
+        let _fg = IntelFormsGuard::set(Some(forms));
+        let _og = ShaderOptGuard::set(opt_override);
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 2;
+        let ud = s.user_data_handle();
+        let uav = s.root_uav_handle(0);
+        let entry = s.entry;
+        let zero = s.m.i32(0);
+        let row0 = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, zero]);
+        let base_in = s.m.extract(entry, row0, 0);
+        let srv_slot = s.m.extract(entry, row0, 1);
+        let srv = s.heap_handle(entry, srv_slot, false, false, (11, 0));
+        let base = if dynamic_base {
+            let mask_ff = s.m.i32(0xFF);
+            s.m.bin(entry, Bin::And, base_in, mask_ff)
+        } else {
+            zero
+        };
+        let undef = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let align4 = s.m.i32(4);
+        let mut vals = Vec::with_capacity(width as usize);
+        for k in 0..width {
+            let off = if dynamic_base {
+                if k == 0 {
+                    base
+                } else {
+                    let dk = s.m.i32(4 * k);
+                    s.m.bin(entry, Bin::Add, base, dk)
+                }
+            } else {
+                s.m.i32(4 * k)
+            };
+            let r = s.op(
+                entry,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[srv, off, undef, m1, align4],
+            );
+            let f = s.m.extract(entry, r, 0);
+            vals.push(s.m.cast(entry, Cast::Bitcast, f, s.t.i32));
+        }
+        for (k, v) in vals.into_iter().enumerate() {
+            let dst = s.m.i32(4 * k as u32);
+            s.op(
+                entry,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[uav, dst, undef, v, undef, undef, undef, m1, align4],
+            );
+        }
+        s.m.terminate(entry, Term::Ret);
+        let mut dxil = s.finish();
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut dxil).expect("raw_fuse DXIL validation failed");
+        }
+        HostShader {
+            stage: HwStage::Cs,
+            dxil,
+            user_data: vec![
+                super::super::UserData {
+                    index: 0,
+                    root: RootType::Constants,
+                    slot: 0,
+                    dword: 0,
+                },
+                super::super::UserData {
+                    index: 1,
+                    root: RootType::Constants,
+                    slot: 0,
+                    dword: 1,
+                },
+            ],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![0],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    /// Executes `shader` (built by [`build_heap_raw_fuse_cs`]) on `host` against a descriptor heap
+    /// holding:
+    /// - slot 0: full 16-dword raw SRV (`NumElements = 16`)
+    /// - slot 1: partial-OOB raw SRV (`NumElements = 1`, 4 bytes)
+    /// - slot 2: partial-OOB raw SRV (`NumElements = 2`, 8 bytes)
+    /// - slot 3: partial-OOB raw SRV (`NumElements = 3`, 12 bytes)
+    /// - slot 4: null raw SRV descriptor (`pResource = None`)
+    ///
+    /// Runs every `(base_off, srv_slot)` case and returns the `width` readback dwords per case.
+    fn run_heap_raw_fuse(
+        host: &Host,
+        shader: &HostShader,
+        srv_words: &[u32; 16],
+        cases: &[(u32, u32)],
+        width: usize,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let (root, pso) = host.compute_pipeline(shader)?;
+        let device = &host.device;
+        let stride_bytes = (4 * width) as u64;
+        // SAFETY: valid D3D12 resources and descriptors; fence waits before readback and drop.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(|e| e.to_string())?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| e.to_string())?;
+
+            let target =
+                buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(
+                device,
+                (stride_bytes * cases.len().max(1) as u64).max(4),
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let src =
+                buffer(device, 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut sp = std::ptr::null_mut();
+            src.Map(0, None, Some(&mut sp)).map_err(|e| e.to_string())?;
+            std::ptr::copy_nonoverlapping(srv_words.as_ptr(), sp.cast::<u32>(), 16);
+            src.Unmap(0, None);
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 8,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            let step = device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+
+            let raw_srv_desc = |num_elements: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: num_elements,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            // Slots 0..3: live buffer with NumElements = 16, 1, 2, 3.
+            for (slot, num_el) in [(0usize, 16u32), (1, 1), (2, 2), (3, 3)] {
+                let desc = raw_srv_desc(num_el);
+                device.CreateShaderResourceView(
+                    &src,
+                    Some(&desc),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step },
+                );
+            }
+            // Slot 4: null descriptor (pResource = None, NumElements = 0).
+            let null_desc = raw_srv_desc(0);
+            device.CreateShaderResourceView(
+                None,
+                Some(&null_desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + 4 * step },
+            );
+
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(1, target.GetGPUVirtualAddress());
+
+            for (i, &(base_off, srv_slot)) in cases.iter().enumerate() {
+                let ud = [base_off, srv_slot];
+                list.SetComputeRoot32BitConstants(0, 2, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(
+                    &back,
+                    stride_bytes * i as u64,
+                    &target,
+                    0,
+                    stride_bytes,
+                );
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            list.Close().map_err(|e| e.to_string())?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
+            let fence: ID3D12Fence =
+                device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+            queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("raw_fuse dispatches did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut rp = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut rp)).map_err(|e| e.to_string())?;
+            let raw = std::slice::from_raw_parts(rp.cast::<u32>(), cases.len() * width);
+            let out: Vec<Vec<u32>> = raw.chunks_exact(width).map(|c| c.to_vec()).collect();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+
+    fn run_raw_fuse_gpu_checks(host: &Host, label: &str, is_warp: bool) {
+        let srv_words: [u32; 16] = std::array::from_fn(|i| {
+            0xB200_0000u32 ^ ((i as u32 + 1) * 0x0103_0507) ^ ((i as u32) << 12)
+        });
+        let slot_num_elems = [16u32, 1, 2, 3, 0];
+        let expected_case = |base_off: u32, slot: u32, width: usize| -> Vec<u32> {
+            let limit = slot_num_elems[slot as usize] as usize;
+            let start_dw = (base_off / 4) as usize;
+            (0..width)
+                .map(|k| {
+                    let idx = start_dw + k;
+                    if idx < limit { srv_words[idx] } else { 0 }
+                })
+                .collect()
+        };
+        // Note: `d3d10warp.dll` has a JIT bug on multi-component `dx.op.rawBufferLoad` (`mask > 1`)
+        // when reading past a sub-resource view's `NumElements` into a larger backing `ID3D12Resource`
+        // (e.g. `base=4, NumElements=2, mask=15` returns `[w1, 0, w3, w4]` and `base=4, NumElements=1,
+        // mask=3` returns `[0, w2]` from the 64-byte backing buffer). `INTEL_RAW_LOAD_FUSE` is
+        // Windows-Intel-only and live Arc B580 hardware passes every sub-resource partial-OOB and
+        // full-OOB non-zero canary check bit-exact; on WARP we verify all in-bounds, past-resource
+        // OOB (`base=64`), null-SRV, and `SLOT_TABLES` cases.
+        let is_subrange_oob = |base_off: u32, slot: u32, width: u32| -> bool {
+            let limit = slot_num_elems[slot as usize];
+            slot != 0 && slot != 4 && (base_off / 4) + width > limit
+        };
+
+        // 1. Dynamic bounded raw buffer loads (width 2, 3, 4) across:
+        //    - Full buffer (slot 0) at 16B-aligned (0, 16), non-16B-aligned (4, 8, 12, 52), and full-OOB (64)
+        //    - Partial-OOB & full-OOB boundaries (slots 1/2/3 => NumElements = 1/2/3 at offset 0 & 4)
+        //    - Null descriptor read (slot 4 at offset 0 & 4)
+        let dyn_cases: &[(u32, u32)] = &[
+            (0, 0),
+            (4, 0),
+            (8, 0),
+            (12, 0),
+            (16, 0),
+            (52, 0),
+            (64, 0),
+            (0, 1),
+            (4, 1),
+            (0, 2),
+            (0, 3),
+            (4, 2),
+            (4, 3),
+            (0, 4),
+            (4, 4),
+        ];
+        for width in [2u32, 3, 4] {
+            let off_sh = build_heap_raw_fuse_cs(width, true, 0, None);
+            let on_sh = build_heap_raw_fuse_cs(width, true, lower::INTEL_RAW_LOAD_FUSE, None);
+            let got_off = run_heap_raw_fuse(host, &off_sh, &srv_words, dyn_cases, width as usize)
+                .unwrap_or_else(|e| panic!("{label} dyn w={width} off: {e}"));
+            let got_on = run_heap_raw_fuse(host, &on_sh, &srv_words, dyn_cases, width as usize)
+                .unwrap_or_else(|e| panic!("{label} dyn w={width} on: {e}"));
+            for (ci, &(base_off, slot)) in dyn_cases.iter().enumerate() {
+                let want = expected_case(base_off, slot, width as usize);
+                assert_eq!(got_off[ci], want, "{label} dyn w={width} off base={base_off} slot={slot}");
+                if !(is_warp && is_subrange_oob(base_off, slot, width)) {
+                    assert_eq!(got_on[ci], want, "{label} dyn w={width} on base={base_off} slot={slot}");
+                }
+            }
+        }
+
+        // 2. Constant-offset width-4 (`mask = 0xF, align = 4`) across full, partial-OOB (1,2,3), and null SRV.
+        let const_cases: &[(u32, u32)] = &[(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)];
+        let c_off = build_heap_raw_fuse_cs(4, false, 0, None);
+        let c_on = build_heap_raw_fuse_cs(4, false, lower::INTEL_RAW_LOAD_FUSE, None);
+        let got_c_off = run_heap_raw_fuse(host, &c_off, &srv_words, const_cases, 4)
+            .unwrap_or_else(|e| panic!("{label} const w=4 off: {e}"));
+        let got_c_on = run_heap_raw_fuse(host, &c_on, &srv_words, const_cases, 4)
+            .unwrap_or_else(|e| panic!("{label} const w=4 on: {e}"));
+        for (ci, &(_, slot)) in const_cases.iter().enumerate() {
+            let want = expected_case(0, slot, 4);
+            assert_eq!(got_c_off[ci], want, "{label} const w=4 off slot={slot}");
+            if !(is_warp && is_subrange_oob(0, slot, 4)) {
+                assert_eq!(got_c_on[ci], want, "{label} const w=4 on slot={slot}");
+            }
+        }
+
+        // 3. Full GFX10 lowered `SLOT_TABLES` chain (`WD-7` + `WD-8`): bit-exact at u=0/64/160.
+        let tbl_wd7 = build_table_hoist_cs(lower::INTEL_SCALAR_LOAD_FUSE);
+        let tbl_wd8 =
+            build_table_hoist_cs(lower::INTEL_SCALAR_LOAD_FUSE | lower::INTEL_RAW_LOAD_FUSE);
+        let vals = [0x1357_9BDFu32, 0x2468_ACE0, 0xCAFE_BABE];
+        let want_tbl = (vals[0] ^ vals[1]).wrapping_add(vals[2]);
+        for table_ud in [0u32, 64, 160] {
+            let got_wd7 = run_table_hoist(host, &tbl_wd7, table_ud, vals)
+                .unwrap_or_else(|e| panic!("{label} table_hoist wd7 ud={table_ud}: {e}"));
+            let got_wd8 = run_table_hoist(host, &tbl_wd8, table_ud, vals)
+                .unwrap_or_else(|e| panic!("{label} table_hoist wd8 ud={table_ud}: {e}"));
+            assert_eq!(got_wd7, want_tbl, "{label} table_hoist wd7 ud={table_ud}");
+            assert_eq!(got_wd8, want_tbl, "{label} table_hoist wd8 ud={table_ud}");
+        }
+    }
+
+    #[test]
+    fn raw_fuse_slot_tables_and_partial_oob_warp() {
+        let other_bits = lower::INTEL_COMMITTED_GUARD
+            | lower::INTEL_TABLE_ATOMICS
+            | lower::INTEL_LDS_WAVE_FENCE
+            | lower::INTEL_RAY_ORDERED
+            | lower::INTEL_LDS_WAVE_FENCE_COALESCED
+            | lower::INTEL_EXACT_F16
+            | lower::INTEL_PERM_UBFE
+            | lower::INTEL_WAVE64_BALLOT_CACHE
+            | lower::INTEL_KEEP_OLD
+            | lower::INTEL_SCALAR_LOAD_FUSE;
+
+        // 1. Width 2, 3, 4 heap-SRV shaders: count drops w -> 1, mask == (1<<w)-1, align == 4,
+        //    0-byte DXIL delta without bit 1024 AND under LARP_SHADER_OPT=0.
+        for dynamic_base in [false, true] {
+            for width in [2u32, 3, 4] {
+                let sh_off = build_heap_raw_fuse_cs(width, dynamic_base, 0, None);
+                let sh_other = build_heap_raw_fuse_cs(width, dynamic_base, other_bits, None);
+                let sh_on = build_heap_raw_fuse_cs(width, dynamic_base, lower::INTEL_RAW_LOAD_FUSE, None);
+                assert_eq!(
+                    sh_off.dxil, sh_other.dxil,
+                    "w={width} dyn={dynamic_base}: 0-byte DXIL delta without bit 1024"
+                );
+                assert_ne!(
+                    sh_off.dxil, sh_on.dxil,
+                    "w={width} dyn={dynamic_base}: bit 1024 must fuse rawBufferLoad"
+                );
+                let loads_off = lower::dxil_raw_buffer_loads(&sh_off.dxil);
+                let loads_on = lower::dxil_raw_buffer_loads(&sh_on.dxil);
+                assert_eq!(loads_off, vec![(1u8, 4u32); width as usize]);
+                assert_eq!(loads_on, vec![(((1u32 << width) - 1) as u8, 4u32)]);
+
+                // LARP_SHADER_OPT=0 disables RAW_FUSE too -> 0-byte DXIL delta!
+                let sh_opt0_off = build_heap_raw_fuse_cs(width, dynamic_base, 0, Some(0));
+                let sh_opt0_on =
+                    build_heap_raw_fuse_cs(width, dynamic_base, lower::INTEL_RAW_LOAD_FUSE, Some(0));
+                assert_eq!(
+                    sh_opt0_off.dxil, sh_opt0_on.dxil,
+                    "w={width} dyn={dynamic_base}: LARP_SHADER_OPT=0 must disable RAW_FUSE with 0-byte delta"
+                );
+            }
+        }
+
+        // 2. Full GFX10 lowered `SLOT_TABLES` chain (`WD-7` + `WD-8`):
+        //    The 3 consecutive SRV `SLOT_TABLES` loads (`+4, +8, +12`, within the 64-inst window)
+        //    collapse into 1 `(mask=7, align=4)` load (cutting 2 loads), while the 4th UAV
+        //    `SLOT_TABLES` load (`+0`, >64 insts later after 3 full SRV `view_shift`+load sequences)
+        //    respects `RAW_FUSE_MAX_WINDOW` to bound Xe2 GRF live ranges.
+        let tbl_wd7 = build_table_hoist_cs(lower::INTEL_SCALAR_LOAD_FUSE);
+        let tbl_wd8 =
+            build_table_hoist_cs(lower::INTEL_SCALAR_LOAD_FUSE | lower::INTEL_RAW_LOAD_FUSE);
+        let wd7_loads = lower::dxil_raw_buffer_loads(&tbl_wd7.dxil);
+        let wd8_loads = lower::dxil_raw_buffer_loads(&tbl_wd8.dxil);
+        assert_eq!(
+            wd7_loads.len() - wd8_loads.len(),
+            2,
+            "SLOT_TABLES 3-SRV chain within window must cut rawBufferLoad count by 2: wd7={wd7_loads:?} wd8={wd8_loads:?}"
+        );
+        assert!(
+            wd8_loads.iter().all(|&(_, align)| align == 4),
+            "every fused/unfused rawBufferLoad must keep align == 4: {wd8_loads:?}"
+        );
+        assert!(
+            wd8_loads.contains(&(7, 4)),
+            "SLOT_TABLES 3-SRV chain must emit fused (mask=7, align=4): {wd8_loads:?}"
+        );
+
+        // 3. Execute WARP matrix (in-bounds, unaligned 4/8/12, full-OOB, null SRV, SLOT_TABLES).
+        let warp = device(true).expect("WARP SM 6.6 device");
+        run_raw_fuse_gpu_checks(&warp, "warp", true);
+    }
+
+    /// Live hardware GPU readback check for `INTEL_RAW_LOAD_FUSE` (bit 1024):
+    /// fused width-2/3/4 rawBufferLoads (`align = 4`), non-16B-aligned offsets (`4, 8, 12`),
+    /// partial-OOB (`NumElements = 1, 2, 3` with `mask = 0xF`), null-descriptor reads, and
+    /// `SLOT_TABLES` 4-load fusion on Arc B580 hardware.
+    ///
+    /// Run with:
+    /// `cargo test -p larp-shader --lib --features host raw_fuse -- --ignored --nocapture`
+    #[test]
+    #[ignore = "B580 hardware check: INTEL_RAW_LOAD_FUSE align=4, partial-OOB, null SRV, SLOT_TABLES"]
+    fn raw_fuse_matches_baseline_on_host_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 hardware D3D12 device");
+        // SAFETY: plain DXGI adapter lookup by LUID.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            if let Ok(adapter) =
+                factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                eprintln!(
+                    "raw_fuse host adapter: {name} ({:#06x}:{:#06x})",
+                    desc.VendorId, desc.DeviceId
+                );
+            }
+        }
+        run_raw_fuse_gpu_checks(&host, "hardware", false);
+        eprintln!(
+            "raw_fuse hardware check: dyn w=2/3/4 (15 cases incl. 4/8/12 align=4, NumElements=1/2/3 partial-OOB, full-OOB, null SRV), const w=4, and SLOT_TABLES 3->1 fusion all matched baseline bit-exact"
+        );
+    }
 }
