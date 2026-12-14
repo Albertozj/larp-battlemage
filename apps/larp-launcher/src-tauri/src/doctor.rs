@@ -145,7 +145,7 @@ pub fn detect_hardware() -> HardwareInfo {
     };
     use windows::core::Interface;
 
-    let adapter_desc = unsafe {
+    let primary_adapter = unsafe {
         CreateDXGIFactory1::<IDXGIFactory1>().ok().and_then(|factory| {
             let preferred = factory.cast::<IDXGIFactory6>().ok();
             (0u32..)
@@ -163,13 +163,13 @@ pub fn detect_hardware() -> HardwareInfo {
                         )
                         .ok()
                 })
-                .filter_map(|adapter| adapter.GetDesc1().ok())
-                .find(|desc| (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0)
+                .filter_map(|adapter| adapter.GetDesc1().ok().map(|desc| (adapter, desc)))
+                .find(|(_, desc)| (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0)
         })
     };
 
-    let (gpu_name, vendor_id, device_id, vram_mb) = match &adapter_desc {
-        Some(desc) => {
+    let (gpu_name, vendor_id, device_id, vram_mb) = match &primary_adapter {
+        Some((_, desc)) => {
             let name = String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
                 .trim()
@@ -183,6 +183,10 @@ pub fn detect_hardware() -> HardwareInfo {
         }
         None => (None, 0, 0, 0),
     };
+
+    let rebar_status = primary_adapter
+        .as_ref()
+        .map_or_else(|| "Unknown".to_owned(), |(adapter, _)| probe_rebar_status(adapter));
 
     let driver_version = query_gpu_driver_version(vendor_id, device_id)
         .unwrap_or_else(|| "unknown".to_owned());
@@ -225,11 +229,107 @@ pub fn detect_hardware() -> HardwareInfo {
         device_id,
         vram_mb,
         driver_version,
-        rebar_status: "unknown".to_owned(),
+        rebar_status,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         total_ram_mb,
         commit_limit_mb,
         os_version,
+    }
+}
+
+/// Probes Resizable BAR support via `D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported`
+/// on the given DXGI adapter using raw `D3D12CreateDevice` + COM vtable calls so no extra
+/// `windows` crate features are required.
+#[cfg(windows)]
+fn probe_rebar_status(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> String {
+    use std::ffi::c_void;
+    use windows::core::{GUID, Interface};
+
+    const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+    // Verified against Windows SDK `um/d3d12.h`: `D3D12_FEATURE_D3D12_OPTIONS16 = 45`.
+    const D3D12_FEATURE_D3D12_OPTIONS16: u32 = 45;
+    const IID_ID3D12_DEVICE: GUID = GUID::from_values(
+        0x1898_19f1,
+        0x1db6,
+        0x4b57,
+        [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    );
+    // `ID3D12DeviceVtbl` slots (verified against Windows SDK `um/d3d12.h`):
+    // IUnknown: 0 QueryInterface, 1 AddRef, 2 Release
+    // ID3D12Object: 3 GetPrivateData, 4 SetPrivateData, 5 SetPrivateDataInterface, 6 SetName
+    // ID3D12Device: 7 GetNodeCount, 8 CreateCommandQueue, 9 CreateCommandAllocator,
+    //               10 CreateGraphicsPipelineState, 11 CreateComputePipelineState,
+    //               12 CreateCommandList, 13 CheckFeatureSupport
+    const VTABLE_RELEASE: usize = 2;
+    const VTABLE_CHECK_FEATURE_SUPPORT: usize = 13;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct D3D12FeatureDataOptions16 {
+        dynamic_depth_bias_supported: i32,
+        gpu_upload_heap_supported: i32,
+    }
+
+    #[link(name = "d3d12")]
+    unsafe extern "system" {
+        fn D3D12CreateDevice(
+            p_adapter: *mut c_void,
+            minimum_feature_level: u32,
+            riid: *const GUID,
+            pp_device: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    type ReleaseFn = unsafe extern "system" fn(this: *mut c_void) -> u32;
+    type CheckFeatureSupportFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        feature: u32,
+        feature_support_data: *mut c_void,
+        feature_support_data_size: u32,
+    ) -> i32;
+
+    let mut device: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `adapter.as_raw()` is a live `IDXGIAdapter1` COM pointer for the call duration,
+    // `IID_ID3D12_DEVICE` points to a valid GUID, and `device` receives an owned COM interface
+    // pointer when `hr >= 0`.
+    let hr = unsafe {
+        D3D12CreateDevice(
+            adapter.as_raw(),
+            D3D_FEATURE_LEVEL_11_0,
+            &IID_ID3D12_DEVICE,
+            &mut device,
+        )
+    };
+    if hr < 0 || device.is_null() {
+        return "Unknown".to_owned();
+    }
+
+    let mut options = D3D12FeatureDataOptions16::default();
+    // SAFETY: `device` is a non-null `ID3D12Device` COM pointer whose first word is its vtable.
+    // Slots 13 (`CheckFeatureSupport`) and 2 (`Release`) match `ID3D12DeviceVtbl` in `d3d12.h`,
+    // `options` is an 8-byte `D3D12_FEATURE_DATA_D3D12_OPTIONS16` buffer, and `device` is always
+    // released before returning.
+    let check_hr = unsafe {
+        let vtable = *(device as *const *const *const c_void);
+        let check_fn: CheckFeatureSupportFn =
+            std::mem::transmute(*vtable.add(VTABLE_CHECK_FEATURE_SUPPORT));
+        let res = check_fn(
+            device,
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            std::ptr::from_mut(&mut options).cast::<c_void>(),
+            std::mem::size_of::<D3D12FeatureDataOptions16>() as u32,
+        );
+        let release_fn: ReleaseFn = std::mem::transmute(*vtable.add(VTABLE_RELEASE));
+        release_fn(device);
+        res
+    };
+
+    if check_hr < 0 {
+        "Unknown".to_owned()
+    } else if options.gpu_upload_heap_supported != 0 {
+        "Enabled".to_owned()
+    } else {
+        "Disabled".to_owned()
     }
 }
 
@@ -242,7 +342,7 @@ pub fn detect_hardware() -> HardwareInfo {
         device_id: 0,
         vram_mb: 0,
         driver_version: "unknown".to_owned(),
-        rebar_status: "unknown".to_owned(),
+        rebar_status: "Unknown".to_owned(),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         total_ram_mb: 0,
         commit_limit_mb: 0,
@@ -665,6 +765,34 @@ fn detect_proxy_dlls(larp_exe: Option<&str>) -> Vec<String> {
     found
 }
 
+pub fn rebar_check(rebar_status: &str, vendor: GpuVendor) -> DoctorCheck {
+    let (severity, detail) = match (rebar_status, vendor) {
+        ("Enabled", _) => (
+            DoctorSeverity::Ok,
+            "Resizable BAR / GPU Upload Heap is enabled.".to_owned(),
+        ),
+        ("Disabled", GpuVendor::Intel) => (
+            DoctorSeverity::Warn,
+            "Resizable BAR appears disabled; Intel Arc GPUs require ReBAR enabled in BIOS for full performance.".to_owned(),
+        ),
+        ("Disabled", _) => (
+            DoctorSeverity::Ok,
+            "Resizable BAR / GPU Upload Heap is not reported as enabled (optional outside Intel Arc; enabling ReBAR in BIOS may improve upload performance).".to_owned(),
+        ),
+        _ => (
+            DoctorSeverity::Warn,
+            "Could not determine Resizable BAR / GPU Upload Heap support via D3D12.".to_owned(),
+        ),
+    };
+    DoctorCheck {
+        id: "rebar".to_owned(),
+        title: "Resizable BAR".to_owned(),
+        severity,
+        detail,
+        action: None,
+    }
+}
+
 pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
     let hw = detect_hardware();
     let dev_mode = read_windows_dev_mode();
@@ -693,7 +821,10 @@ pub fn run_doctor(resolved: &ResolvedPaths) -> DoctorReport {
         action: None,
     });
 
-    // 2. Power plan check
+    // 2. Resizable BAR check
+    checks.push(rebar_check(&hw.rebar_status, hw.vendor));
+
+    // 3. Power plan check
     let is_power_saver = power_plan_guid
         .as_deref()
         .is_some_and(|g| g.starts_with("a1841308-"));
@@ -1099,5 +1230,52 @@ mod tests {
         assert_eq!(separate_info.total_bytes, 800);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rebar_check_maps_status_and_vendor_severities() {
+        for vendor in [GpuVendor::Intel, GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Unknown] {
+            let ok = rebar_check("Enabled", vendor);
+            assert_eq!(ok.id, "rebar");
+            assert_eq!(ok.severity, DoctorSeverity::Ok);
+            assert_eq!(ok.detail, "Resizable BAR / GPU Upload Heap is enabled.");
+        }
+
+        let intel_disabled = rebar_check("Disabled", GpuVendor::Intel);
+        assert_eq!(intel_disabled.severity, DoctorSeverity::Warn);
+        assert!(intel_disabled.detail.contains("Intel Arc"));
+
+        for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Unknown] {
+            let other_disabled = rebar_check("Disabled", vendor);
+            assert_eq!(other_disabled.severity, DoctorSeverity::Ok);
+        }
+
+        for vendor in [GpuVendor::Intel, GpuVendor::Nvidia, GpuVendor::Unknown] {
+            let unknown = rebar_check("Unknown", vendor);
+            assert_eq!(unknown.severity, DoctorSeverity::Warn);
+        }
+    }
+
+    #[test]
+    fn detect_hardware_probes_live_rebar_status() {
+        let hw = detect_hardware();
+        println!(
+            "live detect_hardware: gpu={:?} vendor={:?} rebar_status={}",
+            hw.gpu_name, hw.vendor, hw.rebar_status
+        );
+        assert_ne!(hw.rebar_status, "unknown");
+        assert!(
+            matches!(hw.rebar_status.as_str(), "Enabled" | "Disabled" | "Unknown"),
+            "unexpected rebar_status: {}",
+            hw.rebar_status
+        );
+        #[cfg(windows)]
+        if hw.gpu_name.is_some() {
+            assert!(
+                matches!(hw.rebar_status.as_str(), "Enabled" | "Disabled"),
+                "expected live D3D12 OPTIONS16 probe to resolve Enabled/Disabled on hardware GPU, got: {}",
+                hw.rebar_status
+            );
+        }
     }
 }
