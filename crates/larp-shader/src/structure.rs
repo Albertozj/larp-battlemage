@@ -354,6 +354,61 @@ impl Bools {
         }
     }
 
+    /// Looks up `(v, lo, hi)` in `unique` without allocating a new node.
+    fn lookup_mk(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        if lo == hi {
+            return Some(lo);
+        }
+        let h = unique_hash(v, lo, hi);
+        let tag = unique_slot(h, Bool::FALSE);
+        let mask = self.unique.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let slot = self.unique[at];
+            if slot == 0 {
+                return None;
+            }
+            let b = Bool(slot & ((1 << NODE_BITS) - 1));
+            if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
+                return Some(b);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Returns the existing node for `!b` if already present in this table,
+    /// without mutating the table.
+    pub(crate) fn lookup_not(&self, b: Bool) -> Option<Bool> {
+        fn go(
+            s: &Bools,
+            b: Bool,
+            memo: &mut Map<Bool, Bool>,
+            budget: &mut usize,
+        ) -> Option<Bool> {
+            if b == Bool::FALSE {
+                return Some(Bool::TRUE);
+            }
+            if b == Bool::TRUE {
+                return Some(Bool::FALSE);
+            }
+            if let Some(&r) = memo.get(&b) {
+                return Some(r);
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            let nlo = go(s, lo, memo, budget)?;
+            let nhi = go(s, hi, memo, budget)?;
+            let r = s.lookup_mk(v, nlo, nhi)?;
+            memo.insert(b, r);
+            Some(r)
+        }
+        let mut budget = 256usize;
+        go(self, b, &mut Map::default(), &mut budget)
+    }
+
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
     fn split(&self, b: Bool, v: u32) -> (Bool, Bool) {
         match self.nodes[b.0 as usize] {

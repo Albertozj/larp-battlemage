@@ -3119,6 +3119,262 @@ mod gpu {
         check_perm_selectors_on_device(&host, "warp", lower::INTEL_PERM_UBFE);
     }
 
+    /// Verifies `INTEL_WAVE64_BALLOT_CACHE` (bit 128):
+    /// 1. Duplicate Wave64 ballots (`v_readfirstlane_b32` x2, `mask_dword` via `s_bcnt1_i32_b64`,
+    ///    and `scc_some` via `s_cmp_lg_u64` on the same `Bool` in BB0) reuse the cached
+    ///    `(lo_u32, hi_u32)` ballot under `INTEL_WAVE64_BALLOT_CACHE`, strictly reducing both
+    ///    `barrier` (`exchange_halves`) and `waveActiveBallot` counts.
+    /// 2. `TEST_INTEL_FORMS = Some(0)` and all other non-LDS Intel bits without bit 128 emit
+    ///    byte-identical DXIL (`0`-byte non-Intel delta).
+    /// 3. WARP readback matches bit-for-bit across full-wave (`[64, 1, 1]`) and partial-wave
+    ///    (`wave_wide(any = false)`, `[48, 1, 1]`) cases.
+    #[test]
+    fn wave64_ballot_cache_dedups_barriers_and_preserves_non_intel_dxil() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let body: Vec<u32> = vec![
+            vop2(0x25, 5, 0, 1),          // v_add_nc_u32 v5, s1, v0   (per-lane non-uniform)
+            vopc(0xC3, 0, 0),             // v_cmp_le_u32 vcc, s0, v0  (m: v0 >= s0)
+            s_and_saveexec_vcc64(20),     // s_and_saveexec_b64 s[20:21], vcc
+            vop1(0x002, 22, vgpr(0)),     // v_readfirstlane_b32 s22, v0 (guarded by m -> caches ballot)
+            vop1(0x002, 26, vgpr(5)),     // v_readfirstlane_b32 s26, v5 (same guard -> ballot cache hit)
+            sop1(0x04, 126, 20),          // s_mov_b64 exec, s[20:21]
+            sop1(0x10, 23, 106),          // s_bcnt1_i32_b64 s23, vcc (`mask_dword` -> ballot cache hit)
+            sop2(0x0F, 24, 106, 126),     // s_and_b64 s[24:25], vcc, exec (distinct Value, same Bool m)
+            sopc(0x13, 24, 128),          // s_cmp_lg_u64 s[24:25], 0 (`scc_some` -> ballot cache hit)
+            sop2(0x0A, 24, 129, 128),     // s_cselect_b32 s24, 1, 0
+            sop2(0x1E, 23, 23, 128 + 8),  // s_lshl_b32 s23, s23, 8
+            sop2(0x1E, 24, 24, 128 + 16), // s_lshl_b32 s24, s24, 16
+            sop2(0x1E, 26, 26, 128 + 20), // s_lshl_b32 s26, s26, 20
+            sop2(0x10, 22, 22, 23),       // s_or_b32 s22, s22, s23
+            sop2(0x10, 22, 22, 24),       // s_or_b32 s22, s22, s24
+            sop2(0x10, 22, 22, 26),       // s_or_b32 s22, s22, s26
+            vop1(0x001, 0, sgpr(22)),     // v_mov_b32 v0, s22
+        ];
+
+        struct ResetWave32(Option<bool>);
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+
+        let (off_shader, off_ops) = {
+            let _g = IntelFormsGuard::set(Some(0));
+            super::super::shader::recording(|| build_cs_with(&body, false, [64, 1, 1], true, false))
+        };
+        let other_bits = lower::INTEL_COMMITTED_GUARD
+            | lower::INTEL_TABLE_ATOMICS
+            | lower::INTEL_RAY_ORDERED
+            | lower::INTEL_EXACT_F16
+            | lower::INTEL_PERM_UBFE;
+        let other_shader = {
+            let _g = IntelFormsGuard::set(Some(other_bits));
+            build_cs_with(&body, false, [64, 1, 1], true, false)
+        };
+        assert_eq!(
+            off_shader.dxil, other_shader.dxil,
+            "non-ballot Intel bits without INTEL_WAVE64_BALLOT_CACHE must keep 0-byte DXIL delta"
+        );
+
+        let (on_shader, on_ops) = {
+            let _g = IntelFormsGuard::set(Some(lower::INTEL_WAVE64_BALLOT_CACHE));
+            super::super::shader::recording(|| build_cs_with(&body, false, [64, 1, 1], true, false))
+        };
+        let off_barriers = off_ops.iter().filter(|o| *o == "barrier").count();
+        let on_barriers = on_ops.iter().filter(|o| *o == "barrier").count();
+        let off_ballots = off_ops.iter().filter(|o| *o == "waveActiveBallot").count();
+        let on_ballots = on_ops.iter().filter(|o| *o == "waveActiveBallot").count();
+        assert!(
+            on_barriers + 6 <= off_barriers,
+            "INTEL_WAVE64_BALLOT_CACHE must save >= 6 barriers (3 exchange_halves pairs): off={off_barriers} on={on_barriers}"
+        );
+        assert!(
+            on_ballots < off_ballots,
+            "INTEL_WAVE64_BALLOT_CACHE must reduce waveActiveBallot count: off={off_ballots} on={on_ballots}"
+        );
+        assert_ne!(off_shader.dxil, on_shader.dxil);
+
+        // Partial-wave (`threads = [48, 1, 1]`) `wave_wide(any = false)` via `structure_wide`
+        // on `s_cbranch_execz`: must test `(lo_not | hi_not) == 0` under `INTEL_WAVE64_BALLOT_CACHE`.
+        let mut partial_words = vec![s_mov_b32(5, 0x80)];
+        partial_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            partial_words.push(vop1(0x001, i + 1, sgpr(i)));
+        }
+        partial_words.extend_from_slice(&[
+            s_mov_b32(22, 128),       // s_mov_b32 s22, 0
+            vopc(0xC3, 0, 0),         // v_cmp_le_u32 vcc, s0, v0 (v0 >= s0)
+            s_and_saveexec_vcc64(20), // s_and_saveexec_b64 s[20:21], vcc
+            s_cbranch_execz(1),       // skip s_mov_b32 s22, 7 when exec == 0 across wave
+            s_mov_b32(22, 128 + 7),   // s_mov_b32 s22, 7
+            s_or_exec64(20),          // s_or_b64 exec, exec, s[20:21]
+            vop1(0x001, 0, sgpr(22)), // v_mov_b32 v0, s22
+        ]);
+        partial_words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        partial_words.push(S_ENDPGM);
+        let partial_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [48, 1, 1] }),
+            code: partial_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pp = ir::build(&partial_native.code, true, partial_native.vgprs).expect("ir::build");
+        let wide: std::collections::HashSet<usize> = [0].into_iter().collect();
+        let pst = structure::structure_wide(&pp, &wide).expect("structure_wide");
+        assert_eq!(
+            pst.wave_any.first().copied().flatten(),
+            Some(false),
+            "block 0 s_cbranch_execz must have wave_any == Some(false)"
+        );
+        let pres = resource::track(&pp, &partial_native.layout, HwStage::Cs, Some(&pst)).expect("res");
+        let pio = io::raise(&pp, &partial_native).expect("io");
+        let lower_partial = |forms: u32| -> HostShader {
+            let _g = IntelFormsGuard::set(Some(forms));
+            let pl = lower::lower(&lower::Parts {
+                native: &partial_native,
+                p: &pp,
+                st: &pst,
+                io: &pio,
+                res: &pres,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower partial-wave wave_wide(any=false)");
+            let shader = HostShader {
+                stage: HwStage::Cs,
+                dxil: pl.dxil,
+                user_data: pl.user_data,
+                static_samplers: Vec::new(),
+                samplers: pl.samplers,
+                root_cbvs: pl.root_cbvs,
+                root_srvs: pl.root_srvs,
+                root_uavs: pl.root_uavs,
+                root_indexed_views: pres.root_indexed_views.clone(),
+                half_views: pl.half_views,
+                half_accesses: pl.half_accesses,
+                lds_meetings: pl.lds_meetings,
+                constant_reads: pl.constant_reads,
+                slot_views: pl.slot_views,
+            };
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("partial_shader DXIL validation failed");
+            }
+            shader
+        };
+        let partial_off = lower_partial(0);
+        let partial_other = lower_partial(other_bits);
+        let partial_on = lower_partial(lower::INTEL_WAVE64_BALLOT_CACHE);
+        assert_eq!(
+            partial_off.dxil, partial_other.dxil,
+            "partial-wave wave_wide without INTEL_WAVE64_BALLOT_CACHE must keep 0-byte DXIL delta"
+        );
+        assert_ne!(
+            partial_off.dxil, partial_on.dxil,
+            "partial-wave wave_wide under INTEL_WAVE64_BALLOT_CACHE must use wave64_ballot"
+        );
+
+        // Execute on any Wave32-capable D3D12 adapter (WARP only supports wave 4..16).
+        let cases = [
+            [10u32, 3, 0, 0], // both halves active: first=10, count=54, some=1, v5=13
+            [40u32, 3, 0, 0], // upper half only: first=40, count=24, some=1, v5=43
+            [64u32, 3, 0, 0], // neither half active: lane 0 -> first=0, count=0, some=0, v5=3
+        ];
+        let expected = [
+            10u32 | (54 << 8) | (1 << 16) | (13 << 20),
+            40u32 | (24 << 8) | (1 << 16) | (43 << 20),
+            3u32 << 20,
+        ];
+        let partial_cases = [
+            [0u32, 0, 0, 0],  // all 48 lanes active -> branch not taken -> 7
+            [40u32, 0, 0, 0], // lanes 40..47 active -> branch not taken -> 7
+            [48u32, 0, 0, 0], // 0 of 48 lanes active -> branch taken -> 0
+        ];
+        let partial_expected = [7u32, 7, 0];
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = device(warp) else { continue };
+            let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            // SAFETY: plain D3D12 feature query.
+            let supports_wave32 = unsafe {
+                host.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS1,
+                        std::ptr::from_mut(&mut opts1).cast(),
+                        std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                    )
+                    .is_ok()
+            } && opts1.WaveLaneCountMin <= 32
+                && opts1.WaveLaneCountMax >= 32;
+            if !supports_wave32 {
+                continue;
+            }
+            let got_off = run(&host, &off_shader, &cases, None, 0)
+                .unwrap_or_else(|e| panic!("{label} off_shader: {e}"));
+            let got_on = run(&host, &on_shader, &cases, None, 0)
+                .unwrap_or_else(|e| panic!("{label} on_shader: {e}"));
+            assert_eq!(got_off, expected, "{label} uncached wave64_ballot reference mismatch");
+            assert_eq!(got_on, expected, "{label} cached wave64_ballot mismatch");
+
+            let p_off = run(&host, &partial_off, &partial_cases, None, 0)
+                .unwrap_or_else(|e| panic!("{label} partial_off: {e}"));
+            let p_on = run(&host, &partial_on, &partial_cases, None, 0)
+                .unwrap_or_else(|e| panic!("{label} partial_on: {e}"));
+            assert_eq!(p_off, partial_expected, "{label} partial uncached mismatch");
+            assert_eq!(p_on, partial_expected, "{label} partial cached mismatch");
+        }
+    }
+
     /// Live hardware GPU readback check for all 7 `v_perm_b32` constant selectors under
     /// `INTEL_PERM_UBFE` (bit 64), verifying the IGC `.9175` `llvm.bswap.i32` byte-duplication
     /// fix on Arc B580 hardware.

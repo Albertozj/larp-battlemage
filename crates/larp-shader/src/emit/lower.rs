@@ -701,6 +701,12 @@ struct Lower<'a> {
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: HashMap<Value, (V, V)>,
+    /// Wave64-emulated ballots cached by `(ir_blk, Bool, negated)` -> `(lo_u32, hi_u32)`,
+    /// populated only when [`wave64_ballot_cache`] is active and on the unguarded top-level
+    /// spine (`span.is_none() && guard_depth == 0`) or a dominating finished block (`tail[b]` / `entry`).
+    wave64_ballots: HashMap<(Option<usize>, Bool, bool), (V, V)>,
+    /// Active nesting depth of [`Self::begin_guarded`] / [`Self::end_guarded`] branches.
+    guard_depth: u32,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
@@ -2482,6 +2488,11 @@ pub const INTEL_EXACT_F16: u32 = 32;
 /// `.9175`) `InstCombine` `collectBitParts` cannot fold the shift/mask OR-tree into a
 /// miscompiled `llvm.bswap.i32`.
 pub const INTEL_PERM_UBFE: u32 = 64;
+/// See [`wave64_ballot_cache`]: cache Wave64-emulated ballots by `(ir_blk, Bool, negated)`
+/// across `mask_dword`, `scc_some`, `wave_wide`, and guarded `v_readfirstlane_b32` on Windows
+/// Intel so duplicate ballots in the same unguarded block (or dominating `tail[b]`/`entry`)
+/// reuse `(lo_u32, hi_u32)` without re-emitting `waveActiveBallot` and `exchange_halves`.
+pub const INTEL_WAVE64_BALLOT_CACHE: u32 = 128;
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2614,7 +2625,7 @@ pub fn intel_forms() -> u32 {
         LdsWaveFenceMode::Coalesced => forms |= INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED,
     }
     if intel_form_for(None, intel, wine) {
-        forms |= INTEL_EXACT_F16 | INTEL_PERM_UBFE;
+        forms |= INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE;
     }
     normalize_intel_forms(forms)
 }
@@ -2630,6 +2641,12 @@ pub(super) fn exact_f16() -> bool {
 /// `.9175` `llvm.bswap.i32` byte-duplication miscompile.
 pub(super) fn perm_ubfe() -> bool {
     intel_forms() & INTEL_PERM_UBFE != 0
+}
+
+/// [`INTEL_WAVE64_BALLOT_CACHE`]: cache Wave64-emulated ballots by `(ir_blk, Bool, negated)`
+/// on Windows Intel to eliminate duplicate `waveActiveBallot` + `exchange_halves` barrier pairs.
+pub(super) fn wave64_ballot_cache() -> bool {
+    intel_forms() & INTEL_WAVE64_BALLOT_CACHE != 0
 }
 
 /// `LARP_RAY_ORDERED` ([`INTEL_RAY_ORDERED`]): inline ray-query validity checks in
@@ -3664,6 +3681,8 @@ impl<'a> Lower<'a> {
             },
             mask_ok: false,
             ballots: HashMap::new(),
+            wave64_ballots: HashMap::new(),
+            guard_depth: 0,
             balloting: HashSet::new(),
             def_block: &fixed.def_block,
             cur_ir: 0,
@@ -5496,30 +5515,47 @@ impl<'a> Lower<'a> {
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
-                let bit = self.boolean(m, at);
-                self.balloting.remove(&lo);
-                let bit = bit?;
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
-                self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
-                if self.exchange.is_some() {
-                    // a host wave's ballot is its half's 32 bits: the halves exchange them
-                    let b = self.def_block.get(&lo).copied();
-                    if self.local {
-                        if !self.local_ok && !self.local_any {
-                            return Err("a lane mask read as data in a half-wave");
-                        }
-                    } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
-                        // (a group of 32 or fewer has no other half to exchange with)
-                        need(b.unwrap_or(0));
+                let xy = if wave64_ballot_cache()
+                    && self.exchange.as_ref().is_some_and(|e| !e.1)
+                    && !self.local
+                {
+                    if !made.is_none_or(|b| self.all_lanes(b)) {
+                        self.balloting.remove(&lo);
+                        need(made.unwrap_or(0));
                         return Err("a lane mask exchanged where not every lane runs");
                     }
-                    xy = self.exchange_halves(at, xy.0);
-                }
+                    let can_cache = made != Some(self.cur_ir)
+                        || (self.span.is_none() && self.guard_depth == 0);
+                    let res = self.wave64_ballot(made, at, m, false, can_cache);
+                    self.balloting.remove(&lo);
+                    res?
+                } else {
+                    let bit = self.boolean(m, at);
+                    self.balloting.remove(&lo);
+                    let bit = bit?;
+                    let i32t = self.s.t.i32;
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let r = self
+                        .s
+                        .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                    if self.exchange.is_some() {
+                        // a host wave's ballot is its half's 32 bits: the halves exchange them
+                        let b = self.def_block.get(&lo).copied();
+                        if self.local {
+                            if !self.local_ok && !self.local_any {
+                                return Err("a lane mask read as data in a half-wave");
+                            }
+                        } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
+                            // (a group of 32 or fewer has no other half to exchange with)
+                            need(b.unwrap_or(0));
+                            return Err("a lane mask exchanged where not every lane runs");
+                        }
+                        xy = self.exchange_halves(at, xy.0);
+                    }
+                    xy
+                };
                 self.ballots.insert(lo, xy);
                 xy
             }
@@ -6475,6 +6511,41 @@ impl<'a> Lower<'a> {
         v
     }
 
+    /// Unified Wave64-emulated ballot of `m` (or `!m` when `negated` is true) returning
+    /// `(lo_u32, hi_u32)` and caching per `(ir_blk, m, negated)` when `can_cache` holds
+    /// (unguarded top-level spine or finished `tail[b]` / `entry`). Gated on
+    /// [`INTEL_WAVE64_BALLOT_CACHE`] at every caller.
+    fn wave64_ballot(
+        &mut self,
+        ir_blk: Option<usize>,
+        at: usize,
+        m: Bool,
+        negated: bool,
+        can_cache: bool,
+    ) -> Result<(V, V), Why> {
+        let key = (ir_blk, m, negated);
+        if can_cache && let Some(&xy) = self.wave64_ballots.get(&key) {
+            return Ok(xy);
+        }
+        let mut bit = self.boolean(m, at)?;
+        if negated {
+            let t = self.s.m.bool(true);
+            bit = self.s.m.bin(at, Bin::Xor, bit, t);
+        }
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self
+            .s
+            .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let half = self.s.m.extract(at, r, 0);
+        let xy = self.exchange_halves(at, half);
+        if can_cache {
+            self.wave64_ballots.insert(key, xy);
+        }
+        Ok(xy)
+    }
+
     /// The console's decision of the branch closing IR block `b`, which the wave takes
     /// together ([`Structured::wide`]): `when` is the lane's own bit, and the branch is taken
     /// when some lane's `when` holds (`execnz`, `vccnz`, SCC of a mask operation set) or
@@ -6498,6 +6569,18 @@ impl<'a> Lower<'a> {
             Some(b) if b == self.cur_ir => self.cur,
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
+        if wave64_ballot_cache() && self.exchange.as_ref().is_some_and(|e| !e.1) {
+            if !made.is_none_or(|b| self.all_lanes(b)) {
+                need(made.unwrap_or(0));
+                return Err("a lane mask exchanged where not every lane runs");
+            }
+            let can_cache = made != Some(self.cur_ir)
+                || (self.span.is_none() && self.guard_depth == 0);
+            let (lo, hi) = self.wave64_ballot(made, at, m, false, can_cache)?;
+            let both = self.s.m.bin(at, Bin::Or, lo, hi);
+            let z = self.s.m.i32(0);
+            return Ok(self.s.m.cmp(at, pred::NE, both, z));
+        }
         let bit = self.boolean(m, at)?;
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
@@ -6538,6 +6621,23 @@ impl<'a> Lower<'a> {
             return Err(WHY);
         }
         let c = self.cur;
+        if wave64_ballot_cache() {
+            let can_cache = self.span.is_none() && self.guard_depth == 0;
+            // For `any == false` (every lane satisfies `when`), ballot `!when` and test
+            // `(lo_not | hi_not) == 0` so partial waves (`group % 64 != 0`) are exact.
+            let (target_b, negated) = if any {
+                (when, false)
+            } else if let Some(not_when) = self.x.st.bools.lookup_not(when) {
+                (not_when, false)
+            } else {
+                (when, true)
+            };
+            let (lo, hi) = self.wave64_ballot(Some(b), c, target_b, negated, can_cache)?;
+            let c = self.cur;
+            let both = self.s.m.bin(c, Bin::Or, lo, hi);
+            let z = self.s.m.i32(0);
+            return Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z));
+        }
         let mine = self.boolean(when, c)?;
         // what the halves exchange is "some lane speaks against" either way (for `any`:
         // some lane's `when` holds; else: some lane's does not), so a half with no lane says
@@ -7144,6 +7244,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
         self.cur = then;
+        self.guard_depth += 1;
         Some((head, join))
     }
 
@@ -7152,6 +7253,7 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        self.guard_depth -= 1;
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
@@ -7586,16 +7688,18 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
-    /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
-    /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
-    /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
-    fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
+    /// `x` in the first lane of this host wave where `guard` holds, whether it has such a
+    /// lane, and (when `guard` is `Some`) the low 32-bit ballot dword of `guard` in this
+    /// host wave: the console reads the first lane of EXEC, and a lane that got here with
+    /// EXEC clear (a guard, not a branch) is not one. With none, `x` of the wave's first
+    /// lane here.
+    fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V, Option<V>) {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
         let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
         let Some(g) = guard else {
-            return (first, self.s.m.bool(true));
+            return (first, self.s.m.bool(true), None);
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
@@ -7615,7 +7719,27 @@ impl<'a> Lower<'a> {
         let me = if LANE_PAIRS.get() { z } else { self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]) };
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
-        (self.s.m.select(c, any, at, first), any)
+        (self.s.m.select(c, any, at, first), any, Some(lo))
+    }
+
+    /// `first_lane` for a 32-lane host wave when this half's 32-bit ballot dword is
+    /// already cached in `self.wave64_ballots` (skips emitting another `waveActiveBallot`).
+    fn first_lane_from_half_ballot(&mut self, x: V, half_ballot: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let z = self.s.m.i32(0);
+        let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half_ballot]);
+        let any = self.s.m.cmp(c, pred::NE, half_ballot, z);
+        let me = if LANE_PAIRS.get() {
+            z
+        } else {
+            self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+        };
+        let lane = self.s.m.select(c, any, flo, me);
+        let at = self.read_lane(x, lane);
+        self.s.m.select(c, any, at, first)
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -12248,14 +12372,21 @@ impl<'a> Lower<'a> {
                     // is asked, so it does not matter which lanes the host runs together.
                     return int(self, a);
                 }
-                let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                let g_bool = self.x.st.guards[self.cur_ir][self.cur_inst];
+                let can_cache_guard = wave64_ballot_cache()
+                    && guard.is_some()
+                    && g_bool.is_some()
+                    && self.span.is_none()
+                    && self.guard_depth == 0
+                    && self.inner.get(self.cur_ir).copied().flatten().is_none();
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside
                         // a loop whose exit is per console wave).
+                        let (mine, _, _) = self.first_lane(a, guard);
                         return int(self, mine);
                     }
                     let c = self.cur;
@@ -12265,9 +12396,53 @@ impl<'a> Lower<'a> {
                         // has. No half needs to ask the other whether it has
                         // a lane (an exchange of the constant 1: two group
                         // barriers), and the lower half's value is the answer.
+                        let (mine, _, _) = self.first_lane(a, None);
                         let (lo, _) = self.exchange_halves(c, mine);
                         lo
+                    } else if can_cache_guard
+                        && let Some((lo_b, hi_b)) = self
+                            .wave64_ballots
+                            .get(&(Some(self.cur_ir), g_bool.expect("checked"), false))
+                            .copied()
+                    {
+                        // Guard ballot already cached for this block — skip
+                        // `waveActiveBallot` and exchange only `mine` (2 fewer barriers).
+                        let cl = self.console_lane();
+                        let k32 = self.s.m.i32(32);
+                        let is_lo = self.s.m.cmp(c, pred::IULT, cl, k32);
+                        let my_half = self.s.m.select(c, is_lo, lo_b, hi_b);
+                        let mine = self.first_lane_from_half_ballot(a, my_half);
+                        let (lo, hi) = self.exchange_halves(c, mine);
+                        let z = self.s.m.i32(0);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_b, z);
+                        let in_hi = self.s.m.cmp(c, pred::NE, hi_b, z);
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
+                    } else if can_cache_guard {
+                        // Exchange the 32-bit half ballot word instead of `ZExt(any)` so
+                        // `(lo_has, hi_has)` populates `wave64_ballots` for subsequent
+                        // ballot / `scc_some` / `wave_wide` / `v_readfirstlane_b32` uses.
+                        let (mine, any, lo_w) = self.first_lane(a, guard);
+                        let i32t = self.s.t.i32;
+                        let has_or_ballot = match lo_w {
+                            Some(w) => w,
+                            None => self.s.m.cast(c, Cast::ZExt, any, i32t),
+                        };
+                        let (lo_has, hi_has) = self.exchange_halves(c, has_or_ballot);
+                        let (lo, hi) = self.exchange_halves(c, mine);
+                        if lo_w.is_some() {
+                            self.wave64_ballots.insert(
+                                (Some(self.cur_ir), g_bool.expect("checked"), false),
+                                (lo_has, hi_has),
+                            );
+                        }
+                        let z = self.s.m.i32(0);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
+                        let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     } else {
+                        let (mine, any, _) = self.first_lane(a, guard);
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let (lo_has, hi_has) = self.exchange_halves(c, has);
@@ -12280,6 +12455,7 @@ impl<'a> Lower<'a> {
                         self.s.m.select(c, in_lo, lo, hi)
                     }
                 } else {
+                    let (mine, _, _) = self.first_lane(a, guard);
                     mine
                 };
                 let r = self.helper_reads_own(a, r);
@@ -17725,10 +17901,10 @@ mod walked_tests {
 mod intel_form_tests {
     use super::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
-        INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, LdsWaveFenceMode, TEST_INTEL_FORMS,
-        committed_guard, exact_f16, intel_form_for, intel_forms, lds_wave_fence_for,
-        lds_wave_fence_mode, lds_wave_fence_on, normalize_intel_forms, parse_lds_wave_fence,
-        perm_ubfe, ray_ordered,
+        INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
+        LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard, exact_f16, intel_form_for,
+        intel_forms, lds_wave_fence_for, lds_wave_fence_mode, lds_wave_fence_on,
+        normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, ray_ordered, wave64_ballot_cache,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -17895,6 +18071,49 @@ mod intel_form_tests {
         TEST_INTEL_FORMS.set(Some(INTEL_PERM_UBFE));
         assert_eq!(intel_forms(), INTEL_PERM_UBFE);
         assert!(perm_ubfe());
+        TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn wave64_ballot_cache_host_matrix_and_canonical_bits() {
+        // Default host matrix (via `intel_form_for(None, intel, wine)`): Windows Intel -> ON;
+        // Intel under Wine, NVIDIA, and AMD -> OFF.
+        assert!(intel_form_for(None, true, false), "Windows Intel defaults bit 128 ON");
+        assert!(!intel_form_for(None, true, true), "Intel under Wine defaults bit 128 OFF");
+        assert!(!intel_form_for(None, false, false), "NVIDIA/AMD on Windows default bit 128 OFF");
+        assert!(!intel_form_for(None, false, true), "NVIDIA/AMD under Wine default bit 128 OFF");
+
+        // Normalization preserves bit 128 while still clearing orphaned bit 16.
+        assert_eq!(normalize_intel_forms(INTEL_WAVE64_BALLOT_CACHE), INTEL_WAVE64_BALLOT_CACHE);
+        assert_eq!(
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_WAVE64_BALLOT_CACHE),
+            INTEL_WAVE64_BALLOT_CACHE
+        );
+        let all_bits = INTEL_COMMITTED_GUARD
+            | INTEL_TABLE_ATOMICS
+            | INTEL_LDS_WAVE_FENCE
+            | INTEL_RAY_ORDERED
+            | INTEL_LDS_WAVE_FENCE_COALESCED
+            | INTEL_EXACT_F16
+            | INTEL_PERM_UBFE
+            | INTEL_WAVE64_BALLOT_CACHE;
+        assert_eq!(normalize_intel_forms(all_bits), all_bits);
+
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!wave64_ballot_cache());
+        TEST_INTEL_FORMS.set(Some(
+            INTEL_COMMITTED_GUARD
+                | INTEL_TABLE_ATOMICS
+                | INTEL_LDS_WAVE_FENCE
+                | INTEL_RAY_ORDERED
+                | INTEL_LDS_WAVE_FENCE_COALESCED
+                | INTEL_EXACT_F16
+                | INTEL_PERM_UBFE,
+        ));
+        assert!(!wave64_ballot_cache());
+        TEST_INTEL_FORMS.set(Some(INTEL_WAVE64_BALLOT_CACHE));
+        assert_eq!(intel_forms(), INTEL_WAVE64_BALLOT_CACHE);
+        assert!(wave64_ballot_cache());
         TEST_INTEL_FORMS.set(was);
     }
 }

@@ -668,7 +668,7 @@ mod tests {
     fn intel_forms_exact_f16_changes_the_translation_identity() {
         use larp_shader::emit::{
             INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
-            INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
+            INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
         };
         let zero = translation_settings_for(0, None, 0);
         assert_eq!(zero, translation_settings_for(0, None, 0));
@@ -680,6 +680,16 @@ mod tests {
             only_f16, only_perm,
             "bit 32 and bit 64 must produce distinct manifest translation identities"
         );
+        let only_ballot = translation_settings_for(0, None, INTEL_WAVE64_BALLOT_CACHE);
+        assert_ne!(zero, only_ballot, "setting bit 128 must change manifest translation identity");
+        assert_ne!(
+            only_f16, only_ballot,
+            "bit 32 and bit 128 must produce distinct manifest translation identities"
+        );
+        assert_ne!(
+            only_perm, only_ballot,
+            "bit 64 and bit 128 must produce distinct manifest translation identities"
+        );
 
         let base = INTEL_COMMITTED_GUARD
             | INTEL_TABLE_ATOMICS
@@ -689,11 +699,17 @@ mod tests {
         let base_id = translation_settings_for(0, None, base);
         let base_with_f16 = translation_settings_for(0, None, base | INTEL_EXACT_F16);
         let base_with_f16_and_perm = translation_settings_for(0, None, base | INTEL_EXACT_F16 | INTEL_PERM_UBFE);
+        let base_with_all =
+            translation_settings_for(0, None, base | INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE);
         assert_ne!(zero, base_id);
         assert_ne!(base_id, base_with_f16, "toggling bit 32 must change manifest translation identity");
         assert_ne!(
             base_with_f16, base_with_f16_and_perm,
             "toggling bit 64 must change manifest translation identity"
+        );
+        assert_ne!(
+            base_with_f16_and_perm, base_with_all,
+            "toggling bit 128 must change manifest translation identity"
         );
     }
 

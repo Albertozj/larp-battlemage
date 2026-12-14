@@ -574,7 +574,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
 fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     use larp_shader::emit::{
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
-        INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
+        INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
     };
     let zero_a = build_for(0);
     let zero_b = build_for(0);
@@ -587,6 +587,11 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     assert_ne!(zero_a, only_perm, "setting bit 64 must change shader_cache build key");
     assert_ne!(only_f16, only_perm, "bit 32 and bit 64 must produce distinct shader_cache build keys");
 
+    let only_ballot = build_for(INTEL_WAVE64_BALLOT_CACHE);
+    assert_ne!(zero_a, only_ballot, "setting bit 128 must change shader_cache build key");
+    assert_ne!(only_f16, only_ballot, "bit 32 and bit 128 must produce distinct shader_cache build keys");
+    assert_ne!(only_perm, only_ballot, "bit 64 and bit 128 must produce distinct shader_cache build keys");
+
     let base = INTEL_COMMITTED_GUARD
         | INTEL_TABLE_ATOMICS
         | INTEL_LDS_WAVE_FENCE
@@ -595,10 +600,15 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     let base_key = build_for(base);
     let base_with_f16 = build_for(base | INTEL_EXACT_F16);
     let base_with_f16_and_perm = build_for(base | INTEL_EXACT_F16 | INTEL_PERM_UBFE);
+    let base_with_all = build_for(base | INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE);
     assert_ne!(zero_a, base_key);
     assert_ne!(base_key, base_with_f16, "toggling bit 32 on Intel forms must change shader_cache build key");
     assert_ne!(
         base_with_f16, base_with_f16_and_perm,
         "toggling bit 64 on Intel forms must change shader_cache build key"
+    );
+    assert_ne!(
+        base_with_f16_and_perm, base_with_all,
+        "toggling bit 128 on Intel forms must change shader_cache build key"
     );
 }
