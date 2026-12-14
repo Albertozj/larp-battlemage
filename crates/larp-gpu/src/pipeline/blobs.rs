@@ -465,10 +465,21 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+/// Which pipelines [`unless_on_disk`] / [`unless_on_disk_any`] pass over when
+/// their blob is already on disk or queued for the writer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmScope {
+    Off,
+    /// Only non-compute pipelines (default `larp run` startup warmup).
+    NonCompute,
+    /// Every pipeline kind including compute (offline `larp warm`).
+    All,
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static WARMING: std::cell::Cell<(WarmScope, bool)> = const { std::cell::Cell::new((WarmScope::Off, false)) };
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -503,9 +514,20 @@ pub(crate) fn on_disk(name: &str) -> bool {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+    let scope = if warming { WarmScope::NonCompute } else { WarmScope::Off };
+    WARMING.set((scope, false));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let (_, passed) = WARMING.replace((WarmScope::Off, false));
+    (made, passed)
+}
+
+/// Like [`unless_on_disk`], but also passes over compute pipelines when their
+/// blob is already on disk or queued for the writer (offline `larp warm`, where
+/// no pipeline stays resident in memory).
+pub(crate) fn unless_on_disk_any<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    WARMING.set((WarmScope::All, false));
+    let made = make();
+    let (_, passed) = WARMING.replace((WarmScope::Off, false));
     (made, passed)
 }
 
@@ -703,8 +725,14 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+    let scope = WARMING.get().0;
+    let skip_on_disk = match scope {
+        WarmScope::Off => false,
+        WarmScope::NonCompute => kind != "compute",
+        WarmScope::All => true,
+    };
+    if skip_on_disk && store.is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((scope, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -961,6 +989,16 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
+}
+
+/// Waits until every blob queued for the writer thread has been persisted to
+/// disk (atomic temp write + rename), then logs the counts. Used by offline
+/// `larp warm` so no compiled blob is lost at process exit.
+pub(crate) fn flush_writes() {
+    while COUNTS.queue.load(Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    say("offline warm");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

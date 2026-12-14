@@ -26,6 +26,7 @@ mod startup_report;
 mod subrender;
 mod tintfix;
 mod translate;
+mod warm;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -181,6 +182,16 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Pre-translate cached shaders and pre-compile D3D12 PSO blobs onto disk
+    /// before launching the game.
+    Warm {
+        /// Worker threads (default: matches pipeline preload worker count).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+        /// Only translate shaders into the shader cache; skip PSO blob compilation.
+        #[arg(long)]
+        shaders_only: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Report startup timings from the latest play.log without starting the game.
@@ -323,6 +334,9 @@ fn main() -> Result<()> {
             recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
+        Command::Warm { jobs, shaders_only } => {
+            warm::run(jobs.map(std::num::NonZeroUsize::get), shaders_only)
+        }
         Command::ZipLogs => ziplogs::run(),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
@@ -530,6 +544,45 @@ fn translate_requires_a_positive_worker_count() {
     assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn warm_cli_parses_options_and_rejects_zero_jobs() {
+    let default = Cli::try_parse_from(["larp", "warm"]).expect("bare `larp warm` should parse");
+    assert!(matches!(
+        default.command,
+        Command::Warm {
+            jobs: None,
+            shaders_only: false
+        }
+    ));
+
+    let with_jobs =
+        Cli::try_parse_from(["larp", "warm", "--jobs", "4"]).expect("--jobs 4 should parse");
+    assert!(matches!(
+        with_jobs.command,
+        Command::Warm {
+            jobs: Some(n),
+            shaders_only: false
+        } if n.get() == 4
+    ));
+
+    let shaders_only = Cli::try_parse_from(["larp", "warm", "--shaders-only"])
+        .expect("--shaders-only should parse");
+    assert!(matches!(
+        shaders_only.command,
+        Command::Warm {
+            jobs: None,
+            shaders_only: true
+        }
+    ));
+
+    let zero = Cli::try_parse_from(["larp", "warm", "--jobs", "0"]);
+    assert_eq!(
+        zero.err().unwrap().kind(),
+        clap::error::ErrorKind::ValueValidation
+    );
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).

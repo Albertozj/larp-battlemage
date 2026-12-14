@@ -50,10 +50,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::Shader;
 use super::host::GraphicsState;
 
-const FILE: &str = "created-pipelines.bin";
+pub(crate) const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
-const SHADERS_FILE: &str = "created-shaders.bin";
+pub(crate) const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
@@ -691,7 +691,7 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
 }
 
 /// The file's bytes; none for a missing file, any other error returned.
-fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -753,6 +753,19 @@ impl<'a> ListedShaders<'a> {
     pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(&short)?;
         Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+    }
+
+    /// Consumes the index into owned shader entries for offline warming:
+    /// resolved `Arc<Shader>` for containers referenced by a pipeline (with
+    /// their true stage), or owned raw container bytes for unreferenced ones.
+    pub(crate) fn into_warm_entries(self) -> Vec<(Option<Arc<Shader>>, Option<Arc<[u8]>>)> {
+        self.0
+            .into_values()
+            .map(|(_, bytes, held)| match held {
+                Some(shader) => (Some(shader), None),
+                None => (None, Some(Arc::from(bytes))),
+            })
+            .collect()
     }
 
     #[cfg(test)]

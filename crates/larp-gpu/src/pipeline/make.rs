@@ -137,6 +137,16 @@ impl Pending {
         &self.key
     }
 
+    /// The shader stages making up this pipeline.
+    pub(crate) fn shaders(&self) -> &[Arc<Shader>] {
+        &self.shaders
+    }
+
+    /// The base pipeline when this is a quad-mask variant ([`Pending::quad_of`]).
+    pub(crate) fn base(&self) -> Option<&Arc<Pending>> {
+        self.base.as_ref()
+    }
+
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
@@ -634,7 +644,7 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
 /// Forgets what this thread's last description left for the warm manifest
 /// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
 /// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
-fn forget_described() {
+pub(crate) fn forget_described() {
     let _ = super::blobs::take_last_name();
     let _ = super::samplers::take_run_own();
 }
@@ -1876,7 +1886,7 @@ fn listed() {
 /// starts. Since v1.2.1 every quad mask variant made is kept resident while
 /// the commit headroom holds (`keeps_quad_variant`), so the guessed ones cost
 /// memory too; the drawn-pipeline commit guard pauses that.
-fn quad_prewarm() -> bool {
+pub(crate) fn quad_prewarm() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
@@ -2431,7 +2441,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// crashes under parallel load (larp #208). An explicit
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) value still wins:
 /// `low`, `medium`, `high`, `max` or a number.
-fn worker_count() -> (usize, usize) {
+pub(crate) fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let default = default_workers_for(logical, ram_gib);
@@ -2527,7 +2537,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 /// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
-fn worker_stack() -> Option<usize> {
+pub(crate) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
@@ -3072,7 +3082,7 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+pub(crate) fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
     }
@@ -3236,7 +3246,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     f(keys)
 }
 
-fn is_bad_key(key: &str) -> bool {
+pub(crate) fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 

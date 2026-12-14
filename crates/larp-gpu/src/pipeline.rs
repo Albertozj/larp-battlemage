@@ -965,6 +965,9 @@ mod known;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
+mod warm;
+
+pub use warm::{WarmOptions, WarmProgress, WarmStage, WarmSummary, has_catalog, warm_offline};
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
