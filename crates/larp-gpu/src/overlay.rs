@@ -15,6 +15,7 @@
 //! on the recording threads.
 
 mod font;
+pub mod fonts;
 pub mod perf;
 mod painted;
 pub mod panels;
@@ -161,10 +162,31 @@ struct Slot {
     panel: Mutex<Option<(u64, Content)>>,
 }
 
+/// A painted straight-alpha RGBA picture, shared behind `Arc` so presents never clone pixels.
+#[derive(Clone)]
+pub struct PaintedStrip {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: std::sync::Arc<[[u8; 4]]>,
+    /// When true, anchor horizontally centered at the top or bottom edge (`Bar` preset).
+    pub centered_x: bool,
+}
+
+impl PaintedStrip {
+    pub fn new(width: u32, height: u32, pixels: Vec<[u8; 4]>) -> Self {
+        Self { width, height, pixels: pixels.into(), centered_x: false }
+    }
+
+    pub fn centered_x(mut self, centered: bool) -> Self {
+        self.centered_x = centered;
+        self
+    }
+}
+
 /// Paints a picture for an output `width` x `height`: its size and its
 /// pixels (RGBA in display values, rows top to bottom; the alpha is how
 /// solid each pixel is over the frame), or none if it does not fit.
-pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
+pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<std::sync::Arc<PaintedStrip>> + Send + Sync>;
 
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
@@ -224,6 +246,7 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
 }
@@ -388,7 +411,9 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
-    pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    pub(crate) rgba: Option<std::sync::Arc<[[u8; 4]]>>,
+    /// Horizontally centered along top/bottom edge instead of a corner.
+    pub(crate) centered_x: bool,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -573,6 +598,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         rgba: None,
+        centered_x: false,
     }
 }
 
@@ -678,12 +704,18 @@ fn picture(
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+            let strip = paint(output.0, output.1)?;
+            let (width, height) = (strip.width, strip.height);
+            if width == 0 || height == 0 || strip.pixels.len() != (width * height) as usize {
                 return None;
             }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+            let picture = Picture {
+                width,
+                height,
+                pixels: Vec::new(),
+                rgba: Some(std::sync::Arc::clone(&strip.pixels)),
+                centered_x: strip.centered_x,
+            };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
     }
@@ -745,12 +777,13 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         }
         pixels
     }
-    let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
+    let rgba: Option<std::sync::Arc<[[u8; 4]]>> =
+        picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)).into());
     let pixels = match &rgba {
-        Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
+        Some(_) => Vec::new(),
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
-    Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+    Picture { width: nw as u32, height: nh as u32, pixels, rgba, centered_x: picture.centered_x }
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -977,6 +1010,8 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// Horizontally centered along the top/bottom edge (`Bar` preset).
+        centered_x: bool,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1048,7 +1083,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, centered_x: false });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1086,9 +1121,17 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
+                d.centered_x = picture.centered_x;
                 return blended(host, list, back, format, width, height, d, place);
             }
+            let mut picture = picture;
+            if picture.pixels.is_empty()
+                && let Some(rgba) = &picture.rgba
+            {
+                picture.pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            }
             d.blend = false;
+            d.centered_x = picture.centered_x;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1159,7 +1202,14 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => {
+                let margin = (14 * height).div_ceil(941);
+                if d.centered_x {
+                    super::panels::place_bar((f.Width, f.Height), (width, height), margin)
+                } else {
+                    super::panels::place((f.Width, f.Height), (width, height), margin)
+                }
+            }
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

@@ -314,7 +314,16 @@ mod windows_gdi {
                 CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
             }
         } else {
-            LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
+            LATIN.get_or_init(|| {
+                let _ = super::super::fonts::ensure_loaded();
+                installed(&[
+                    super::super::fonts::MONO_FONT,
+                    super::super::fonts::UI_FONT,
+                    "Consolas",
+                    "Segoe UI",
+                    "Tahoma",
+                ])
+            })
         }
     }
 

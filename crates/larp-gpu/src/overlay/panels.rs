@@ -3,7 +3,7 @@
 //! the small and medium panels sit in, how dark the shade behind the panels
 //! is, and which of their parts show.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// A part of the panels that can be hidden.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,6 +215,14 @@ pub fn scale() -> f32 {
     percent(&SCALE, "panel_scale")
 }
 
+/// Monotonic revision bumped whenever any live overlay style/visibility option changes.
+static STYLE_REV: AtomicU64 = AtomicU64::new(0);
+
+/// Current overlay style revision (used to trigger immediate HUD repaints on F10 changes).
+pub(crate) fn revision() -> u64 {
+    STYLE_REV.load(Ordering::Acquire)
+}
+
 /// Sets an option of the panels by its key in the menu's file, at once.
 /// False if the key is not one of theirs.
 pub fn set(key: &str, value: &str) -> bool {
@@ -234,6 +242,7 @@ pub fn set(key: &str, value: &str) -> bool {
             }
         }
     }
+    STYLE_REV.fetch_add(1, Ordering::Release);
     true
 }
 
@@ -243,6 +252,17 @@ pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32
     let (right, bottom) = sides();
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
+    let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
+    (x, y)
+}
+
+/// Where a horizontal bar `(w, h)` goes in an output `(width, height)`: centered horizontally,
+/// docked at the top edge (when corner is Top-Left/Top-Right) or bottom edge (when corner is
+/// Bottom-Left/Bottom-Right).
+pub(crate) fn place_bar((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
+    let (_, bottom) = sides();
+    let x = width.saturating_sub(w) / 2;
+    let room_y = height.saturating_sub(h);
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
 }
@@ -316,5 +336,22 @@ mod tests {
             let _ = set(key, if prev { "1" } else { "0" });
         }
         assert!(!set("panel_unknown_flag", "0"));
+    }
+
+    #[test]
+    fn bar_placement_centers_horizontally_on_top_or_bottom_edge() {
+        let prev = CORNER.load(Ordering::Relaxed);
+        for (corner, expect_bottom) in [
+            ("top-left", false),
+            ("top-right", false),
+            ("bottom-left", true),
+            ("bottom-right", true),
+        ] {
+            assert!(set("panel_corner", corner));
+            let (x, y) = place_bar((800, 34), (1920, 1080), 16);
+            assert_eq!(x, (1920 - 800) / 2, "corner={corner}");
+            assert_eq!(y, if expect_bottom { 1080 - 34 - 16 } else { 16 }, "corner={corner}");
+        }
+        CORNER.store(prev, Ordering::Relaxed);
     }
 }

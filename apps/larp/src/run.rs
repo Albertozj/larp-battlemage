@@ -1042,6 +1042,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v.trim().to_ascii_lowercase().as_str() {
             "minimal" | "mini" | "small" => Some("minimal"),
+            "bar" | "strip" | "horizontal" => Some("bar"),
             "normal" | "medium" | "1" => Some("normal"),
             "dev" | "full" | "detailed" => Some("dev"),
             _ => None,

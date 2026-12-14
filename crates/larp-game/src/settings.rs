@@ -952,6 +952,7 @@ pub const STARTS: &[Start] = &[
         values: &[
             ("off", "menu.choice.off"),
             ("minimal", "look.perf.minimal"),
+            ("bar", "look.perf.bar"),
             ("normal", "look.perf.normal"),
             ("dev", "look.perf.dev"),
         ],
@@ -964,6 +965,7 @@ pub const STARTS: &[Start] = &[
         values: &[
             ("off", "menu.choice.off"),
             ("minimal", "look.perf.minimal"),
+            ("bar", "look.perf.bar"),
             ("normal", "look.perf.normal"),
             ("dev", "look.perf.dev"),
         ],

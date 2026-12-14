@@ -121,6 +121,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
                     let canon = match lower.as_str() {
                         "0" | "off" => "off",
                         "mini" | "small" | "minimal" => "minimal",
+                        "bar" | "strip" | "horizontal" => "bar",
                         "1" | "medium" | "normal" => "normal",
                         "dev" | "full" | "detailed" => "dev",
                         other => other,
@@ -691,6 +692,9 @@ mod tests {
             ("mini", "minimal"),
             ("small", "minimal"),
             ("minimal", "minimal"),
+            ("bar", "bar"),
+            ("strip", "bar"),
+            ("horizontal", "bar"),
             ("1", "normal"),
             ("medium", "normal"),
             ("normal", "normal"),

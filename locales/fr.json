@@ -65,6 +65,7 @@
         "look.menu_style.new": "nouveau",
         "look.options": "Options",
         "look.pending_restart": "Certains changements s’appliquent au redémarrage du jeu.",
+        "look.perf.bar": "Barre horizontale",
         "look.perf.dev": "Dev",
         "look.perf.medium": "Moyen",
         "look.perf.minimal": "Minimal",

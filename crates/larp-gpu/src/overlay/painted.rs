@@ -1,260 +1,106 @@
-//! The small performance panel, painted: the frame thread only records frame times ([`frame`]); a
-//! thread of its own paints the panel twice a second (GDI, Windows' own fonts) into a picture the
-//! overlay blends over the output. The drawing is the author's own, ported from his panels for
-//! VIctory and Darner (`painted/*`).
+//! Background RGBA painting worker for all four active `F9` HUD presets (`Minimal`, `Bar`,
+//! `Normal`, `Dev`). The present thread only sends lightweight telemetry snapshots at 4 Hz
+//! (or immediately on `F9` / `F10` style change); this worker paints onto the anti-aliased
+//! 32-bit RGBA vector canvas and publishes an `Arc<PaintedStrip>` so presenting never allocates
+//! or clones pixel buffers.
 
-mod canvas;
-mod paint;
+pub(super) mod canvas;
+mod cards;
+pub(super) mod paint;
 mod small;
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use paint::Snapshot;
+use super::PaintedStrip;
+use super::perf::Size;
 
-/// How often the panel is painted anew.
-const EVERY: Duration = Duration::from_millis(500);
-/// What the 1 % low is of.
-const MINUTE_MS: f64 = 60_000.0;
-/// After the panel opens, frames are not counted for this long (the first frames after a load or
-/// a switch are not the game's usual ones).
-const WARM_MS: f64 = 2000.0;
-/// The shortest while a rate is figured over.
-const MIN_RATE_MS: f64 = 100.0;
+pub(super) use paint::HudFrame;
 
 /// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
-/// The frames recorded while the panel shows.
-struct Recorder {
-    start: Instant,
-    /// The last minute's counted frames: when each ended (ms since `start`) and its time.
-    minute: VecDeque<(f64, f32)>,
-    /// The presents' count and the time at the last paint, and the title's frames since.
-    counts: (u64, f64, u32),
-    last_paint: f64,
-    /// When the last frame was noted.
-    last_frame: Option<Instant>,
-    to_paint: Sender<Snapshot>,
-}
+/// Active background paint worker sender, guarded so hiding/switching mode synchronizes cleanly.
+static WORKER: Mutex<Option<Sender<HudFrame>>> = Mutex::new(None);
 
-static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
-
-/// One of the title's frames reached the host's present, while the small panel shows.
-pub(super) fn frame(presents: u64) {
-    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    // The size is read again under the lock that hiding the panel takes: a present that read it
-    // before F9 turned the panel off must not make a record (and a thread) anew.
-    if super::perf::size() != super::perf::Size::Minimal {
-        return;
-    }
-    let r = held.get_or_insert_with(|| {
-        // Pre-seed from the lock-free ring so toggling Off/Medium -> Small shows
-        // immediate 1%/0.1% lows instead of waiting 100-1000 frames.
-        let mut minute = VecDeque::new();
-        let mut age = 0.0f64;
-        for ms in super::perf::read_ring_newest_first() {
-            if !minute.is_empty() && age >= MINUTE_MS {
-                break;
-            }
-            minute.push_front((-age, ms));
-            age += f64::from(ms);
-        }
-        Recorder {
-            start: Instant::now(),
-            minute,
-            counts: (presents, 0.0, 0),
-            last_paint: -1e9,
-            last_frame: None,
-            to_paint: painter(),
-        }
-    });
-    let at = Instant::now();
-    let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
-    // (The time since the last frame: none at the first.)
-    let ms = r
-        .last_frame
-        .replace(at)
-        .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
-    r.counts.2 += 1;
-    if ms > 0.0 && now >= WARM_MS {
-        r.minute.push_back((now, ms));
-        while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
-            r.minute.pop_front();
-        }
-    }
-    // (Not at the first frames: a rate over a few milliseconds is not one.)
-    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.1 < MIN_RATE_MS {
-        return;
-    }
-    r.last_paint = now;
-    let snapshot = r.snapshot(now, presents);
-    let _ = r.to_paint.send(snapshot);
-}
-
-/// F9 or the menu changed the panel's size to `size`: the record goes with the panel.
-pub(super) fn sized(size: super::perf::Size) {
-    // Under the record's lock, with the painting thread's showing the picture: what it paints for
-    // the size left is not shown after this.
-    let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-    if size != super::perf::Size::Minimal {
-        *held = None;
-    }
-    if size == super::perf::Size::Off {
-        super::hide_corner();
-    }
-}
-
-impl Recorder {
-    fn snapshot(&mut self, now: f64, presents: u64) -> Snapshot {
-        self.snapshot_with(now, presents, super::perf::generation())
-    }
-
-    fn snapshot_with(
-        &mut self,
-        now: f64,
-        presents: u64,
-        generation: (u32, &'static str, bool, bool),
-    ) -> Snapshot {
-        // Rates over the last paint's while.
-        let (presents0, at0, frames) = self.counts;
-        let secs = ((now - at0) / 1000.0).max(0.001);
-        let title = f64::from(frames) / secs;
-        let screen = (presents - presents0) as f64 / secs;
-        self.counts = (presents, now, 0);
-        let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let low01_fps = if self.minute.len() >= 1000 {
-            lows.map(|[_, tenth, _]| 1000.0 / f64::from(tenth))
-        } else {
-            None
-        };
-        let (times, _, amd, proxy_presents) = generation;
-        let (_, height) = output();
-        Snapshot {
-            fps: title,
-            frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
-            low01_fps,
-            generation: (times, amd),
-            // Through XeSS-FG or Streamline our presents are the title's: the generated ones are
-            // presented inside the proxy swap chain (`times` is the actual `framesPresented`).
-            screen_fps: if times > 1 && proxy_presents {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
-                title
-            },
-            counted: lows.is_some(),
-
-            height,
-        }
-    }
-}
-
-fn output() -> (u32, u32) {
+/// Last observed output size `(width, height)`, defaulting to 1080p before the first present.
+pub(super) fn output() -> (u32, u32) {
     match OUTPUT.load(Ordering::Relaxed) {
         0 => (1920, 1080),
         v => ((v >> 32) as u32, v as u32),
     }
 }
 
-/// A painted picture: its size and straight-alpha pixels.
-type Strip = Arc<(u32, u32, Vec<[u8; 4]>)>;
+/// Submits a fresh HUD snapshot to the background painting thread (non-blocking).
+pub(super) fn submit(frame: HudFrame) {
+    if frame.mode == Size::Off {
+        return;
+    }
+    let mut held = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    let sender = held.get_or_insert_with(spawn_worker);
+    if sender.send(frame).is_err() {
+        // Worker exited unexpectedly; respawn cleanly on the next frame.
+        *held = None;
+    }
+}
 
-/// Starts the painting thread; it ends when the recorder (the sender) goes.
-fn painter() -> Sender<Snapshot> {
-    let (to, from) = std::sync::mpsc::channel::<Snapshot>();
+/// Synchronizes the background worker when `F9` or the menu changes the overlay preset.
+pub(super) fn sized(size: Size) {
+    let mut held = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if size == Size::Off {
+        *held = None;
+        super::hide_corner();
+    }
+}
+
+fn spawn_worker() -> Sender<HudFrame> {
+    let (to, from) = std::sync::mpsc::channel::<HudFrame>();
     let _ = std::thread::Builder::new()
         .name("larp-perf-panel".into())
         .spawn(move || paint_loop(from));
     to
 }
 
-fn paint_loop(from: Receiver<Snapshot>) {
-    while let Ok(mut s) = from.recv() {
-        // Only the newest.
+fn paint_loop(from: Receiver<HudFrame>) {
+    while let Ok(mut frame) = from.recv() {
+        // Always collapse any backlog to the newest snapshot.
         while let Ok(newer) = from.try_recv() {
-            s = newer;
+            frame = newer;
         }
-        if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        if frame.mode == Size::Off || super::perf::size() != frame.mode {
             continue;
         }
-        let mut canvas = small::paint(&s, s.height);
-        let opacity = super::panels::opacity();
-        shade(&mut canvas.px, canvas.w, |_| (0.88 * opacity).max(if opacity > 0.0 { 0.45 } else { 0.0 }));
-        frame_pill(&mut canvas.px, canvas.w, canvas.h, super::panels::accent(), opacity);
-        let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
-        // Under the record's lock, which a change of size takes: a picture made as the panel is
-        // hidden is not shown after.
-        let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_some() && super::perf::size() == super::perf::Size::Minimal {
+        let Some(strip) = render_strip(&frame) else {
+            continue;
+        };
+        // Synchronize under `WORKER` so a frame painted right as `F9` turned Off is never shown.
+        let held = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() && super::perf::size() == frame.mode {
             super::show_painted_in_corner(shows(strip));
         }
     }
 }
 
-/// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
-/// 1) at each row.
-fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
-    // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
-    // bottom right).
-    let colour = super::panels::background();
-    let rows = px.len() / (w as usize * 4).max(1);
-    for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
-        let s = strength(y).clamp(0.0, 1.0);
-        if s <= 0.0 {
-            continue;
-        }
-        let fy = y as f32 / rows.max(2).saturating_sub(1) as f32;
-        for (x, p) in row.chunks_exact_mut(4).enumerate() {
-            let fx = x as f32 / w.max(2).saturating_sub(1) as f32;
-            let a = f32::from(p[3]) / 255.0;
-            let under = s * (1.0 - a);
-            for i in 0..3 {
-                let top = colour[0][i] + (colour[1][i] - colour[0][i]) * fx;
-                let bottom = colour[2][i] + (colour[3][i] - colour[2][i]) * fx;
-                let at = top + (bottom - top) * fy;
-                p[i] = (f32::from(p[i]) + under * at).round().min(255.0) as u8;
-            }
-            p[3] = ((a + under) * 255.0).round() as u8;
-        }
-    }
-}
-
-/// Paints a crisp 1px outer border and a 2px left accent bar onto the minimal pill.
-fn frame_pill(px: &mut [u8], w: u32, h: u32, accent: [u8; 3], opacity: f32) {
-    if w < 4 || h < 4 || opacity <= 0.0 {
-        return;
-    }
-    let border_alpha = (0.36 * opacity).clamp(0.14, 0.55);
-    let accent_alpha = (0.92 * opacity.max(0.65)).clamp(0.45, 0.95);
-    let blend = |px: &mut [u8], x: u32, y: u32, rgb: [u8; 3], alpha: f32| {
-        let i = ((y * w + x) * 4) as usize;
-        let keep = 1.0 - alpha;
-        px[i] = (f32::from(rgb[0]) * alpha + f32::from(px[i]) * keep).round().min(255.0) as u8;
-        px[i + 1] = (f32::from(rgb[1]) * alpha + f32::from(px[i + 1]) * keep).round().min(255.0) as u8;
-        px[i + 2] = (f32::from(rgb[2]) * alpha + f32::from(px[i + 2]) * keep).round().min(255.0) as u8;
-        px[i + 3] = (255.0 * alpha + f32::from(px[i + 3]) * keep).round().min(255.0) as u8;
+/// Renders one `HudFrame` on the 32-bit premultiplied RGBA canvas and converts it to a
+/// straight-alpha [`PaintedStrip`] ready for the overlay blend shader.
+pub(super) fn render_strip(frame: &HudFrame) -> Option<Arc<PaintedStrip>> {
+    let canvas = match frame.mode {
+        Size::Off => return None,
+        Size::Minimal => small::paint_minimal(frame.opts, &frame.input, frame.output),
+        Size::Bar => small::paint_bar(frame.opts, &frame.input, frame.output),
+        Size::Normal => cards::paint_normal(frame.opts, &frame.input, frame.output),
+        Size::Dev => cards::paint_dev(frame.opts, &frame.input, frame.output),
     };
-    for x in 0..w {
-        blend(px, x, 0, accent, border_alpha);
-        blend(px, x, h - 1, accent, border_alpha);
+    if canvas.w == 0 || canvas.h == 0 {
+        return None;
     }
-    for y in 1..h - 1 {
-        blend(px, w - 1, y, accent, border_alpha);
-    }
-    // Crisp 2px accent stripe on the left edge of the pill.
-    for y in 0..h {
-        blend(px, 0, y, accent, accent_alpha);
-        blend(px, 1, y, accent, accent_alpha);
-    }
+    let strip = PaintedStrip::new(canvas.w, canvas.h, straight(&canvas.px))
+        .centered_x(frame.mode == Size::Bar);
+    Some(Arc::new(strip))
 }
 
-/// Premultiplied RGBA bytes as straight-alpha pixels.
+/// Premultiplied RGBA bytes as straight-alpha pixels (exact blend-pass upload convention).
 fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     px.chunks_exact(4)
         .map(|p| {
@@ -270,134 +116,118 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// A painter for the overlay giving `strip`, if it was painted for that output.
-fn shows(strip: Strip) -> super::Painter {
-    let painted_for = output();
+/// A painter for the overlay sharing `strip` by `Arc` (zero pixel-buffer allocation/copy per present).
+fn shows(strip: Arc<PaintedStrip>) -> super::Painter {
     Arc::new(move |w, h| {
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
-        // (Whether it fits is the overlay's to say, once squeezed as the picture is.)
-        ((w, h) == painted_for && strip.1 > 0).then(|| (strip.0, strip.1, strip.2.clone()))
+        (strip.width > 0 && strip.height > 0 && strip.width <= w && strip.height <= h)
+            .then(|| Arc::clone(&strip))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::perf::{PanelInput, PanelOpts, VramInfo, compute_ring_stats};
 
-    /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
-    fn recorder_with(frames: usize) -> Recorder {
-        let (to_paint, _) = std::sync::mpsc::channel();
-        Recorder {
-            start: Instant::now(),
-            minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
-            counts: (0, 0.0, 0),
-            last_paint: -1e9,
-            last_frame: None,
-            to_paint,
+    fn sample_input(fg_each: u32, over_target: bool) -> PanelInput {
+        let mut times = vec![16.5f32; 60];
+        times[25] = 42.0; // Hitch spike
+        PanelInput {
+            title_fps: Some(60.0),
+            title_ms: Some(16.7),
+            shown_fps: (fg_each > 1).then_some(60.0 * f64::from(fg_each)),
+            fg_each,
+            fg_backend: if fg_each > 1 { "XeSS" } else { "" },
+            times,
+            stats: compute_ring_stats(vec![16.7; 120]),
+            dropped: 2,
+            gpu_busy: Some(84.0),
+            copied_mb: Some(12.0),
+            commit_bytes: 6 << 30,
+            vram: Some(VramInfo {
+                used: if over_target { 9 << 30 } else { 6 << 30 },
+                target: 8 << 30,
+                budget: 11 << 30,
+                over_target,
+                shared_used: 1 << 30,
+                shared_budget: 8 << 30,
+                pools: vec![
+                    ("textures", 4 << 30, [255, 146, 72]),
+                    ("streamed", 2 << 30, [86, 156, 255]),
+                    ("geometry", 512 << 20, [184, 124, 255]),
+                ],
+                heaps_free: 512 << 20,
+                named_total: (6 << 30) + (1024 << 20),
+            }),
+            pipelines: [120, 480, 2, 7],
         }
     }
 
-    /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
-    fn low_needs_enough_frames() {
-        assert!(!recorder_with(0).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(1).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(99).snapshot(1000.0, 0).counted);
-        assert!(recorder_with(100).snapshot(1000.0, 0).counted);
-        let mut r = recorder_with(200);
-        r.minute[0].1 = 90.0;
-        let s200 = r.snapshot(2000.0, 0);
-        assert_eq!(s200.low1_fps, 20.0);
-        assert_eq!(s200.low01_fps, None);
-        assert_eq!(recorder_with(999).snapshot(2000.0, 0).low01_fps, None);
-        let mut r1000 = recorder_with(1000);
-        r1000.minute[0].1 = 50.0;
-        let s1000 = r1000.snapshot(2000.0, 0);
-        assert_eq!(s1000.low01_fps, Some(20.0));
+    fn shows_shares_painted_strip_via_arc_without_cloning_pixels() {
+        let strip = Arc::new(PaintedStrip::new(4, 2, vec![[10, 20, 30, 200]; 8]));
+        let painter = shows(Arc::clone(&strip));
+        let first = painter(1920, 1080).expect("strip fits 1080p");
+        let second = painter(1920, 1080).expect("strip fits 1080p again");
+        assert!(Arc::ptr_eq(&strip, &first), "PaintedStrip must share Arc, not clone");
+        assert!(Arc::ptr_eq(&first, &second), "repeated presents must return same Arc");
+        assert!(Arc::ptr_eq(&strip.pixels, &second.pixels), "pixel buffer must not be copied");
+        assert!(painter(2, 2).is_none(), "oversized strip must be rejected cleanly");
     }
 
     #[test]
-    fn xefg_honest_displayed_fps_snapshot_tracks_actual_frames_presented() {
-        let make = || {
-            let mut r = recorder_with(120);
-            // 60 title frames over 1.0 s (1000 ms), 60 title presents.
-            r.counts = (0, 0.0, 60);
-            r
-        };
+    fn rgba_smoke_tests_render_all_four_f9_presets_across_resolutions() {
+        let all_on = PanelOpts { small_detail: true, graph: true, vram: true, fg: true };
+        let all_off = PanelOpts { small_detail: false, graph: false, vram: false, fg: false };
 
-        // `frames_presented == 1`: XeFG off/paused/error -> no FG badge, screen_fps == title FPS.
-        let gen1 = super::super::perf::generation_from(true, 1, false, 1, None);
-        assert_eq!(gen1, (0, "", false, true));
-        let s1 = make().snapshot_with(1000.0, 60, gen1);
-        assert_eq!(s1.generation, (0, false));
-        assert!((s1.fps - 60.0).abs() < 1e-6);
-        assert!((s1.screen_fps - 60.0).abs() < 1e-6);
-
-        // `frames_presented == 2`: XeFG actually presented 2x -> 120 displayed FPS.
-        let gen2 = super::super::perf::generation_from(true, 2, false, 1, None);
-        assert_eq!(gen2, (2, "XeSS", false, true));
-        let s2 = make().snapshot_with(1000.0, 60, gen2);
-        assert_eq!(s2.generation, (2, false));
-        assert!((s2.screen_fps - 120.0).abs() < 1e-6);
-
-        // `frames_presented == 3`: XeFG actually presented 3x -> 180 displayed FPS.
-        let gen3 = super::super::perf::generation_from(true, 3, false, 1, None);
-        assert_eq!(gen3, (3, "XeSS", false, true));
-        let s3 = make().snapshot_with(1000.0, 60, gen3);
-        assert_eq!(s3.generation, (3, false));
-        assert!((s3.screen_fps - 180.0).abs() < 1e-6);
-    }
-
-    /// The panel over a grey picture, at several screens' sizes, written where
-    /// `LARP_PANEL_PICTURES` says (nothing is written without it).
-    #[test]
-    fn pictures() {
-        let Some(dir) = std::env::var_os("LARP_PANEL_PICTURES") else {
-            return;
-        };
-        for (w, h) in [
-            (1280u32, 720u32),
-            (1920, 1080),
-            (2560, 1440),
-            (3840, 2160),
-            (2560, 1600),
-        ] {
-            let s = Snapshot {
-                fps: 60.0,
-                frame_ms: 16.7,
-                low1_fps: 56.0,
-                low01_fps: Some(48.0),
-                generation: (2, false),
-                screen_fps: 120.0,
-                counted: true,
-                height: h,
-            };
-            let mut canvas = small::paint(&s, h);
-            shade(&mut canvas.px, canvas.w, |_| {
-                0.9 * super::super::panels::opacity()
-            });
-            let shown = straight(&canvas.px);
-            let mut px = vec![[70u8, 80, 90]; (w * h) as usize];
-            let (x0, y0) =
-                super::super::panels::place((canvas.w, canvas.h), (w, h), (14 * h).div_ceil(941));
-            for y in 0..canvas.h.min(h.saturating_sub(y0)) {
-                for x in 0..canvas.w.min(w.saturating_sub(x0)) {
-                    let [r, g, b, a] = shown[(y * canvas.w + x) as usize];
-                    let d = &mut px[((y0 + y) * w + x0 + x) as usize];
-                    let mix = |o: u8, c: u8| {
-                        ((u32::from(c) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255)
-                            as u8
+        for output in [(1920, 1080), (2560, 1440), (3840, 2160), (2560, 1080)] {
+            for mode in [Size::Minimal, Size::Bar, Size::Normal, Size::Dev] {
+                for (opts, fg, over) in [(all_on, 2, true), (all_off, 0, false)] {
+                    let frame = HudFrame {
+                        mode,
+                        opts,
+                        input: sample_input(fg, over),
+                        output,
                     };
-                    *d = [mix(d[0], r), mix(d[1], g), mix(d[2], b)];
+                    let strip = render_strip(&frame)
+                        .unwrap_or_else(|| panic!("render_strip failed for {mode:?} at {output:?}"));
+                    assert!(strip.width > 0 && strip.height > 0);
+                    assert!(
+                        strip.width <= output.0 && strip.height <= output.1,
+                        "{mode:?} clipped at {output:?}: got {}x{}",
+                        strip.width,
+                        strip.height
+                    );
+                    assert_eq!(strip.pixels.len(), (strip.width * strip.height) as usize);
+                    assert_eq!(strip.centered_x, mode == Size::Bar);
+                    assert!(
+                        strip.pixels.iter().any(|p| p[3] > 150),
+                        "{mode:?} must paint visible foreground pixels"
+                    );
+                    assert!(
+                        strip.pixels.iter().any(|p| p[3] > 0 && p[3] < 255),
+                        "{mode:?} must preserve anti-aliased/translucent RGBA alpha"
+                    );
                 }
             }
-            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
-            out.extend(px.iter().flatten());
-            std::fs::write(
-                std::path::Path::new(&dir).join(format!("small-{w}x{h}.ppm")),
-                out,
-            )
-            .expect("written");
         }
+        assert!(render_strip(&HudFrame {
+            mode: Size::Off,
+            opts: all_on,
+            input: sample_input(0, false),
+            output: (1920, 1080),
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn xefg_honest_displayed_fps_tracks_actual_frames_presented() {
+        // `frames_presented == 1`: XeFG off/paused/error -> no FG badge.
+        assert_eq!(super::super::perf::generation_from(true, 1, false, 1, None), (0, "", false, true));
+        // `frames_presented == 2`: XeFG actually presented 2x.
+        assert_eq!(super::super::perf::generation_from(true, 2, false, 1, None), (2, "XeSS", false, true));
+        // `frames_presented == 3`: XeFG actually presented 3x.
+        assert_eq!(super::super::perf::generation_from(true, 3, false, 1, None), (3, "XeSS", false, true));
     }
 }

@@ -963,7 +963,9 @@ pub(super) fn show(s: &mut State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
+        paint(&v, w, h).map(|(width, height, px)| Arc::new(larp_gpu::overlay::PaintedStrip::new(width, height, px)))
+    }));
     true
 }
 
@@ -1023,10 +1025,9 @@ impl MenuTheme {
     }
 }
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
-const CHINESE_FACE: &str = "Microsoft YaHei UI";
+const TITLE_FACE: &str = "Open Sans";
+const HEAD_FACE: &str = "Open Sans";
+const BODY_FACE: &str = "Open Sans";
 
 #[repr(C)]
 struct BitmapInfoHeader {
@@ -1115,6 +1116,7 @@ struct Canvas {
 
 impl Canvas {
     fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+        let _ = larp_gpu::overlay::fonts::ensure_loaded();
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1159,7 +1161,13 @@ impl Canvas {
     }
 
     fn font(&mut self, (face, px, weight): Font) -> *mut c_void {
-        let face = if self.chinese { CHINESE_FACE } else { face };
+        let face = if self.chinese {
+            larp_gpu::overlay::fonts::cjk_face()
+        } else if face == TITLE_FACE || face == HEAD_FACE || face == BODY_FACE {
+            larp_gpu::overlay::fonts::ui_face()
+        } else {
+            face
+        };
         *self.fonts.entry((face, px, weight)).or_insert_with(|| {
             let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
             // SAFETY: a font of our own, deleted in `drop`.
