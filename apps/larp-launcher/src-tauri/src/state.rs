@@ -20,20 +20,78 @@ pub struct ConfiguredPaths {
     pub presentmon_exe: Option<String>,
 }
 
+fn default_theme() -> String {
+    "auto".to_owned()
+}
+
+fn default_font() -> String {
+    "jakarta".to_owned()
+}
+
+fn default_ui_scale() -> f64 {
+    1.0
+}
+
+fn default_locale() -> String {
+    "auto".to_owned()
+}
+
+pub fn normalize_theme(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "dark" | "emerald" | "obsidian-emerald" | "" => "auto".to_owned(),
+        "graphite" => "graphite".to_owned(),
+        "daylight" => "daylight".to_owned(),
+        "high-contrast" | "colorblind" => "high-contrast".to_owned(),
+        _ => "auto".to_owned(),
+    }
+}
+
+pub fn normalize_font(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "geist" => "geist".to_owned(),
+        _ => "jakarta".to_owned(),
+    }
+}
+
+pub fn clamp_ui_scale(scale: f64) -> f64 {
+    if scale.is_finite() {
+        scale.clamp(0.75, 1.75)
+    } else {
+        1.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiPrefs {
+    #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_font")]
+    pub font: String,
+    #[serde(default = "default_ui_scale")]
     pub ui_scale: f64,
+    #[serde(default = "default_locale")]
     pub locale: String,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
-            theme: "dark".to_owned(),
-            ui_scale: 1.0,
-            locale: "auto".to_owned(),
+            theme: default_theme(),
+            font: default_font(),
+            ui_scale: default_ui_scale(),
+            locale: default_locale(),
+        }
+    }
+}
+
+impl UiPrefs {
+    pub fn normalize(&mut self) {
+        self.theme = normalize_theme(&self.theme);
+        self.font = normalize_font(&self.font);
+        self.ui_scale = clamp_ui_scale(self.ui_scale);
+        if self.locale.trim().is_empty() {
+            self.locale = default_locale();
         }
     }
 }
@@ -118,7 +176,7 @@ pub fn load_state(base_dir: &Path) -> (LauncherState, Option<String>) {
     };
     match serde_json::from_slice::<LauncherState>(&bytes) {
         Ok(mut state) => {
-            state.ui.ui_scale = state.ui.ui_scale.clamp(0.75, 1.5);
+            state.ui.normalize();
             if state.active_profile.trim().is_empty() {
                 state.active_profile = "default".to_owned();
             }
@@ -133,7 +191,7 @@ pub fn load_state(base_dir: &Path) -> (LauncherState, Option<String>) {
 
 pub fn save_state(base_dir: &Path, state: &LauncherState) -> Result<(), String> {
     let mut normalized = state.clone();
-    normalized.ui.ui_scale = normalized.ui.ui_scale.clamp(0.75, 1.5);
+    normalized.ui.normalize();
     if normalized.active_profile.trim().is_empty() {
         normalized.active_profile = "default".to_owned();
     }
@@ -229,13 +287,48 @@ mod tests {
         let dir = temp_dir("rt");
         let mut st = LauncherState::default();
         st.paths.game_dir = Some(r"D:\Games\SampleTitle".to_owned());
-        st.ui.theme = "emerald".to_owned();
-        st.ui.ui_scale = 1.25;
+        st.ui.theme = "graphite".to_owned();
+        st.ui.font = "geist".to_owned();
+        st.ui.ui_scale = 1.65;
         st.telemetry.launches = 3;
         save_state(&dir, &st).expect("save succeeds");
         let (loaded, notice) = load_state(&dir);
         assert!(notice.is_none());
         assert_eq!(loaded, st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_ui_prefs_normalize_and_scale_clamps_to_175() {
+        let dir = temp_dir("legacy");
+        let legacy_json = r#"{
+            "ui": {
+                "theme": "obsidian-emerald",
+                "uiScale": 2.2,
+                "locale": "en"
+            }
+        }"#;
+        atomic_write(&state_file_path(&dir), legacy_json.as_bytes()).unwrap();
+        let (loaded, notice) = load_state(&dir);
+        assert!(notice.is_none());
+        assert_eq!(loaded.ui.theme, "auto");
+        assert_eq!(loaded.ui.font, "jakarta");
+        assert_eq!(loaded.ui.ui_scale, 1.75);
+        assert_eq!(loaded.ui.locale, "en");
+
+        let colorblind_json = r#"{ "ui": { "theme": "colorblind", "font": "unknown", "uiScale": 0.5 } }"#;
+        atomic_write(&state_file_path(&dir), colorblind_json.as_bytes()).unwrap();
+        let (loaded2, _) = load_state(&dir);
+        assert_eq!(loaded2.ui.theme, "high-contrast");
+        assert_eq!(loaded2.ui.font, "jakarta");
+        assert_eq!(loaded2.ui.ui_scale, 0.75);
+
+        assert_eq!(normalize_theme("dark"), "auto");
+        assert_eq!(normalize_theme("emerald"), "auto");
+        assert_eq!(normalize_theme("daylight"), "daylight");
+        assert_eq!(normalize_font("geist"), "geist");
+        assert_eq!(clamp_ui_scale(f64::NAN), 1.0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

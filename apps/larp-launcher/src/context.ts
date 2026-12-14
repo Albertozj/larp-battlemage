@@ -5,6 +5,7 @@ import type {
   CacheInfo,
   ConfiguredPaths,
   GameStatusPayload,
+  HardwareInfo,
   LauncherState,
   LaunchMode,
   PlayerProfileInfo,
@@ -48,12 +49,17 @@ export interface LauncherContextValue {
   splash: string | null;
   logo: string | null;
   theme: string;
+  effectiveTheme: string;
   setTheme: (theme: string) => void;
+  font: string;
+  setFont: (font: string) => void;
   uiScale: number;
   setUiScale: (pct: number) => void;
   locale: string;
   setLocale: (locale: string) => void;
   t: (key: string) => string;
+  hardware: HardwareInfo | null;
+  activeEnv: Record<string, string>;
   /** D4 read-only lock: true while the game is running. */
   disabled: boolean;
 

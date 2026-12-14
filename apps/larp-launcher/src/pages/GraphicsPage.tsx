@@ -1,10 +1,10 @@
 import { useMemo, useState } from "react";
 import { save as saveDialog, open } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Download, RotateCcw, Upload } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, FolderOpen, RotateCcw, Upload, X } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type PresetId, type SettingDto, type StartDto } from "../ipc-contract";
 import { computeResReadout, errText, humanizeKey } from "../lib/format";
-import { Card, SettingControl, StartControl } from "../components/ui";
+import { Card, RowShell, SegmentedControl, SettingControl, StartControl } from "../components/ui";
 
 const PRESETS: { id: PresetId; title: string; desc: string }[] = [
   { id: "recommended", title: "Recommended (This PC)", desc: "Tuned for your GPU & VRAM. The honest starter profile." },
@@ -14,6 +14,8 @@ const PRESETS: { id: PresetId; title: string; desc: string }[] = [
 ];
 
 interface Category {
+  id: string;
+  shortLabel: string;
   title: string;
   subtitle: string;
   settings?: string[];
@@ -23,14 +25,18 @@ interface Category {
 
 const CATEGORIES: Category[] = [
   {
+    id: "cat-output",
+    shortLabel: "Output",
     title: "Output",
-    subtitle: "Display mode, output resolution and frame pacing.",
+    subtitle: "Display mode, output resolution, preset, and frame pacing.",
     settings: ["resolution", "frame_rate", "sync_interval"],
-    starts: ["display_mode", "stretch"],
+    starts: ["display_mode", "stretch", "graphics_preset"],
   },
   {
+    id: "cat-upscaling",
+    shortLabel: "Upscaling & FG",
     title: "Upscaling & Frame Generation",
-    subtitle: "DLSS / FSR / XeSS upscaling and generated frames.",
+    subtitle: "DLSS / FSR / XeSS upscaling, frame generation, and low-latency modes.",
     settings: [
       "upscaler",
       "scaling_mode",
@@ -38,27 +44,32 @@ const CATEGORIES: Category[] = [
       "upscaler_sharpening",
       "frame_generation",
       "frame_generator",
-      "texture_detail",
       "taa",
       "reflex",
       "antilag2",
     ],
-    starts: ["fg_backend", "mfg_unlocker", "graphics_preset"],
+    starts: ["fg_backend", "mfg_unlocker"],
   },
   {
+    id: "cat-hdr",
+    shortLabel: "HDR",
     title: "HDR",
-    subtitle: "HDR output and tone mapping.",
+    subtitle: "HDR10 output, paper white, peak brightness, and tone mapping.",
     settings: ["hdr", "hdr_paper_white", "hdr_peak_nits", "gamma", "exposure"],
   },
   {
+    id: "cat-memory",
+    shortLabel: "Memory",
     title: "Memory & Textures",
-    subtitle: "Streaming budgets and texture detail.",
-    settings: ["texture_quality", "nvapi_cvv"],
+    subtitle: "Streaming budgets, texture detail, and host VRAM options.",
+    settings: ["texture_detail", "texture_quality", "nvapi_cvv"],
     starts: ["stream_budget", "card_budget"],
   },
   {
+    id: "cat-camera",
+    shortLabel: "Camera",
     title: "Camera & Effects",
-    subtitle: "Field of view, film effects and motion blur.",
+    subtitle: "Field of view, first-person toggle, film effects, and motion blur.",
     settings: [
       "fov_third_on_foot",
       "fov_third_vehicle",
@@ -71,12 +82,13 @@ const CATEGORIES: Category[] = [
       "motion_blur",
       "motion_blur_limit",
       "motion_blur_scale",
-      "weather_fix",
     ],
   },
   {
+    id: "cat-overlay",
+    shortLabel: "Overlay",
     title: "Overlay (F9 / F12) Appearance",
-    subtitle: "In-game overlay panel shown with F9 and captured with F12.",
+    subtitle: "In-game performance overlay panel shown with F9 and captured with F12.",
     starts: [
       "panel_shown",
       "perf_overlay",
@@ -89,10 +101,25 @@ const CATEGORIES: Category[] = [
     ],
   },
   {
+    id: "cat-layer",
+    shortLabel: "Layer",
     title: "Layer & Cache",
-    subtitle: "Layer-owned keys stored under [layer] in settings.ini.",
+    subtitle: "Runtime workarounds and pipeline residency options stored in settings.ini.",
+    settings: ["weather_fix"],
     layer: true,
   },
+];
+
+const QUICK_JUMPS: { id: string; label: string }[] = [
+  { id: "cat-presets", label: "Presets" },
+  { id: "cat-output", label: "Output" },
+  { id: "cat-upscaling", label: "Upscaling & FG" },
+  { id: "cat-hdr", label: "HDR" },
+  { id: "cat-memory", label: "Memory" },
+  { id: "cat-camera", label: "Camera" },
+  { id: "cat-overlay", label: "Overlay" },
+  { id: "cat-layer", label: "Layer" },
+  { id: "cat-advanced", label: "Advanced" },
 ];
 
 export default function GraphicsPage() {
@@ -139,6 +166,10 @@ export default function GraphicsPage() {
     });
     ctx.schema.starts.forEach((s) => {
       if (ctx.isModified(s.key, s.defaultValue)) out.add(s.key);
+    });
+    ctx.schema.layerKeys.forEach((k) => {
+      const val = (ctx.snap?.layer[k] ?? "").trim().toLowerCase();
+      if (val && val !== "default" && val !== "off" && val !== "0") out.add(k);
     });
     return out;
   }, [ctx.schema, ctx.snap, ctx]);
@@ -226,7 +257,6 @@ export default function GraphicsPage() {
       ctx.notify(
         `Imported settings.ini${r.warnings.length ? ` (${r.warnings.length} warning(s): ${r.warnings[0]})` : ""}.`
       );
-      // Backend returns the fresh snapshot; refresh through the typed loader.
       try {
         await ipc.reloadAllSettings();
         await ctx.refreshBootstrap();
@@ -252,14 +282,58 @@ export default function GraphicsPage() {
     }
   };
 
+  const jumpToCategory = (id: string) => {
+    if (id === "cat-advanced") setUntestedOpen(true);
+    window.setTimeout(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 10);
+  };
+
   if (!ctx.schema) return null;
 
-  const layerSettings = ctx.schema.settings.filter((s) => ctx.schema!.layerKeys.includes(s.key));
+  const extraLayerKeys = (ctx.schema.layerKeys ?? []).filter(
+    (k) => k !== "keep_graphics_pipelines" && k !== "pipeline_cache_dir"
+  );
 
   return (
     <div className="flex flex-col gap-4">
+      {/* Page Header with INI actions */}
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div>
+          <h2 className="text-2xl font-black">Graphics</h2>
+          <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
+            Presets, upscaling, HDR, memory budgets, camera, and overlay settings.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void exportIni()}>
+            <Download size={14} /> Export settings.ini
+          </button>
+          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void importIni()}>
+            <Upload size={14} /> Import settings.ini
+          </button>
+          <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void resetAll()}>
+            <RotateCcw size={14} /> Reset to Defaults
+          </button>
+        </div>
+      </div>
+
+      {/* Sticky quick-jump category pill bar */}
+      <nav className="l-jump-bar flex items-center gap-1.5 overflow-x-auto" aria-label="Graphics categories">
+        {QUICK_JUMPS.map((j) => (
+          <button
+            key={j.id}
+            type="button"
+            className="l-jump-pill"
+            onClick={() => jumpToCategory(j.id)}
+          >
+            {j.label}
+          </button>
+        ))}
+      </nav>
+
       {/* Preset cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+      <div id="cat-presets" className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 scroll-mt-14">
         {PRESETS.map((p) => (
           <button
             key={p.id}
@@ -282,31 +356,17 @@ export default function GraphicsPage() {
       {/* Live Output -> Render readout */}
       <Card
         title="Output → Render"
-        subtitle="Computed live from your resolution, console profile, upscaler and mode."
-        right={
-          <>
-            <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void exportIni()}>
-              <Download size={14} /> Export settings.ini
-            </button>
-            <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void importIni()}>
-              <Upload size={14} /> Import settings.ini
-            </button>
-            <button type="button" className="l-btn" disabled={ctx.disabled} onClick={() => void resetAll()}>
-              <RotateCcw size={14} /> Reset to Defaults
-            </button>
-          </>
-        }
+        subtitle="Computed live from your resolution, console profile, upscaler, and scaling mode."
       >
         <div className="tnum text-xl font-bold">{readout.label}</div>
         <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>
-          Output {readout.outW}×{readout.outH} · Render {readout.renderW}×{readout.renderH} ·{" "}
-          {(ctx.currentValue("upscaler") ?? "off").toLowerCase() === "off"
-            ? `title's own upscaler (scaling_mode ${ctx.currentValue("scaling_mode") ?? "default"})`
-            : `${ctx.currentValue("upscaler")} / ${ctx.currentValue("upscaler_mode") ?? "default"}`}
+          {upValue === "off" || upValue === ""
+            ? `Active scaler: title's own upscaler (scaling_mode ${ctx.currentValue("scaling_mode") ?? "default"})`
+            : `Active scaler: ${ctx.currentValue("upscaler")} · ${ctx.currentValue("upscaler_mode") ?? "default"}`}
         </p>
         {needsSdkNotice && (
           <p className="text-sm mt-2 flex items-center gap-2 flex-wrap" style={{ color: sdkMissing ? "var(--warn)" : "var(--ok)" }}>
-            <AlertTriangle size={15} />
+            {sdkMissing ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
             {ctx.sdkScan
               ? sdkMissing
                 ? "SDK DLLs unavailable — install DLLs in SDK & Cache."
@@ -321,7 +381,8 @@ export default function GraphicsPage() {
         const mod = categoryModified(c);
         return (
           <Card
-            key={c.title}
+            key={c.id}
+            id={c.id}
             title={
               <span className="flex items-center gap-2 flex-wrap">
                 {c.title}
@@ -344,27 +405,24 @@ export default function GraphicsPage() {
               </button>
             }
           >
-            {c.layer ? (
-              layerSettings.length ? (
-                layerSettings.map((s) => <SettingControl key={s.key} setting={s} />)
-              ) : (
-                (ctx.schema?.layerKeys ?? []).map((k) => (
-                  <LayerTextRow key={k} settingKey={k} />
-                ))
-              )
-            ) : (
+            {(c.settings ?? []).map((k) => {
+              const s = settingByKey.get(k);
+              if (!s) return null;
+              return <SettingControl key={k} setting={s} />;
+            })}
+            {(c.starts ?? []).map((k) => {
+              const st = startByKey.get(k);
+              if (!st) return null;
+              if (k === "panel_color") return <PanelColorRow key={k} startKey={k} />;
+              return <StartControl key={k} start={st} />;
+            })}
+            {c.layer && (
               <>
-                {(c.settings ?? []).map((k) => {
-                  const s = settingByKey.get(k);
-                  if (!s) return null;
-                  return <SettingControl key={k} setting={s} />;
-                })}
-                {(c.starts ?? []).map((k) => {
-                  const st = startByKey.get(k);
-                  if (!st) return null;
-                  if (k === "panel_color") return <PanelColorRow key={k} startKey={k} />;
-                  return <StartControl key={k} start={st} />;
-                })}
+                <KeepGraphicsPipelinesRow />
+                <PipelineCacheDirRow />
+                {extraLayerKeys.map((k) => (
+                  <LayerTextRow key={k} settingKey={k} />
+                ))}
               </>
             )}
           </Card>
@@ -403,7 +461,7 @@ export default function GraphicsPage() {
       )}
 
       {/* Collapsed Advanced drawer: untested settings */}
-      <section className="l-card p-4">
+      <section id="cat-advanced" className="l-card p-4 scroll-mt-14">
         <button
           type="button"
           className="w-full flex items-center justify-between gap-3 text-left"
@@ -458,32 +516,159 @@ export default function GraphicsPage() {
   );
 }
 
+function KeepGraphicsPipelinesRow() {
+  const ctx = useLauncher();
+  const raw = (ctx.snap?.layer["keep_graphics_pipelines"] ?? "").trim().toLowerCase();
+  const isOn = raw === "on" || raw === "1" || raw === "true";
+  const envVal = ctx.activeEnv["LARP_KEEP_GRAPHICS_PIPELINES"];
+
+  return (
+    <RowShell
+      id="setting-keep_graphics_pipelines"
+      label="Keep Graphics Pipelines"
+      labelTitle={`[layer] keep_graphics_pipelines · Env: LARP_KEEP_GRAPHICS_PIPELINES${envVal !== undefined ? ` (active: ${envVal})` : " (not set)"}`}
+      about="Keep compiled graphics pipelines resident in memory across scene transitions (reduces hitching, increases commit usage)."
+      modified={isOn}
+      highlight={ctx.highlightKey === "keep_graphics_pipelines"}
+    >
+      <span className="l-badge l-pill-start" title="Read once at device startup">
+        Start
+      </span>
+      {envVal !== undefined && (
+        <span
+          className="l-badge tnum"
+          style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
+          title={`Active environment override: LARP_KEEP_GRAPHICS_PIPELINES=${envVal}`}
+        >
+          Env: LARP_KEEP_GRAPHICS_PIPELINES
+        </span>
+      )}
+      <SegmentedControl
+        options={[
+          { value: "off", label: "Off" },
+          { value: "on", label: "On" },
+        ]}
+        value={isOn ? "on" : "off"}
+        disabled={ctx.disabled}
+        ariaLabel="Keep Graphics Pipelines"
+        onChange={(v) => void ctx.patch({ layer: { keep_graphics_pipelines: v === "on" ? "on" : "" } })}
+      />
+    </RowShell>
+  );
+}
+
+function PipelineCacheDirRow() {
+  const ctx = useLauncher();
+  const [draft, setDraft] = useState<string | null>(null);
+  const stored = ctx.snap?.layer["pipeline_cache_dir"] ?? "";
+  const value = draft ?? stored;
+  const envVal = ctx.activeEnv["LARP_PIPELINE_CACHE_DIR"];
+
+  const browse = async () => {
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (!picked || Array.isArray(picked)) return;
+      setDraft(null);
+      await ctx.patch({ layer: { pipeline_cache_dir: picked } });
+      ctx.notify("Pipeline cache directory updated.");
+    } catch (e) {
+      ctx.notify(`Folder picker failed: ${errText(e)}`);
+    }
+  };
+
+  return (
+    <RowShell
+      id="setting-pipeline_cache_dir"
+      label="Pipeline Cache Dir"
+      labelTitle={`[layer] pipeline_cache_dir · Env: LARP_PIPELINE_CACHE_DIR${envVal !== undefined ? ` (active: ${envVal})` : " (not set)"}`}
+      about="Custom directory for compiled PSO cache blobs. Leave empty to use the default cache folder."
+      modified={stored.trim().length > 0}
+      highlight={ctx.highlightKey === "pipeline_cache_dir"}
+    >
+      <span className="l-badge l-pill-start" title="Read once at device startup">
+        Start
+      </span>
+      {envVal !== undefined && (
+        <span
+          className="l-badge tnum"
+          style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
+          title={`Active environment override: LARP_PIPELINE_CACHE_DIR=${envVal}`}
+        >
+          Env: LARP_PIPELINE_CACHE_DIR
+        </span>
+      )}
+      <div className="flex items-center gap-1.5">
+        <input
+          className="l-input min-w-[230px] tnum"
+          value={value}
+          placeholder={ctx.resolved?.cacheDir ? `${ctx.resolved.cacheDir} (default)` : "Default cache folder"}
+          disabled={ctx.disabled}
+          aria-label="Pipeline Cache Dir"
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => {
+            if (draft !== null && draft.trim() !== stored.trim()) {
+              void ctx.patch({ layer: { pipeline_cache_dir: draft.trim() } }).then(() => setDraft(null));
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+          }}
+        />
+        <button
+          type="button"
+          className="l-btn !px-2.5"
+          disabled={ctx.disabled}
+          aria-label="Browse Pipeline Cache Dir"
+          title="Choose folder"
+          onClick={() => void browse()}
+        >
+          <FolderOpen size={15} />
+        </button>
+        {stored.trim().length > 0 && (
+          <button
+            type="button"
+            className="l-btn !px-2"
+            disabled={ctx.disabled}
+            aria-label="Clear custom Pipeline Cache Dir"
+            title="Reset to default cache folder"
+            onClick={() => {
+              setDraft(null);
+              void ctx.patch({ layer: { pipeline_cache_dir: "" } });
+            }}
+          >
+            <X size={14} />
+          </button>
+        )}
+      </div>
+    </RowShell>
+  );
+}
+
 function LayerTextRow({ settingKey }: { settingKey: string }) {
   const ctx = useLauncher();
   const [draft, setDraft] = useState<string | null>(null);
   const value = draft ?? ctx.currentValue(settingKey) ?? "";
   return (
-    <div className="flex items-center justify-between gap-4 py-2.5 border-b last:border-b-0" style={{ borderColor: "var(--border)" }}>
-      <div>
-        <div className="font-semibold text-[13px]">{humanizeKey(settingKey)}</div>
-        <div className="text-xs tnum" style={{ color: "var(--text-faint)" }}>[layer]</div>
-      </div>
-      <div className="flex gap-2">
-        <input
-          id={`setting-${settingKey}`}
-          className="l-input min-w-[240px] tnum"
-          value={value}
-          disabled={ctx.disabled}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => {
-            if (draft !== null && draft !== (ctx.currentValue(settingKey) ?? "")) {
-              void ctx.patch({ layer: { [settingKey]: draft } }).then(() => setDraft(null));
-            }
-          }}
-          aria-label={humanizeKey(settingKey)}
-        />
-      </div>
-    </div>
+    <RowShell
+      id={`setting-${settingKey}`}
+      label={humanizeKey(settingKey)}
+      about="Stored under [layer] in settings.ini."
+      modified={value.trim().length > 0}
+      highlight={ctx.highlightKey === settingKey}
+    >
+      <input
+        className="l-input min-w-[240px] tnum"
+        value={value}
+        disabled={ctx.disabled}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => {
+          if (draft !== null && draft !== (ctx.currentValue(settingKey) ?? "")) {
+            void ctx.patch({ layer: { [settingKey]: draft } }).then(() => setDraft(null));
+          }
+        }}
+        aria-label={humanizeKey(settingKey)}
+      />
+    </RowShell>
   );
 }
 
@@ -492,6 +677,7 @@ function PanelColorRow({ startKey }: { startKey: string }) {
   const start = ctx.schema?.starts.find((s) => s.key === startKey);
   if (!start) return null;
   const current = ctx.currentValue(startKey) ?? start.defaultValue;
+  const activeEnvVal = start.first ? ctx.activeEnv[start.first] : undefined;
   const swatches: Record<string, string> = {
     black: "#111827",
     plum: "#581c87",
@@ -506,57 +692,63 @@ function PanelColorRow({ startKey }: { startKey: string }) {
     emerald: "#059669",
   };
   return (
-    <div
+    <RowShell
       id={`start-${startKey}`}
-      className={`flex items-start justify-between gap-4 py-2.5 border-b last:border-b-0 ${ctx.highlightKey === startKey ? "l-flash rounded px-1" : ""}`}
-      style={{ borderColor: "var(--border)" }}
+      label="Panel Color"
+      labelTitle={
+        start.first
+          ? `Environment variable: ${start.first}${activeEnvVal !== undefined ? ` — active: ${activeEnvVal}` : " (not set)"}`
+          : undefined
+      }
+      about="Background tint for the F9/F12 performance overlay panel."
+      modified={ctx.isModified(startKey, start.defaultValue)}
+      highlight={ctx.highlightKey === startKey}
     >
-      <div>
-        <div className="font-semibold text-[13px]">Panel color</div>
-        <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-          F9/F12 overlay panel color — including emerald.
-        </p>
-      </div>
-      <div className="flex items-center gap-1.5 flex-wrap justify-end">
-        {start.values.map((v) => (
-          <button
-            key={v.value}
-            type="button"
-            className="l-btn !px-2 !min-h-[30px] !min-w-[34px]"
-            style={
-              current === v.value
-                ? { borderColor: "var(--accent)", boxShadow: "0 0 0 1px var(--accent)" }
-                : undefined
-            }
-            disabled={ctx.disabled}
-            title={ctx.t(v.labelKey) !== v.labelKey ? ctx.t(v.labelKey) : v.value}
-            aria-label={`Panel color ${v.value}`}
-            onClick={() => void ctx.setStartValue(start, v.value)}
-          >
-            <span
-              className="inline-block w-4 h-4 rounded-sm border"
-              style={{
-                background: swatches[v.value] ?? "#888",
-                borderColor: "var(--border-strong)",
-              }}
-            />
-            <span className="text-[11px]">{v.value}</span>
-          </button>
-        ))}
-        <select
-          className="l-select ml-1 min-w-[130px]"
-          value={current}
-          disabled={ctx.disabled}
-          aria-label="Panel color"
-          onChange={(e) => void ctx.setStartValue(start, e.target.value)}
+      {start.first && activeEnvVal !== undefined && (
+        <span
+          className="l-badge tnum"
+          style={{ color: "var(--warn)", borderColor: "var(--warn)" }}
+          title={`Active environment override: ${start.first}=${activeEnvVal}`}
         >
-          {start.values.map((v) => (
-            <option key={v.value} value={v.value}>
-              {ctx.t(v.labelKey) !== v.labelKey ? ctx.t(v.labelKey) : v.value}
-            </option>
-          ))}
-        </select>
+          Env: {start.first}
+        </span>
+      )}
+      <div className="flex items-center gap-1.5 flex-wrap justify-end max-w-[520px]">
+        {start.values.map((v) => {
+          const active = current === v.value;
+          const label = ctx.t(v.labelKey) !== v.labelKey ? ctx.t(v.labelKey) : humanizeKey(v.value);
+          return (
+            <button
+              key={v.value}
+              type="button"
+              className="l-btn !px-2 !py-1 !min-h-[28px]"
+              style={
+                active
+                  ? {
+                      borderColor: "var(--accent)",
+                      background: "var(--accent-soft)",
+                      boxShadow: "0 0 0 1px var(--accent)",
+                    }
+                  : undefined
+              }
+              disabled={ctx.disabled}
+              title={label}
+              aria-label={`Panel color ${label}`}
+              aria-pressed={active}
+              onClick={() => void ctx.setStartValue(start, v.value)}
+            >
+              <span
+                className="inline-block w-3.5 h-3.5 rounded-sm border"
+                style={{
+                  background: swatches[v.value] ?? "#888",
+                  borderColor: "var(--border-strong)",
+                }}
+              />
+              <span className="text-[11px]">{label}</span>
+            </button>
+          );
+        })}
       </div>
-    </div>
+    </RowShell>
   );
 }

@@ -1,74 +1,181 @@
-/* Kelvaroq-tier themes. Selected via [data-theme="..."] on <html>;
+/* Streamlined 4-theme GPU-aware system & offline bundled variable font pairings.
+   Selected via [data-theme="..."] and [data-font="..."] on <html>;
    persisted through ipc.saveUiPrefs (see App.tsx). */
 
 :root,
-[data-theme="obsidian-emerald"] {
-  --bg-canvas: #0d1219;
+[data-font="jakarta"] {
+  --font-sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+[data-font="geist"] {
+  --font-sans: "Geist Variable", "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+/* Fallback / neutral dark — Graphite (#0B0D10) */
+:root,
+[data-theme="graphite"] {
+  --bg-canvas: #0b0d10;
+  --bg-sidebar: #0b0d10;
+  --bg-card: #13161c;
+  --bg-card-2: #101318;
+  --bg-input: #090b0e;
+  --bg-hover: #1b2029;
+  --border: #232934;
+  --border-strong: #343d4d;
+  --text: #e6eaf0;
+  --text-muted: #98a2b3;
+  --text-faint: #6c7687;
+  --accent: #cbd5e1;
+  --accent-2: #e2e8f0;
+  --accent-deep: #94a3b8;
+  --accent-text: #0b0d10;
+  --accent-soft: rgba(203, 213, 225, 0.14);
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --ok: #34d399;
+  --info: #93c5fd;
+  --focus: #cbd5e1;
+  --hero-1: #1e2430;
+  --hero-2: #475569;
+  --hero-3: #13161c;
+  --hero-glow: rgba(148, 163, 184, 0.24);
+  --play-grad-a: #e2e8f0;
+  --play-grad-b: #cbd5e1;
+  --play-grad-c: #94a3b8;
+  --play-btn-text: #0b0d10;
+  --card-highlight: rgba(255, 255, 255, 0.06);
+  --scrollbar-thumb: rgba(152, 162, 179, 0.24);
+  --scrollbar-thumb-hover: rgba(203, 213, 225, 0.44);
+  --border-width: 1px;
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color-scheme: dark;
+}
+
+/* Auto -> Intel Arc: Arc Cobalt (#080C14) */
+[data-theme="gpu-intel"] {
+  --bg-canvas: #080c14;
+  --bg-sidebar: #080c14;
+  --bg-card: #101827;
+  --bg-card-2: #0c1320;
+  --bg-input: #070b12;
+  --bg-hover: #172338;
+  --border: #1c2a42;
+  --border-strong: #2b4063;
+  --text: #e6eef8;
+  --text-muted: #94a9c4;
+  --text-faint: #647b99;
+  --accent: #38bdf8;
+  --accent-2: #7dd3fc;
+  --accent-deep: #0071c5;
+  --accent-text: #041926;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --warn: #f59e0b;
+  --danger: #ef4444;
+  --ok: #22c55e;
+  --info: #38bdf8;
+  --focus: #38bdf8;
+  --hero-1: #0b1f3a;
+  --hero-2: #0071c5;
+  --hero-3: #080c14;
+  --hero-glow: rgba(0, 113, 197, 0.38);
+  --play-grad-a: #7dd3fc;
+  --play-grad-b: #38bdf8;
+  --play-grad-c: #0071c5;
+  --play-btn-text: #04131f;
+  --card-highlight: rgba(255, 255, 255, 0.06);
+  --scrollbar-thumb: rgba(148, 169, 196, 0.24);
+  --scrollbar-thumb-hover: rgba(56, 189, 248, 0.46);
+  --border-width: 1px;
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+/* Auto -> NVIDIA GeForce: GeForce Emerald (#0A0E14) */
+[data-theme="gpu-nvidia"] {
+  --bg-canvas: #0a0e14;
   --bg-sidebar: #0a0e14;
   --bg-card: #111824;
-  --bg-card-2: #0f1622;
-  --bg-input: #0a0f16;
-  --bg-hover: #16202f;
+  --bg-card-2: #0e141f;
+  --bg-input: #080c12;
+  --bg-hover: #172130;
   --border: #1e293b;
-  --border-strong: #2b3a4f;
-  --text: #e2e8f0;
+  --border-strong: #2c3d55;
+  --text: #e5edf5;
   --text-muted: #94a3b8;
   --text-faint: #64748b;
   --accent: #22c55e;
   --accent-2: #4ade80;
-  --accent-text: #052e16;
+  --accent-deep: #76b900;
+  --accent-text: #042410;
+  --accent-soft: rgba(34, 197, 94, 0.14);
   --warn: #f59e0b;
   --danger: #ef4444;
   --ok: #22c55e;
   --info: #38bdf8;
   --focus: #4ade80;
-  --hero-1: #fdba74;
-  --hero-2: #f59e0b;
-  --hero-3: #475569;
-  --play-grad-a: #fda4af;
-  --play-grad-b: #fb923c;
-  --play-grad-c: #facc15;
+  --hero-1: #0d2717;
+  --hero-2: #15803d;
+  --hero-3: #0a0e14;
+  --hero-glow: rgba(118, 185, 0, 0.34);
+  --play-grad-a: #4ade80;
+  --play-grad-b: #22c55e;
+  --play-grad-c: #76b900;
+  --play-btn-text: #031c0c;
+  --card-highlight: rgba(255, 255, 255, 0.06);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.24);
+  --scrollbar-thumb-hover: rgba(34, 197, 94, 0.45);
   --border-width: 1px;
-  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
   color-scheme: dark;
 }
 
-[data-theme="graphite"] {
-  --bg-canvas: #14181d;
-  --bg-sidebar: #101317;
-  --bg-card: #1b2129;
-  --bg-card-2: #171d24;
-  --bg-input: #11151a;
-  --bg-hover: #232b35;
-  --border: #2c3542;
-  --border-strong: #3d4a5c;
-  --text: #e5e9ef;
-  --text-muted: #a8b3c2;
-  --text-faint: #7c8a9c;
-  --accent: #34d399;
-  --accent-2: #6ee7b7;
-  --accent-text: #022c22;
-  --warn: #fbbf24;
-  --danger: #f87171;
-  --ok: #34d399;
-  --info: #93c5fd;
-  --focus: #6ee7b7;
-  --hero-1: #a5b4fc;
-  --hero-2: #64748b;
-  --hero-3: #334155;
-  --play-grad-a: #7dd3fc;
-  --play-grad-b: #34d399;
-  --play-grad-c: #a5b4fc;
+/* Auto -> AMD Radeon: Radeon Crimson (#0E0A0C) */
+[data-theme="gpu-amd"] {
+  --bg-canvas: #0e0a0c;
+  --bg-sidebar: #0e0a0c;
+  --bg-card: #191115;
+  --bg-card-2: #140d11;
+  --bg-input: #0b0709;
+  --bg-hover: #251920;
+  --border: #33202a;
+  --border-strong: #4a2d3c;
+  --text: #f3e8ec;
+  --text-muted: #b59aa5;
+  --text-faint: #846a74;
+  --accent: #f43f5e;
+  --accent-2: #fb7185;
+  --accent-deep: #ed1c24;
+  --accent-text: #ffffff;
+  --accent-soft: rgba(244, 63, 94, 0.16);
+  --warn: #f59e0b;
+  --danger: #f43f5e;
+  --ok: #22c55e;
+  --info: #38bdf8;
+  --focus: #fb7185;
+  --hero-1: #3b0d18;
+  --hero-2: #be123c;
+  --hero-3: #0e0a0c;
+  --hero-glow: rgba(237, 28, 36, 0.34);
+  --play-grad-a: #fb7185;
+  --play-grad-b: #f43f5e;
+  --play-grad-c: #ed1c24;
+  --play-btn-text: #ffffff;
+  --card-highlight: rgba(255, 255, 255, 0.06);
+  --scrollbar-thumb: rgba(181, 154, 165, 0.24);
+  --scrollbar-thumb-hover: rgba(244, 63, 94, 0.48);
   --border-width: 1px;
-  --shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   color-scheme: dark;
 }
 
+/* Daylight (#F8FAFC) */
 [data-theme="daylight"] {
-  --bg-canvas: #f1f5f9;
-  --bg-sidebar: #e2e8f0;
+  --bg-canvas: #f8fafc;
+  --bg-sidebar: #f8fafc;
   --bg-card: #ffffff;
-  --bg-card-2: #f8fafc;
+  --bg-card-2: #f1f5f9;
   --bg-input: #ffffff;
   --bg-hover: #e8eef5;
   --border: #cbd5e1;
@@ -76,25 +183,33 @@
   --text: #0f172a;
   --text-muted: #334155;
   --text-faint: #475569;
-  --accent: #15803d;
-  --accent-2: #16a34a;
+  --accent: #0284c7;
+  --accent-2: #0369a1;
+  --accent-deep: #075985;
   --accent-text: #ffffff;
+  --accent-soft: rgba(2, 132, 199, 0.12);
   --warn: #b45309;
   --danger: #b91c1c;
   --ok: #15803d;
   --info: #0369a1;
-  --focus: #15803d;
-  --hero-1: #fed7aa;
-  --hero-2: #f59e0b;
-  --hero-3: #64748b;
-  --play-grad-a: #fb923c;
-  --play-grad-b: #f59e0b;
-  --play-grad-c: #eab308;
+  --focus: #0284c7;
+  --hero-1: #1e293b;
+  --hero-2: #0284c7;
+  --hero-3: #0f172a;
+  --hero-glow: rgba(2, 132, 199, 0.28);
+  --play-grad-a: #38bdf8;
+  --play-grad-b: #0284c7;
+  --play-grad-c: #0369a1;
+  --play-btn-text: #ffffff;
+  --card-highlight: rgba(255, 255, 255, 0.85);
+  --scrollbar-thumb: rgba(71, 85, 105, 0.28);
+  --scrollbar-thumb-hover: rgba(71, 85, 105, 0.48);
   --border-width: 1px;
-  --shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
+  --shadow: 0 10px 28px rgba(15, 23, 42, 0.1);
   color-scheme: light;
 }
 
+/* High-Contrast (#000000) */
 [data-theme="high-contrast"] {
   --bg-canvas: #000000;
   --bg-sidebar: #000000;
@@ -109,52 +224,26 @@
   --text-faint: #d4d4d4;
   --accent: #00ff88;
   --accent-2: #00ff88;
+  --accent-deep: #00e5ff;
   --accent-text: #000000;
+  --accent-soft: rgba(0, 255, 136, 0.22);
   --warn: #ffff00;
   --danger: #ff5252;
   --ok: #00ff88;
   --info: #00e5ff;
   --focus: #ffff00;
-  --hero-1: #ffff00;
-  --hero-2: #00e5ff;
-  --hero-3: #ffffff;
+  --hero-1: #000000;
+  --hero-2: #111111;
+  --hero-3: #000000;
+  --hero-glow: rgba(0, 229, 255, 0.22);
   --play-grad-a: #ffff00;
   --play-grad-b: #ffea00;
   --play-grad-c: #00e5ff;
+  --play-btn-text: #000000;
+  --card-highlight: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.55);
+  --scrollbar-thumb-hover: #ffff00;
   --border-width: 2px;
   --shadow: none;
-  color-scheme: dark;
-}
-
-[data-theme="colorblind"] {
-  /* Okabe-Ito palette: blue #0072B2, orange #E69F00, bluish-green #009E73,
-     vermillion #D55E00. Status always pairs icon + text label. */
-  --bg-canvas: #101820;
-  --bg-sidebar: #0b1118;
-  --bg-card: #16222e;
-  --bg-card-2: #121c26;
-  --bg-input: #0b1118;
-  --bg-hover: #1e2f3f;
-  --border: #2e4a63;
-  --border-strong: #4a7396;
-  --text: #f0f4f8;
-  --text-muted: #c3d2e0;
-  --text-faint: #9db4c8;
-  --accent: #009e73;
-  --accent-2: #56b4e9;
-  --accent-text: #ffffff;
-  --warn: #e69f00;
-  --danger: #d55e00;
-  --ok: #009e73;
-  --info: #0072b2;
-  --focus: #e69f00;
-  --hero-1: #56b4e9;
-  --hero-2: #0072b2;
-  --hero-3: #009e73;
-  --play-grad-a: #e69f00;
-  --play-grad-b: #009e73;
-  --play-grad-c: #0072b2;
-  --border-width: 1px;
-  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   color-scheme: dark;
 }

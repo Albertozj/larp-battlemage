@@ -35,7 +35,45 @@ export function fmtKb(kib: number): string {
   return `${Math.round(kib)} KiB`;
 }
 
+/** Formats a MiB count (e.g. DXGI DedicatedVideoMemory or GlobalMemoryStatusEx) into MiB/GiB. */
+export function fmtMib(mib: number): string {
+  if (!mib || mib <= 0) return "—";
+  return fmtBytes(mib * 1024 * 1024);
+}
+
+const KEY_LABELS: Record<string, string> = {
+  fg_backend: "FG Backend",
+  mfg_unlocker: "MFG Unlocker",
+  invert_y: "Invert Y",
+  wheel_invert: "Invert Scroll Wheel",
+  ds_triggers: "DS Triggers",
+  ds_trigger_strength: "DS Trigger Strength",
+  ds_lightbar: "DS Lightbar",
+  ds_haptics: "DS Haptics",
+  haptics_gain: "Haptics Gain (dB)",
+  advisor: "In-Game Advisor",
+  perf_overlay: "Performance Overlay",
+  panel_shown: "Overlay Panel",
+  panel_corner: "Panel Corner",
+  panel_scale: "Panel Scale",
+  panel_opacity: "Panel Opacity",
+  panel_color: "Panel Color",
+  panel_small_detail: "Compact Detail",
+  display_mode: "Display Mode",
+  stretch: "Stretch to Window",
+  stream_budget: "Stream Budget",
+  card_budget: "Card Budget",
+  graphics_preset: "Graphics Preset",
+  vehicle_auto_center: "Vehicle Auto-Center",
+  controls: "Input Mode",
+  prompts: "Button Prompts",
+  sensitivity: "Mouse Sensitivity",
+  keep_graphics_pipelines: "Keep Graphics Pipelines",
+  pipeline_cache_dir: "Pipeline Cache Dir",
+};
+
 export function humanizeKey(key: string): string {
+  if (KEY_LABELS[key]) return KEY_LABELS[key];
   return key
     .replace(/[_-]+/g, " ")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")

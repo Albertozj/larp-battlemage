@@ -157,6 +157,7 @@ export interface ConfiguredPaths {
 
 export interface UiPrefs {
   theme: string;
+  font: string;
   uiScale: number;
   locale: string;
 }
@@ -220,6 +221,7 @@ export interface BootstrapPayload {
   resolvedPaths: ResolvedPaths;
   schema: SchemaBundle;
   gameStatus: GameStatusPayload;
+  activeEnv: Record<string, string>;
   notice: string | null;
 }
 
@@ -489,6 +491,8 @@ export const ipc = {
   savePaths: (paths: ConfiguredPaths) =>
     invoke<SavePathsResult>("save_paths", { paths }),
   saveUiPrefs: (ui: UiPrefs) => invoke<LauncherState>("save_ui_prefs", { ui }),
+  setWindowChrome: (dark: boolean, captionRgb: [number, number, number] | null) =>
+    invoke<void>("set_window_chrome", { dark, captionRgb }),
   saveLaunchPrefs: (launch: LaunchPrefs) =>
     invoke<LauncherState>("save_launch_prefs", { launch }),
   validatePathInput: (kind: PathValidationKind, path: string) =>

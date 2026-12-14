@@ -9,6 +9,7 @@ mod sdk;
 mod settings_io;
 mod state;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +75,7 @@ struct BootstrapPayload {
     resolved_paths: ResolvedPaths,
     schema: SchemaBundle,
     game_status: GameStatusPayload,
+    active_env: BTreeMap<String, String>,
     notice: Option<String>,
 }
 
@@ -132,6 +134,74 @@ struct CloseRequestedPayload {
     message: String,
 }
 
+fn collect_active_larp_env() -> BTreeMap<String, String> {
+    std::env::vars()
+        .filter(|(k, v)| k.starts_with("LARP_") && !v.trim().is_empty())
+        .collect()
+}
+
+#[cfg(windows)]
+fn apply_dwm_chrome(window: &tauri::WebviewWindow, dark: bool, caption_rgb: Option<[u8; 3]>) {
+    use std::ffi::c_void;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0 as *mut c_void;
+    let use_dark: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const use_dark).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        if let Some([r, g, b]) = caption_rgb {
+            let colorref: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_CAPTION_COLOR,
+                (&raw const colorref).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_dwm_chrome(_window: &tauri::WebviewWindow, _dark: bool, _caption_rgb: Option<[u8; 3]>) {}
+
+fn startup_chrome_for_theme(theme: &str) -> (bool, [u8; 3]) {
+    match theme {
+        "daylight" => (false, [0xF8, 0xFA, 0xFC]),
+        "high-contrast" => (true, [0x00, 0x00, 0x00]),
+        _ => (true, [0x0B, 0x0D, 0x10]),
+    }
+}
+
+#[tauri::command]
+fn set_window_chrome(
+    window: tauri::WebviewWindow,
+    dark: bool,
+    caption_rgb: Option<[u8; 3]>,
+) -> Reply<()> {
+    apply_dwm_chrome(&window, dark, caption_rgb);
+    Ok(())
+}
+
 #[tauri::command]
 async fn bootstrap(app: State<'_, AppState>) -> Reply<BootstrapPayload> {
     let st = app.inner().clone();
@@ -140,12 +210,14 @@ async fn bootstrap(app: State<'_, AppState>) -> Reply<BootstrapPayload> {
         let resolved_paths = resolve_paths(&state_val.paths);
         let schema_bundle = schema::build_schema_bundle()?;
         let game_status = st.runner.status();
+        let active_env = collect_active_larp_env();
         Ok(BootstrapPayload {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             state: state_val,
             resolved_paths,
             schema: schema_bundle,
             game_status,
+            active_env,
             notice: st.startup_notice.clone(),
         })
     })
@@ -190,15 +262,12 @@ async fn save_paths(app: State<'_, AppState>, paths: ConfiguredPaths) -> Reply<S
 }
 
 #[tauri::command]
-async fn save_ui_prefs(app: State<'_, AppState>, ui: UiPrefs) -> Reply<LauncherState> {
+async fn save_ui_prefs(app: State<'_, AppState>, mut ui: UiPrefs) -> Reply<LauncherState> {
     let st = app.inner().clone();
     blocking(move || {
+        ui.normalize();
         let mut guard = st.state.lock().unwrap();
-        guard.ui = UiPrefs {
-            theme: ui.theme,
-            ui_scale: ui.ui_scale.clamp(0.75, 1.5),
-            locale: ui.locale,
-        };
+        guard.ui = ui;
         save_state(&st.data_dir, &guard)?;
         Ok(guard.clone())
     })
@@ -885,6 +954,7 @@ fn main() {
             fs::create_dir_all(&webview_dir)?;
 
             let (loaded_state, startup_notice) = load_state(&data_dir);
+            let startup_theme = loaded_state.ui.theme.clone();
             app.manage(AppState {
                 data_dir,
                 state: Arc::new(Mutex::new(loaded_state)),
@@ -896,9 +966,11 @@ fn main() {
             });
 
             let win_cfg = &app.config().app.windows[0];
-            tauri::WebviewWindowBuilder::from_config(app, win_cfg)?
+            let window = tauri::WebviewWindowBuilder::from_config(app, win_cfg)?
                 .data_directory(webview_dir)
                 .build()?;
+            let (dark, rgb) = startup_chrome_for_theme(&startup_theme);
+            apply_dwm_chrome(&window, dark, Some(rgb));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -924,6 +996,7 @@ fn main() {
             get_state,
             save_paths,
             save_ui_prefs,
+            set_window_chrome,
             save_launch_prefs,
             validate_path_input,
             read_splash,

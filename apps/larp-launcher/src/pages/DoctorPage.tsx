@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type DoctorReport } from "../ipc-contract";
-import { errText, fmtBytes } from "../lib/format";
+import { errText, fmtMib } from "../lib/format";
 import { Card } from "../components/ui";
 
 function severityBadge(sev: string) {
@@ -130,11 +130,11 @@ export default function DoctorPage() {
               label="Vendor / Device"
               value={`${hw.vendor} · 0x${hw.vendorId.toString(16).toUpperCase().padStart(4, "0")} / 0x${hw.deviceId.toString(16).toUpperCase().padStart(4, "0")}`}
             />
-            <Field label="VRAM" value={hw.vramMb ? `${(hw.vramMb / 1024).toFixed(1)} GB` : "—"} />
+            <Field label="VRAM" value={fmtMib(hw.vramMb)} />
             <Field label="Driver" value={hw.driverVersion || "—"} />
             <Field label="Resizable BAR" value={hw.rebarStatus || "—"} />
             <Field label="Power plan" value={report?.powerPlanName ?? "—"} />
-            <Field label="RAM / Commit limit" value={`${fmtBytes(hw.totalRamMb * 1024)} / ${fmtBytes(hw.commitLimitMb * 1024)}`} />
+            <Field label="RAM / Commit limit" value={`${fmtMib(hw.totalRamMb)} / ${fmtMib(hw.commitLimitMb)}`} />
             <Field label="CPU cores" value={String(hw.logicalCores)} />
             <Field label="OS" value={hw.osVersion || "—"} />
           </dl>
@@ -145,7 +145,7 @@ export default function DoctorPage() {
         )}
       </Card>
 
-      <Card title="Doctor Checks" subtitle="Status always shows icon + text label (never color alone).">
+      <Card title="Doctor Checks" subtitle="Automated Windows environment, memory, and driver checks.">
         {report ? (
           <div className="flex flex-col">
             {report.checks.map((c) => (

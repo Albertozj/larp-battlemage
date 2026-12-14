@@ -25,6 +25,7 @@ import {
   type BootstrapPayload,
   type CacheInfo,
   type GameStatusPayload,
+  type GpuVendor,
   type HardwareInfo,
   type LaunchMode,
   type PlayerProfileInfo,
@@ -56,16 +57,20 @@ import DoctorPage from "./pages/DoctorPage";
 import SdkPage from "./pages/SdkPage";
 
 const THEMES = [
-  { id: "obsidian-emerald", label: "Obsidian Emerald" },
+  { id: "auto", label: "Auto (Match GPU)" },
   { id: "graphite", label: "Graphite" },
   { id: "daylight", label: "Daylight" },
-  { id: "high-contrast", label: "High Contrast" },
-  { id: "colorblind", label: "Colorblind (Okabe–Ito)" },
-];
+  { id: "high-contrast", label: "High-Contrast" },
+] as const;
+
+const FONTS = [
+  { id: "jakarta", label: "Jakarta" },
+  { id: "geist", label: "Geist" },
+] as const;
 
 const NAV: { id: PageId; label: string; icon: typeof Play }[] = [
   { id: "play", label: "Play", icon: Play },
-  { id: "graphics", label: "Graphics & Performance", icon: Settings2 },
+  { id: "graphics", label: "Graphics", icon: Settings2 },
   { id: "controls", label: "Controls", icon: Gamepad2 },
   { id: "saves", label: "Saves & History", icon: History },
   { id: "doctor", label: "System Doctor", icon: HeartPulse },
@@ -87,13 +92,56 @@ const CONTROLS_START_KEYS = new Set([
 ]);
 
 function normalizeTheme(theme: string | undefined): string {
-  return THEMES.some((t) => t.id === theme) ? (theme as string) : "obsidian-emerald";
+  const raw = (theme ?? "").trim().toLowerCase();
+  if (raw === "graphite" || raw === "daylight" || raw === "high-contrast" || raw === "auto") {
+    return raw;
+  }
+  if (raw === "colorblind") return "high-contrast";
+  return "auto";
+}
+
+function normalizeFont(font: string | undefined): string {
+  return (font ?? "").trim().toLowerCase() === "geist" ? "geist" : "jakarta";
+}
+
+interface ResolvedThemeMeta {
+  dataTheme: string;
+  gpuName: string | null;
+  dark: boolean;
+  captionRgb: [number, number, number];
+}
+
+function resolveEffectiveTheme(themePref: string, vendor: GpuVendor | undefined): ResolvedThemeMeta {
+  if (themePref === "daylight") {
+    return { dataTheme: "daylight", gpuName: null, dark: false, captionRgb: [0xf8, 0xfa, 0xfc] };
+  }
+  if (themePref === "high-contrast") {
+    return { dataTheme: "high-contrast", gpuName: null, dark: true, captionRgb: [0x00, 0x00, 0x00] };
+  }
+  if (themePref === "graphite") {
+    return { dataTheme: "graphite", gpuName: null, dark: true, captionRgb: [0x0b, 0x0d, 0x10] };
+  }
+  if (vendor === "intel") {
+    return { dataTheme: "gpu-intel", gpuName: "Arc Cobalt", dark: true, captionRgb: [0x08, 0x0c, 0x14] };
+  }
+  if (vendor === "nvidia") {
+    return { dataTheme: "gpu-nvidia", gpuName: "GeForce Emerald", dark: true, captionRgb: [0x0a, 0x0e, 0x14] };
+  }
+  if (vendor === "amd") {
+    return { dataTheme: "gpu-amd", gpuName: "Radeon Crimson", dark: true, captionRgb: [0x0e, 0x0a, 0x0c] };
+  }
+  return {
+    dataTheme: "graphite",
+    gpuName: vendor ? "Graphite" : null,
+    dark: true,
+    captionRgb: [0x0b, 0x0d, 0x10],
+  };
 }
 
 function scaleFractionToPct(v: number | undefined): number {
   if (!v || !Number.isFinite(v)) return 100;
   const pct = v > 10 ? v : v * 100;
-  return Math.min(175, Math.max(80, Math.round(pct)));
+  return Math.min(175, Math.max(75, Math.round(pct)));
 }
 
 async function applyZoom(pct: number) {
@@ -122,7 +170,8 @@ export default function App() {
   const [logs, setLogs] = useState<string[]>([]);
   const [splash, setSplash] = useState<string | null>(null);
   const [logo, setLogo] = useState<string | null>(null);
-  const [theme, setThemeState] = useState("obsidian-emerald");
+  const [theme, setThemeState] = useState("auto");
+  const [font, setFontState] = useState("jakarta");
   const [uiScale, setUiScaleState] = useState(100);
   const [locale, setLocaleState] = useState("auto");
   const [presetModal, setPresetModal] = useState<PresetModalState | null>(null);
@@ -239,12 +288,28 @@ export default function App() {
     setGameStatus(b.gameStatus);
     const th = normalizeTheme(b.state.ui.theme);
     setThemeState(th);
-    document.documentElement.setAttribute("data-theme", th);
+    const fn = normalizeFont(b.state.ui.font);
+    setFontState(fn);
+    document.documentElement.setAttribute("data-font", fn);
     const pct = scaleFractionToPct(b.state.ui.uiScale);
     setUiScaleState(pct);
     void applyZoom(pct);
     setLocaleState(b.state.ui.locale || "auto");
   }, []);
+
+  const resolvedTheme = useMemo(
+    () => resolveEffectiveTheme(theme, hardware?.vendor),
+    [theme, hardware?.vendor]
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme.dataTheme);
+    void ipc.setWindowChrome(resolvedTheme.dark, resolvedTheme.captionRgb).catch(() => {});
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-font", font);
+  }, [font]);
 
   const refreshBootstrap = useCallback(async () => {
     const b = await ipc.bootstrap();
@@ -340,7 +405,8 @@ export default function App() {
   const persistUi = useCallback(
     async (overrides: Partial<UiPrefs>) => {
       const current: UiPrefs = state?.ui ?? {
-        theme: "obsidian-emerald",
+        theme: "auto",
+        font: "jakarta",
         uiScale: 1,
         locale: "auto",
       };
@@ -361,21 +427,30 @@ export default function App() {
     (th: string) => {
       const n = normalizeTheme(th);
       setThemeState(n);
-      document.documentElement.setAttribute("data-theme", n);
       void persistUi({ theme: n });
     },
     [persistUi]
   );
 
+  const setFont = useCallback(
+    (f: string) => {
+      const n = normalizeFont(f);
+      setFontState(n);
+      document.documentElement.setAttribute("data-font", n);
+      void persistUi({ font: n });
+    },
+    [persistUi]
+  );
+
   const setUiScale = useCallback((pct: number) => {
-    const clamped = Math.min(175, Math.max(80, Math.round(pct)));
+    const clamped = Math.min(175, Math.max(75, Math.round(pct)));
     setUiScaleState(clamped);
     void applyZoom(clamped);
   }, []);
 
   const commitUiScale = useCallback(
     (pct: number) => {
-      void persistUi({ uiScale: Math.min(175, Math.max(80, pct)) / 100 });
+      void persistUi({ uiScale: Math.min(175, Math.max(75, pct)) / 100 });
     },
     [persistUi]
   );
@@ -695,12 +770,17 @@ export default function App() {
     splash,
     logo,
     theme,
+    effectiveTheme: resolvedTheme.dataTheme,
     setTheme,
+    font,
+    setFont,
     uiScale,
     setUiScale,
     locale,
     setLocale,
     t,
+    hardware,
+    activeEnv: bootstrap?.activeEnv ?? {},
     disabled,
     patch,
     setSettingValue,
@@ -783,7 +863,7 @@ export default function App() {
       <div className="flex h-full min-h-0" style={{ background: "var(--bg-canvas)", color: "var(--text)" }}>
         {/* Sidebar */}
         <aside
-          className={`flex flex-col flex-none ${sidebarCollapsed ? "w-[64px]" : "w-[232px]"}`}
+          className={`flex flex-col flex-none ${sidebarCollapsed ? "w-[64px]" : "w-[224px]"}`}
           style={{ background: "var(--bg-sidebar)", borderRight: "var(--border-width) solid var(--border)" }}
         >
           <div className="flex items-center gap-2 px-3 py-3" style={{ borderBottom: "var(--border-width) solid var(--border)" }}>
@@ -864,13 +944,19 @@ export default function App() {
                 <span className="l-dot l-dot-ok" />
                 {!sidebarCollapsed && <span className="truncate">Launcher v{appVersion}</span>}
               </li>
-              <li className="flex items-center gap-2">
-                <span className={`l-dot ${hardware ? "l-dot-ok" : "l-dot-warn"}`} />
+              <li className="flex items-start gap-2">
+                <span className={`l-dot mt-1 ${hardware ? "l-dot-ok" : "l-dot-warn"}`} />
                 {!sidebarCollapsed && (
-                  <span className="truncate" title={hardware?.gpuName ?? ""}>
-                    {hardware?.gpuName ?? "GPU —"}
-                    {hardware?.driverVersion ? ` · ${hardware.driverVersion}` : ""}
-                  </span>
+                  <div className="min-w-0 leading-snug">
+                    <div className="truncate font-medium" title={hardware?.gpuName ?? ""}>
+                      {hardware?.gpuName ?? "GPU —"}
+                    </div>
+                    {hardware?.driverVersion && (
+                      <div className="text-[11px] tnum truncate" style={{ color: "var(--text-faint)" }}>
+                        Driver {hardware.driverVersion}
+                      </div>
+                    )}
+                  </div>
                 )}
               </li>
               <li className="flex items-center gap-2">
@@ -885,21 +971,21 @@ export default function App() {
 
         {/* Main column */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
-          {/* Top bar */}
+          {/* Top bar: single non-wrapping row at 1160px */}
           <header
-            className="flex items-center gap-3 px-4 py-2 flex-none flex-wrap"
+            className="flex items-center gap-2 px-3 py-2 flex-none flex-nowrap overflow-x-auto"
             style={{ background: "var(--bg-sidebar)", borderBottom: "var(--border-width) solid var(--border)" }}
           >
-            <div className="relative flex-1 min-w-[220px] max-w-[420px]">
+            <div className="relative flex-1 min-w-[155px] max-w-[300px]">
               <Search
-                size={15}
+                size={14}
                 className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
                 style={{ color: "var(--text-faint)" }}
               />
               <input
                 ref={searchRef}
-                className="l-input w-full !pl-8"
-                placeholder="Search settings…  (Ctrl+K)"
+                className="l-input w-full !pl-8 !py-1 !min-h-[30px] text-xs"
+                placeholder="Search… (Ctrl+K)"
                 value={searchQuery}
                 aria-label="Search all settings"
                 onChange={(e) => {
@@ -941,27 +1027,47 @@ export default function App() {
               )}
             </div>
 
-            <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
-              Theme
+            <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+              <span className="hidden xl:inline">Theme</span>
               <select
-                className="l-select"
+                className="l-select !py-1 !min-h-[30px] text-xs w-[156px]"
                 value={theme}
                 aria-label="Theme"
+                title={theme === "auto" && resolvedTheme.gpuName ? `Theme: Auto (${resolvedTheme.gpuName})` : "Theme"}
                 onChange={(e) => setTheme(e.target.value)}
               >
                 {THEMES.map((th) => (
                   <option key={th.id} value={th.id}>
-                    {th.label}
+                    {th.id === "auto"
+                      ? resolvedTheme.gpuName
+                        ? `Auto (${resolvedTheme.gpuName})`
+                        : th.label
+                      : th.label}
                   </option>
                 ))}
               </select>
             </label>
 
-            <label className="flex items-center gap-2 text-xs" style={{ color: "var(--text-muted)" }}>
-              UI Scale
+            <div className="l-seg flex-none" role="group" aria-label="Font family" title="Interface typography">
+              {FONTS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  className={`l-seg-btn !px-2 !py-0.5 !min-h-[24px] text-[11px] ${font === f.id ? "l-seg-btn-active" : ""}`}
+                  aria-pressed={font === f.id}
+                  onClick={() => setFont(f.id)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+              <span>Scale</span>
               <input
                 type="range"
-                min={80}
+                className="w-[74px]"
+                min={75}
                 max={175}
                 step={5}
                 value={uiScale}
@@ -970,15 +1076,16 @@ export default function App() {
                 onPointerUp={(e) => commitUiScale(Number((e.target as HTMLInputElement).value))}
                 onBlur={(e) => commitUiScale(Number(e.target.value))}
               />
-              <span className="tnum font-bold w-12" style={{ color: "var(--text)" }}>{uiScale}%</span>
+              <span className="tnum font-bold w-10 text-right" style={{ color: "var(--text)" }}>{uiScale}%</span>
             </label>
 
-            <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
-              Language
+            <label className="flex items-center gap-1.5 text-xs flex-none whitespace-nowrap" style={{ color: "var(--text-muted)" }}>
+              <span className="hidden xl:inline">Lang</span>
               <select
-                className="l-select max-w-[170px]"
+                className="l-select !py-1 !min-h-[30px] text-xs w-[116px]"
                 value={locale}
                 aria-label="Language"
+                title="Language"
                 onChange={(e) => setLocale(e.target.value)}
               >
                 <option value="auto">Auto</option>
@@ -1069,7 +1176,7 @@ export default function App() {
         <Modal title={`Apply preset: ${presetModal.id}`} onClose={closePreset} wide>
           <p className="text-sm mb-3" style={{ color: "var(--text-muted)" }}>
             Every change below will be written on confirm. <span className="tnum">When</span> = Now (live),
-            Reset (needs reset/reload), Start (next launch). Nothing is applied until you confirm.
+            Re-init (re-initializes renderer), Start (next launch). Nothing is applied until you confirm.
           </p>
           {presetModal.rows.length === 0 ? (
             <p className="text-sm">This preset makes no changes from your current settings.</p>
@@ -1104,7 +1211,7 @@ export default function App() {
                                 : "l-pill-start"
                           }`}
                         >
-                          {r.when}
+                          {r.when === "now" ? "Now" : r.when === "reset" ? "Re-init" : "Start"}
                         </span>
                       </td>
                     </tr>

@@ -1,31 +1,48 @@
 import { useEffect } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, Copy, ExternalLink, FolderOpen, RefreshCw, Upload, XCircle } from "lucide-react";
+import { CheckCircle2, Copy, ExternalLink, FolderOpen, Info, RefreshCw, Upload, XCircle } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type OpenFolderKind, type SdkScanResult, type SdkVendor } from "../ipc-contract";
 import { errText, fmtBytes } from "../lib/format";
 import { Card } from "../components/ui";
 
-const VENDORS: { id: SdkVendor; title: string; subtitle: string; ready: (s: SdkScanResult) => string }[] = [
+type BadgeTone = "ok" | "warn" | "neutral";
+
+const VENDORS: {
+  id: SdkVendor;
+  title: string;
+  subtitle: string;
+  readyText: (s: SdkScanResult) => string;
+  tone: (s: SdkScanResult) => BadgeTone;
+}[] = [
   {
     id: "intelXess",
     title: "Intel XeSS SR + XeSS-FG + XeLL",
     subtitle: "Intel Arc upscaling, frame generation and low-latency DLLs.",
-    ready: (s) => `SR ${s.xessSrReady ? "ready" : "missing"} · FG ${s.xessFgReady ? "ready" : "missing"}`,
+    readyText: (s) => `SR ${s.xessSrReady ? "ready" : "missing"} · FG ${s.xessFgReady ? "ready" : "missing"}`,
+    tone: (s) => (s.xessSrReady && s.xessFgReady ? "ok" : s.xessSrReady || s.xessFgReady ? "warn" : "neutral"),
   },
   {
     id: "nvidiaDlss",
     title: "NVIDIA DLSS / Streamline",
     subtitle: "DLSS super resolution and frame generation (Streamline).",
-    ready: (s) => `SR ${s.dlssSrReady ? "ready" : "missing"} · FG ${s.dlssFgReady ? "ready" : "missing"}`,
+    readyText: (s) => `SR ${s.dlssSrReady ? "ready" : "missing"} · FG ${s.dlssFgReady ? "ready" : "missing"}`,
+    tone: (s) => (s.dlssSrReady && s.dlssFgReady ? "ok" : s.dlssSrReady || s.dlssFgReady ? "warn" : "neutral"),
   },
   {
     id: "amdFsr",
     title: "AMD FSR",
     subtitle: "FidelityFX Super Resolution proxy DLLs.",
-    ready: (s) => `FSR ${s.fsrReady ? "ready" : "missing"}`,
+    readyText: (s) => `FSR ${s.fsrReady ? "ready" : "missing"}`,
+    tone: (s) => (s.fsrReady ? "ok" : "neutral"),
   },
 ];
+
+function toneStyle(tone: BadgeTone): { color: string; borderColor: string } {
+  if (tone === "ok") return { color: "var(--ok)", borderColor: "var(--ok)" };
+  if (tone === "warn") return { color: "var(--warn)", borderColor: "var(--warn)" };
+  return { color: "var(--text-muted)", borderColor: "var(--border-strong)" };
+}
 
 const FOLDERS: { kind: OpenFolderKind; label: string }[] = [
   { kind: "cache", label: "Cache" },
@@ -91,6 +108,11 @@ export default function SdkPage() {
     }
   };
 
+  const allDlls = ctx.sdkScan?.dlls ?? [];
+  const hasModularFsr =
+    allDlls.some((d) => d.name === "amd_fidelityfx_loader_dx12.dll" && d.found) &&
+    allDlls.some((d) => d.name === "amd_fidelityfx_upscaler_dx12.dll" && d.found);
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -106,7 +128,8 @@ export default function SdkPage() {
       </div>
 
       {VENDORS.map((v) => {
-        const dlls = (ctx.sdkScan?.dlls ?? []).filter((d) => d.vendor === v.id);
+        const dlls = allDlls.filter((d) => d.vendor === v.id);
+        const badgeTone = ctx.sdkScan ? v.tone(ctx.sdkScan) : "neutral";
         return (
           <Card
             key={v.id}
@@ -115,7 +138,9 @@ export default function SdkPage() {
             right={
               <>
                 {ctx.sdkScan && (
-                  <span className="l-badge" style={{ color: "var(--accent-2)" }}>{v.ready(ctx.sdkScan)}</span>
+                  <span className="l-badge" style={toneStyle(badgeTone)}>
+                    {v.readyText(ctx.sdkScan)}
+                  </span>
                 )}
                 <button type="button" className="l-btn" onClick={() => void importFolder(v.id)}>
                   <Upload size={14} /> Import from folder…
@@ -133,43 +158,72 @@ export default function SdkPage() {
                 No DLLs registered for this vendor yet.
               </p>
             ) : (
-              <ul className="flex flex-col divide-y">
-                {dlls.map((d) => (
-                  <li key={d.name} className="py-2.5 flex items-start justify-between gap-3 flex-wrap">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        {d.found ? (
-                          <CheckCircle2 size={15} style={{ color: "var(--ok)" }} />
-                        ) : (
-                          <XCircle size={15} style={{ color: "var(--danger)" }} />
-                        )}
-                        <span className="font-semibold text-[13px] tnum">{d.name}</span>
-                        <span className="l-badge" style={{ color: d.found ? "var(--ok)" : "var(--danger)" }}>
-                          {d.found ? "Found" : "Missing"}
-                        </span>
-                        {d.fileVersion && <span className="l-badge tnum">v{d.fileVersion}</span>}
-                        {d.productName && (
-                          <span className="text-xs" style={{ color: "var(--text-muted)" }}>{d.productName}</span>
+              <ul className="flex flex-col">
+                {dlls.map((d) => {
+                  const isLegacyFsrOptional =
+                    d.name === "amd_fidelityfx_dx12.dll" && hasModularFsr;
+                  return (
+                    <li
+                      key={d.name}
+                      className="py-2.5 border-b last:border-b-0 flex items-start justify-between gap-3 flex-wrap"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {d.found ? (
+                            <CheckCircle2 size={15} style={{ color: "var(--ok)" }} />
+                          ) : isLegacyFsrOptional ? (
+                            <Info size={15} style={{ color: "var(--text-muted)" }} />
+                          ) : (
+                            <XCircle size={15} style={{ color: "var(--text-faint)" }} />
+                          )}
+                          <span className="font-semibold text-[13px] tnum">
+                            {d.name}
+                            {isLegacyFsrOptional && (
+                              <span className="font-normal ml-1.5" style={{ color: "var(--text-faint)" }}>
+                                (legacy/optional)
+                              </span>
+                            )}
+                          </span>
+                          <span
+                            className="l-badge"
+                            style={
+                              d.found
+                                ? { color: "var(--ok)", borderColor: "var(--ok)" }
+                                : isLegacyFsrOptional
+                                  ? { color: "var(--text-muted)", borderColor: "var(--border-strong)" }
+                                  : { color: "var(--text-muted)", borderColor: "var(--border-strong)" }
+                            }
+                          >
+                            {d.found ? "Found" : isLegacyFsrOptional ? "Optional" : "Missing"}
+                          </span>
+                          {d.fileVersion && <span className="l-badge tnum">v{d.fileVersion}</span>}
+                          {d.productName && (
+                            <span className="text-xs" style={{ color: "var(--text-muted)" }}>{d.productName}</span>
+                          )}
+                        </div>
+                        <div className="text-xs mt-1 break-all tnum" style={{ color: "var(--text-muted)" }}>
+                          {d.path ??
+                            (isLegacyFsrOptional
+                              ? "Not needed — modular FidelityFX loader & upscaler are active"
+                              : "Not installed")}
+                          {d.sizeBytes != null ? ` · ${fmtBytes(d.sizeBytes)}` : ""}
+                        </div>
+                        {d.sha256 && (
+                          <button
+                            type="button"
+                            className="text-xs tnum mt-1 flex items-center gap-1 hover:underline"
+                            style={{ color: "var(--text-muted)" }}
+                            title="Copy full SHA-256"
+                            onClick={() => void copySha(d.sha256!)}
+                          >
+                            SHA-256 {d.sha256.slice(0, 16)}… <Copy size={11} />
+                          </button>
                         )}
                       </div>
-                      <div className="text-xs mt-1 break-all" style={{ color: "var(--text-muted)" }}>
-                        {d.path ?? "Not installed"}
-                        {d.sizeBytes != null ? ` · ${fmtBytes(d.sizeBytes)}` : ""}
-                      </div>
-                      {d.sha256 && (
-                        <button
-                          type="button"
-                          className="text-xs tnum mt-1 flex items-center gap-1 hover:underline"
-                          style={{ color: "var(--text-muted)" }}
-                          title="Copy full SHA-256"
-                          onClick={() => void copySha(d.sha256!)}
-                        >
-                          SHA-256 {d.sha256.slice(0, 16)}… <Copy size={11} />
-                        </button>
-                      )}
-                    </div>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </Card>
@@ -195,7 +249,7 @@ export default function SdkPage() {
             <div className="font-bold tnum text-lg mt-0.5">
               {ctx.cacheInfo?.pipelineCache ? fmtBytes(ctx.cacheInfo.pipelineCache.totalBytes) : "—"}
             </div>
-            <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+            <div className="text-xs tnum" style={{ color: "var(--text-muted)" }}>
               {ctx.cacheInfo?.pipelineCache ? `${ctx.cacheInfo.pipelineCache.fileCount} files` : ""}
             </div>
           </div>
