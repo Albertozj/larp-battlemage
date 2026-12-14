@@ -126,9 +126,9 @@ pub use sampler::StaticSampler;
 pub use lower::{
     INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
     INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on, set_host_amd, set_host_intel,
-    set_host_max_wave, set_host_nvidia, table_atomics,
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_amd_windows,
+    host_float_bits, host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on, set_host_amd,
+    set_host_intel, set_host_max_wave, set_host_nvidia, table_atomics,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

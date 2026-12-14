@@ -487,7 +487,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`), `LARP_NO_LIVE_QUADS` as it resolves on this host
 /// (`no_live_quads_key`), the forms for an Intel card under Windows where any is on
-/// (`intel_forms`) and the clean-up passes (`shader_opt`). This
+/// (`intel_forms`), whether the host is AMD under native Windows (`host_amd_windows`),
+/// and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
 /// file are in the executable's hash
@@ -498,12 +499,18 @@ fn translation_settings() -> [u8; 32] {
         larp_shader::emit::host_float_bits(),
         larp_shader::emit::no_live_quads_key().as_deref(),
         larp_shader::emit::intel_forms(),
+        larp_shader::emit::host_amd_windows(),
     )
 }
 
 /// [`translation_settings`], with the host's float bits, resolved `LARP_NO_LIVE_QUADS`
-/// key, and `intel_forms` given so tests can prove they change the identity.
-fn translation_settings_for(float_bits: u32, no_live_quads: Option<&str>, intel_forms: u32) -> [u8; 32] {
+/// key, `intel_forms`, and `host_amd_windows` given so tests can prove they change the identity.
+fn translation_settings_for(
+    float_bits: u32,
+    no_live_quads: Option<&str>,
+    intel_forms: u32,
+    host_amd_windows: bool,
+) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -529,6 +536,11 @@ fn translation_settings_for(float_bits: u32, no_live_quads: Option<&str>, intel_
         hash.update(b"INTEL_FORMS=");
         hash.update(&intel_forms.to_le_bytes());
         hash.update(&[0]);
+    }
+    // Windows-AMD-only translation gate, matching `shader_cache::build_for`:
+    // nothing when false so NVIDIA, Intel, and Wine/Proton identities stay identical.
+    if host_amd_windows {
+        hash.update(b"HOST_AMD_WINDOWS=1\0");
     }
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -645,9 +657,18 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0, None, 0), translation_settings_for(1, None, 0));
-        assert_ne!(translation_settings_for(1, None, 0), translation_settings_for(0b111, None, 0));
-        assert_eq!(translation_settings_for(0b101, None, 0), translation_settings_for(0b101, None, 0));
+        assert_ne!(
+            translation_settings_for(0, None, 0, false),
+            translation_settings_for(1, None, 0, false)
+        );
+        assert_ne!(
+            translation_settings_for(1, None, 0, false),
+            translation_settings_for(0b111, None, 0, false)
+        );
+        assert_eq!(
+            translation_settings_for(0b101, None, 0, false),
+            translation_settings_for(0b101, None, 0, false)
+        );
     }
 
     #[test]
@@ -655,13 +676,13 @@ mod tests {
         // `shader_cache::build` hashes `no_live_quads_key()` the same way;
         // changing between off (`None`), `depth_only`, and `all` must change
         // the manifest identity so stale blobs are not reused.
-        let off = translation_settings_for(0, None, 0);
-        let depth = translation_settings_for(0, Some("depth_only"), 0);
-        let all = translation_settings_for(0, Some("all"), 0);
+        let off = translation_settings_for(0, None, 0, false);
+        let depth = translation_settings_for(0, Some("depth_only"), 0, false);
+        let all = translation_settings_for(0, Some("all"), 0, false);
         assert_ne!(off, depth);
         assert_ne!(depth, all);
         assert_ne!(off, all);
-        assert_eq!(depth, translation_settings_for(0, Some("depth_only"), 0));
+        assert_eq!(depth, translation_settings_for(0, Some("depth_only"), 0, false));
     }
 
     #[test]
@@ -670,17 +691,17 @@ mod tests {
             INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
             INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
         };
-        let zero = translation_settings_for(0, None, 0);
-        assert_eq!(zero, translation_settings_for(0, None, 0));
-        let only_f16 = translation_settings_for(0, None, INTEL_EXACT_F16);
+        let zero = translation_settings_for(0, None, 0, false);
+        assert_eq!(zero, translation_settings_for(0, None, 0, false));
+        let only_f16 = translation_settings_for(0, None, INTEL_EXACT_F16, false);
         assert_ne!(zero, only_f16, "setting bit 32 must change manifest translation identity");
-        let only_perm = translation_settings_for(0, None, INTEL_PERM_UBFE);
+        let only_perm = translation_settings_for(0, None, INTEL_PERM_UBFE, false);
         assert_ne!(zero, only_perm, "setting bit 64 must change manifest translation identity");
         assert_ne!(
             only_f16, only_perm,
             "bit 32 and bit 64 must produce distinct manifest translation identities"
         );
-        let only_ballot = translation_settings_for(0, None, INTEL_WAVE64_BALLOT_CACHE);
+        let only_ballot = translation_settings_for(0, None, INTEL_WAVE64_BALLOT_CACHE, false);
         assert_ne!(zero, only_ballot, "setting bit 128 must change manifest translation identity");
         assert_ne!(
             only_f16, only_ballot,
@@ -696,11 +717,16 @@ mod tests {
             | INTEL_LDS_WAVE_FENCE
             | INTEL_RAY_ORDERED
             | INTEL_LDS_WAVE_FENCE_COALESCED;
-        let base_id = translation_settings_for(0, None, base);
-        let base_with_f16 = translation_settings_for(0, None, base | INTEL_EXACT_F16);
-        let base_with_f16_and_perm = translation_settings_for(0, None, base | INTEL_EXACT_F16 | INTEL_PERM_UBFE);
-        let base_with_all =
-            translation_settings_for(0, None, base | INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE);
+        let base_id = translation_settings_for(0, None, base, false);
+        let base_with_f16 = translation_settings_for(0, None, base | INTEL_EXACT_F16, false);
+        let base_with_f16_and_perm =
+            translation_settings_for(0, None, base | INTEL_EXACT_F16 | INTEL_PERM_UBFE, false);
+        let base_with_all = translation_settings_for(
+            0,
+            None,
+            base | INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE,
+            false,
+        );
         assert_ne!(zero, base_id);
         assert_ne!(base_id, base_with_f16, "toggling bit 32 must change manifest translation identity");
         assert_ne!(
@@ -710,6 +736,22 @@ mod tests {
         assert_ne!(
             base_with_f16_and_perm, base_with_all,
             "toggling bit 128 must change manifest translation identity"
+        );
+    }
+
+    #[test]
+    fn host_amd_windows_changes_the_translation_identity() {
+        let non_amd_win = translation_settings_for(0, None, 0, false);
+        assert_eq!(non_amd_win, translation_settings_for(0, None, 0, false));
+        let amd_win = translation_settings_for(0, None, 0, true);
+        assert_ne!(
+            non_amd_win, amd_win,
+            "host_amd_windows=true must change manifest translation identity"
+        );
+        assert_ne!(
+            translation_settings_for(0, Some("all"), 0, false),
+            translation_settings_for(0, Some("all"), 0, true),
+            "host_amd_windows=true must change manifest translation identity even when no_live_quads=all"
         );
     }
 

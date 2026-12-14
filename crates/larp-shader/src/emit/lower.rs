@@ -2450,6 +2450,28 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_amd_windows`] as given, whatever
+    /// [`set_host_amd`] and `on_wine` say.
+    pub(super) static TEST_HOST_AMD_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is AMD under native Windows (`host_is_amd() && !on_wine()`).
+/// False on NVIDIA, Intel, and under Wine/Proton (including AMD on RADV/vkd3d-proton).
+pub fn host_amd_windows() -> bool {
+    #[cfg(test)]
+    if let Some(amd_win) = TEST_HOST_AMD_WINDOWS.get() {
+        return amd_win;
+    }
+    host_amd_windows_for(host_is_amd(), super::on_wine())
+}
+
+/// Pure predicate for [`host_amd_windows`]: `true` only on native Windows AMD.
+fn host_amd_windows_for(amd: bool, wine: bool) -> bool {
+    amd && !wine
+}
+
 static HOST_IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`), for the one
@@ -10494,6 +10516,7 @@ impl<'a> Lower<'a> {
         let whole = self.whole_blocks();
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
+            && !host_amd_windows()
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && whole.is_some();
@@ -18988,5 +19011,185 @@ mod exact_f16_tests {
             }
         }
         assert_eq!(checked, 3 << 20);
+    }
+}
+
+#[cfg(test)]
+mod amd_windows_tests {
+    use super::{TEST_HOST_AMD_WINDOWS, TEST_HOST_WAVE32, host_amd_windows, host_amd_windows_for};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const VCC_LO: u32 = 106;
+    const EXEC_LO: u32 = 126;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    const fn v_cmp_eq_v0(k: u32) -> u32 {
+        0x7C00_0000 | 0xC2 << 17 | (128 + k)
+    }
+
+    const fn s_and_saveexec_vcc(sdst: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | 0x3C << 8 | VCC_LO
+    }
+
+    const fn s_or_exec(s: u32) -> u32 {
+        0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+    }
+
+    const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC_LO
+    }
+
+    const fn s_or_exec64(s: u32) -> u32 {
+        0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+    }
+
+    const fn s_cbranch_execz(skip: u32) -> u32 {
+        0xBF80_0000 | 8 << 16 | skip
+    }
+
+    fn emit_per_lane_skip(
+        wave64: bool,
+        threads: u32,
+        host_wave32: bool,
+        amd_windows: bool,
+    ) -> (Vec<(bool, bool)>, usize, Vec<u8>) {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(v_cmp_eq_v0(0));
+        words.push(if wave64 { s_and_saveexec_vcc64(20) } else { s_and_saveexec_vcc(20) });
+        words.push(s_cbranch_execz(2));
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(if wave64 { s_or_exec64(20) } else { s_or_exec(20) });
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [threads, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        super::super::WIDENED.set(0);
+        let prev_wave = TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let prev_amd_win = TEST_HOST_AMD_WINDOWS.replace(Some(amd_windows));
+        let shader = super::super::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+        TEST_HOST_AMD_WINDOWS.set(prev_amd_win);
+        TEST_HOST_WAVE32.set(prev_wave);
+
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        (handles, super::super::WIDENED.get(), shader.dxil)
+    }
+
+    #[test]
+    fn host_amd_windows_matrix() {
+        assert!(host_amd_windows_for(true, false), "Windows AMD must be true");
+        assert!(!host_amd_windows_for(true, true), "AMD under Wine/Proton must be false");
+        assert!(!host_amd_windows_for(false, false), "NVIDIA/Intel on Windows must be false");
+        assert!(!host_amd_windows_for(false, true), "NVIDIA/Intel under Wine must be false");
+
+        let prev = TEST_HOST_AMD_WINDOWS.replace(Some(true));
+        assert!(host_amd_windows());
+        TEST_HOST_AMD_WINDOWS.set(Some(false));
+        assert!(!host_amd_windows());
+        TEST_HOST_AMD_WINDOWS.set(prev);
+    }
+
+    #[test]
+    fn split_join_stays_per_lane_on_windows_amd_and_widens_elsewhere() {
+        // Wave32 one-wave CS on wave32 or wave64 hosts:
+        // Windows AMD keeps joins per-lane (non-uniform, no widening);
+        // NVIDIA / Intel / Linux-Wine (including AMD RADV) widen as before.
+        for host_wave32 in [false, true] {
+            let (amd_handles, amd_widened, amd_dxil) = emit_per_lane_skip(false, 32, host_wave32, true);
+            assert_eq!(amd_widened, 0, "Windows AMD must not widen split_join (host_wave32={host_wave32})");
+            assert!(
+                amd_handles.iter().all(|&(_, nonuniform)| nonuniform),
+                "Windows AMD must keep non-uniform handles: {amd_handles:?}"
+            );
+
+            let (other_handles, other_widened, other_dxil) = emit_per_lane_skip(false, 32, host_wave32, false);
+            assert_eq!(
+                other_widened, 1,
+                "NVIDIA/Intel/Wine must still widen split_join (host_wave32={host_wave32})"
+            );
+            assert!(
+                other_handles.iter().all(|&(_, nonuniform)| !nonuniform),
+                "NVIDIA/Intel/Wine must produce uniform handles after widening: {other_handles:?}"
+            );
+            assert_ne!(amd_dxil, other_dxil);
+        }
+
+        // Wave64 one-wave CS on a wave64 host (e.g. RDNA wave64):
+        // Windows AMD keeps joins per-lane; Wine/RADV/other wave64 hosts widen as before.
+        let (amd64_handles, amd64_widened, amd64_dxil) = emit_per_lane_skip(true, 64, false, true);
+        assert_eq!(amd64_widened, 0, "Windows AMD wave64 must not widen split_join");
+        assert!(
+            amd64_handles.iter().all(|&(_, nonuniform)| nonuniform),
+            "Windows AMD wave64 must keep non-uniform handles: {amd64_handles:?}"
+        );
+
+        let (other64_handles, other64_widened, other64_dxil) = emit_per_lane_skip(true, 64, false, false);
+        assert_eq!(other64_widened, 1, "Non-Windows-AMD wave64 host must still widen split_join");
+        assert!(
+            other64_handles.iter().all(|&(_, nonuniform)| !nonuniform),
+            "Non-Windows-AMD wave64 host must produce uniform handles: {other64_handles:?}"
+        );
+        assert_ne!(amd64_dxil, other64_dxil);
     }
 }

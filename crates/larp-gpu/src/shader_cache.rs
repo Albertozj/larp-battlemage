@@ -49,10 +49,15 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| build_for(larp_shader::emit::intel_forms()))
+    BUILD.get_or_init(|| {
+        build_for(
+            larp_shader::emit::intel_forms(),
+            larp_shader::emit::host_amd_windows(),
+        )
+    })
 }
 
-fn build_for(intel_forms: u32) -> [u8; 32] {
+fn build_for(intel_forms: u32, host_amd_windows: bool) -> [u8; 32] {
     let limit = larp_shader::emit::loop_limit();
     if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
         tracing::info!(
@@ -117,6 +122,12 @@ fn build_for(intel_forms: u32) -> [u8; 32] {
         hash.update(b"INTEL_FORMS=");
         hash.update(&intel_forms.to_le_bytes());
         hash.update(&[0]);
+    }
+    // Windows-AMD-only translation gate (e.g. `Lower::split_join` keeping
+    // descriptor joins per-lane on `amdxc64`): omit completely when false so
+    // NVIDIA, Intel, and Wine/Proton cache keys stay byte-identical.
+    if host_amd_windows {
+        hash.update(b"HOST_AMD_WINDOWS=1\0");
     }
     // And which clean-up passes ran over the translated code.
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
@@ -576,18 +587,18 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
         INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
         INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
     };
-    let zero_a = build_for(0);
-    let zero_b = build_for(0);
+    let zero_a = build_for(0, false);
+    let zero_b = build_for(0, false);
     assert_eq!(zero_a, zero_b);
 
-    let only_f16 = build_for(INTEL_EXACT_F16);
+    let only_f16 = build_for(INTEL_EXACT_F16, false);
     assert_ne!(zero_a, only_f16, "setting bit 32 must change shader_cache build key");
 
-    let only_perm = build_for(INTEL_PERM_UBFE);
+    let only_perm = build_for(INTEL_PERM_UBFE, false);
     assert_ne!(zero_a, only_perm, "setting bit 64 must change shader_cache build key");
     assert_ne!(only_f16, only_perm, "bit 32 and bit 64 must produce distinct shader_cache build keys");
 
-    let only_ballot = build_for(INTEL_WAVE64_BALLOT_CACHE);
+    let only_ballot = build_for(INTEL_WAVE64_BALLOT_CACHE, false);
     assert_ne!(zero_a, only_ballot, "setting bit 128 must change shader_cache build key");
     assert_ne!(only_f16, only_ballot, "bit 32 and bit 128 must produce distinct shader_cache build keys");
     assert_ne!(only_perm, only_ballot, "bit 64 and bit 128 must produce distinct shader_cache build keys");
@@ -597,10 +608,10 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
         | INTEL_LDS_WAVE_FENCE
         | INTEL_RAY_ORDERED
         | INTEL_LDS_WAVE_FENCE_COALESCED;
-    let base_key = build_for(base);
-    let base_with_f16 = build_for(base | INTEL_EXACT_F16);
-    let base_with_f16_and_perm = build_for(base | INTEL_EXACT_F16 | INTEL_PERM_UBFE);
-    let base_with_all = build_for(base | INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE);
+    let base_key = build_for(base, false);
+    let base_with_f16 = build_for(base | INTEL_EXACT_F16, false);
+    let base_with_f16_and_perm = build_for(base | INTEL_EXACT_F16 | INTEL_PERM_UBFE, false);
+    let base_with_all = build_for(base | INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE, false);
     assert_ne!(zero_a, base_key);
     assert_ne!(base_key, base_with_f16, "toggling bit 32 on Intel forms must change shader_cache build key");
     assert_ne!(
@@ -610,5 +621,28 @@ fn intel_forms_exact_f16_toggles_build_key_while_zero_stays_unchanged() {
     assert_ne!(
         base_with_f16_and_perm, base_with_all,
         "toggling bit 128 on Intel forms must change shader_cache build key"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn host_amd_windows_toggles_build_key_while_false_stays_unchanged() {
+    use larp_shader::emit::INTEL_EXACT_F16;
+    let non_amd_win_a = build_for(0, false);
+    let non_amd_win_b = build_for(0, false);
+    assert_eq!(non_amd_win_a, non_amd_win_b);
+
+    let amd_win = build_for(0, true);
+    assert_ne!(
+        non_amd_win_a, amd_win,
+        "host_amd_windows=true must change shader_cache build key"
+    );
+
+    let intel_key = build_for(INTEL_EXACT_F16, false);
+    assert_ne!(amd_win, intel_key, "Windows AMD key must stay distinct from Intel forms key");
+    assert_ne!(
+        intel_key,
+        build_for(INTEL_EXACT_F16, true),
+        "toggling host_amd_windows must change shader_cache build key"
     );
 }
