@@ -3408,4 +3408,337 @@ mod gpu {
             PERM_UBFE_CASES.len(),
         );
     }
+
+    fn build_keep_old_cs(body: &[u32], forms: u32) -> HostShader {
+        let _g = IntelFormsGuard::set(Some(forms));
+        build_cs_with(body, false, [1, 1, 1], false, false)
+    }
+
+    /// Build the 4 WD-6 `INTEL_KEEP_OLD` test bodies:
+    /// 1. Dead old-lane VGPR selects (both integer `write_placed` and float `write_f`): elidable.
+    /// 2. Live old-lane VGPR read after `exec` restore: must NOT be elided.
+    /// 3. Loop back-edge VGPR carry: must NOT be elided.
+    /// 4. Cross-lane `v_readfirstlane_b32`: must NOT be elided.
+    fn keep_old_test_bodies() -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+        let vop1 = |op: u32, vdst: u8, src0: u16| -> u32 {
+            0x7E00_0000 | (u32::from(vdst) << 17) | (op << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let sop1 = |op: u32, sdst: u8, ssrc0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0)
+        };
+        let sop2 = |op: u32, sdst: u8, ssrc0: u8, ssrc1: u8| -> u32 {
+            0x8000_0000 | (op << 23) | (u32::from(sdst) << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0)
+        };
+        let sopc = |op: u32, ssrc0: u8, ssrc1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0)
+        };
+        let sopp = |op: u32, imm: i16| -> u32 { 0xBF80_0000 | (op << 16) | u32::from(imm as u16) };
+        let vgpr = |n: u8| -> u16 { 256 + u16::from(n) };
+        let sgpr = |n: u8| -> u16 { u16::from(n) };
+
+        // 1. Dead old-lane VGPR selects (int + float):
+        //    Inputs: v1 = s0 (guard flag: nonzero -> active), v2 = s1 (base int), v3 = s2 (f32 bits A), v4 = s3 (f32 bits B).
+        //    v5 (temp int) and v6 (temp f32) are initialized before the guard, overwritten under guard,
+        //    consumed ONLY under the same guard to write v0 (live output initialized to v2), then v5/v6
+        //    are overwritten unguarded.
+        //    Active (s0 != 0): v5 = v2 + 7; v6 = f32(s2) + f32(s3); v0 = v5 ^ bits(v6).
+        //    Inactive (s0 == 0): v0 stays v2.
+        let dead_body = vec![
+            vop1(0x01, 0, vgpr(2)),       // v_mov_b32 v0, v2 (live output fallback)
+            vop1(0x01, 5, 128 + 33),      // v_mov_b32 v5, 33 (dead old int)
+            vop1(0x01, 6, 128 + 44),      // v_mov_b32 v6, 44 (dead old float bits)
+            vopc(0xC5, 1, 128),           // v_cmp_ne_u32 vcc_lo, 0, v1 (guard: s0 != 0)
+            sop1(0x3C, 20, 106),          // s_and_saveexec_b32 s20, vcc_lo
+            vop2(0x25, 5, 2, 128 + 7),    // guarded int write_placed: v5 = v2 + 7 (elidable!)
+            vop2(0x03, 6, 4, vgpr(3)),    // guarded float write_f: v6 = f32(v3) + f32(v4) (elidable!)
+            vop2(0x1D, 0, 6, vgpr(5)),    // guarded live write: v0 = v5 ^ v6 (NOT elidable!)
+            sop1(0x03, 126, 20),          // s_mov_b32 exec_lo, s20
+            vop1(0x01, 5, 128),           // unguarded overwrite v5 = 0
+            vop1(0x01, 6, 128),           // unguarded overwrite v6 = 0
+        ];
+
+        // 2. Live old-lane VGPR read:
+        //    v0 starts as v2; guarded v0 = v2 + 7; after exec restore, v0 = v0 + 1 (reads old v0 in inactive lanes!).
+        let live_body = vec![
+            vop1(0x01, 0, vgpr(2)),       // v_mov_b32 v0, v2
+            vopc(0xC5, 1, 128),           // v_cmp_ne_u32 vcc_lo, 0, v1
+            sop1(0x3C, 20, 106),          // s_and_saveexec_b32 s20, vcc_lo
+            vop2(0x25, 0, 2, 128 + 7),    // guarded write v0 = v2 + 7 (MUST keep select!)
+            sop1(0x03, 126, 20),          // s_mov_b32 exec_lo, s20
+            vop2(0x25, 0, 0, 128 + 1),    // unguarded v0 = v0 + 1
+        ];
+
+        // 3. Loop back-edge carry:
+        //    Runs 3 iterations; on iteration where s16 == s0, guarded v5 = v5 + v2.
+        //    After loop, v0 = v5. Must never elide the guarded loop write!
+        let loop_body = vec![
+            sop1(0x03, 16, 128 + 3),      // s_mov_b32 s16, 3 (avoid s[8:11] descriptor!)
+            vop1(0x01, 5, vgpr(3)),       // v_mov_b32 v5, v3 (initial accumulator)
+            // loop header (relative -7 from s_cbranch_scc1):
+            vopc(0xC2, 1, sgpr(16)),      // v_cmp_eq_u32 vcc_lo, s16, v1 (active when s16 == s0)
+            sop1(0x3C, 20, 106),          // s_and_saveexec_b32 s20, vcc_lo
+            vop2(0x25, 5, 2, vgpr(5)),    // guarded v5 = v5 + v2 (feeds back-edge!)
+            sop1(0x03, 126, 20),          // s_mov_b32 exec_lo, s20
+            sop2(0x01, 16, 16, 129),      // s_sub_u32 s16, s16, 1
+            sopc(0x07, 16, 128),          // s_cmp_lg_u32 s16, 0
+            sopp(0x05, -7),               // s_cbranch_scc1 loop header
+            vop1(0x01, 0, vgpr(5)),       // v_mov_b32 v0, v5
+        ];
+
+        // 4. Cross-lane `v_readfirstlane_b32`:
+        //    v5 = v2; guarded v5 = v2 + 11; guarded v_readfirstlane_b32 s22, v5; restore exec; v0 = s22.
+        let cross_body = vec![
+            vop1(0x01, 5, vgpr(2)),       // v_mov_b32 v5, v2
+            vopc(0xC5, 1, 128),           // v_cmp_ne_u32 vcc_lo, 0, v1
+            sop1(0x3C, 20, 106),          // s_and_saveexec_b32 s20, vcc_lo
+            vop2(0x25, 5, 2, 128 + 11),   // guarded v5 = v2 + 11
+            vop1(0x02, 22, vgpr(5)),      // v_readfirstlane_b32 s22, v5 (cross-lane!)
+            sop1(0x03, 126, 20),          // s_mov_b32 exec_lo, s20
+            vop1(0x01, 0, sgpr(22)),      // v_mov_b32 v0, s22
+        ];
+
+        (dead_body, live_body, loop_body, cross_body)
+    }
+
+    fn run_keep_old_gpu_checks(host: &Host, label: &str) {
+        let (dead_body, live_body, loop_body, cross_body) = keep_old_test_bodies();
+        let dead_off = build_keep_old_cs(&dead_body, 0);
+        let dead_on = build_keep_old_cs(&dead_body, lower::INTEL_KEEP_OLD);
+        let live_off = build_keep_old_cs(&live_body, 0);
+        let live_on = build_keep_old_cs(&live_body, lower::INTEL_KEEP_OLD);
+        let loop_off = build_keep_old_cs(&loop_body, 0);
+        let loop_on = build_keep_old_cs(&loop_body, lower::INTEL_KEEP_OLD);
+        let cross_off = build_keep_old_cs(&cross_body, 0);
+        let cross_on = build_keep_old_cs(&cross_body, lower::INTEL_KEEP_OLD);
+
+        let f_a = 1.5f32.to_bits();
+        let f_b = 2.25f32.to_bits();
+        let f_sum = (1.5f32 + 2.25f32).to_bits();
+        let dead_cases = [
+            [1u32, 100, f_a, f_b], // active: (100 + 7) ^ bits(3.75)
+            [0u32, 100, f_a, f_b], // inactive: fallback 100
+            [1u32, 0x1234, (-3.5f32).to_bits(), 1.25f32.to_bits()],
+            [0u32, 0x5678, (-3.5f32).to_bits(), 1.25f32.to_bits()],
+        ];
+        let dead_want = [
+            107u32 ^ f_sum,
+            100u32,
+            (0x1234u32 + 7) ^ (-3.5f32 + 1.25f32).to_bits(),
+            0x5678u32,
+        ];
+        assert_eq!(run(host, &dead_off, &dead_cases, None, 0).unwrap(), dead_want, "{label} dead_off");
+        assert_eq!(run(host, &dead_on, &dead_cases, None, 0).unwrap(), dead_want, "{label} dead_on");
+
+        let live_cases = [
+            [1u32, 10, 0, 0], // active: (10 + 7) + 1 = 18
+            [0u32, 10, 0, 0], // inactive: old 10 + 1 = 11
+        ];
+        let live_want = [18u32, 11u32];
+        assert_eq!(run(host, &live_off, &live_cases, None, 0).unwrap(), live_want, "{label} live_off");
+        assert_eq!(run(host, &live_on, &live_cases, None, 0).unwrap(), live_want, "{label} live_on");
+
+        let loop_cases = [
+            [2u32, 5, 100, 0], // matches iter s10==2 once -> 105
+            [9u32, 5, 100, 0], // never matches -> stays 100
+        ];
+        let loop_want = [105u32, 100u32];
+        assert_eq!(run(host, &loop_off, &loop_cases, None, 0).unwrap(), loop_want, "{label} loop_off");
+        assert_eq!(run(host, &loop_on, &loop_cases, None, 0).unwrap(), loop_want, "{label} loop_on");
+
+        let cross_cases = [
+            [1u32, 20, 0, 0], // active: 20 + 11 = 31
+        ];
+        let cross_want = [31u32];
+        assert_eq!(run(host, &cross_off, &cross_cases, None, 0).unwrap(), cross_want, "{label} cross_off");
+        assert_eq!(run(host, &cross_on, &cross_cases, None, 0).unwrap(), cross_want, "{label} cross_on");
+    }
+
+    #[test]
+    fn keep_old_elides_dead_selects_preserves_live_and_zero_delta_when_off() {
+        let (dead_body, live_body, loop_body, cross_body) = keep_old_test_bodies();
+        let other_bits = lower::INTEL_COMMITTED_GUARD
+            | lower::INTEL_TABLE_ATOMICS
+            | lower::INTEL_RAY_ORDERED
+            | lower::INTEL_EXACT_F16
+            | lower::INTEL_PERM_UBFE
+            | lower::INTEL_WAVE64_BALLOT_CACHE;
+
+        // 1. Dead old-lane selects: bit 256 reduces DXIL `select` count; bit 256 OFF -> 0-byte delta.
+        let dead_off = build_keep_old_cs(&dead_body, 0);
+        let dead_other = build_keep_old_cs(&dead_body, other_bits);
+        let dead_on = build_keep_old_cs(&dead_body, lower::INTEL_KEEP_OLD);
+        assert_eq!(
+            dead_off.dxil, dead_other.dxil,
+            "all other Intel bits without INTEL_KEEP_OLD must produce 0-byte DXIL delta"
+        );
+        let sel_off = lower::dxil_selects(&dead_off.dxil);
+        let sel_on = lower::dxil_selects(&dead_on.dxil);
+        assert!(
+            sel_on + 2 <= sel_off,
+            "INTEL_KEEP_OLD must elide both dead int and float guard selects: off={sel_off} on={sel_on}"
+        );
+        assert_ne!(dead_off.dxil, dead_on.dxil);
+
+        // 2. Live old-lane read, loop back-edge, and cross-lane v_readfirstlane: must NOT elide!
+        for (name, body) in [
+            ("live", &live_body),
+            ("loop", &loop_body),
+            ("cross_lane", &cross_body),
+        ] {
+            let off = build_keep_old_cs(body, 0);
+            let on = build_keep_old_cs(body, lower::INTEL_KEEP_OLD);
+            assert_eq!(
+                lower::dxil_selects(&off.dxil),
+                lower::dxil_selects(&on.dxil),
+                "{name}: INTEL_KEEP_OLD must not elide live/loop/cross-lane guard selects"
+            );
+            assert_eq!(off.dxil, on.dxil, "{name}: DXIL must remain identical when write is not elidable");
+        }
+
+        // 3. `gone` block (stripped early-out via `ir::without_early_outs`): even when `keep_free`
+        //    marks a guarded write inside the stripped region, `write_placed` / `write_f` must
+        //    keep `keep = true` because `self.inner[cur_ir].is_some()`.
+        let vop1 = |op: u32, vdst: u8, src0: u16| -> u32 {
+            0x7E00_0000 | (u32::from(vdst) << 17) | (op << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let sop1 = |op: u32, sdst: u8, ssrc0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0)
+        };
+        let vgpr = |n: u8| -> u16 { 256 + u16::from(n) };
+        let mut gone_words = vec![s_mov_b32(5, 0x80)];
+        gone_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        for i in 0..4u8 {
+            gone_words.push(vop1(0x01, i + 1, u16::from(i)));
+        }
+        gone_words.extend_from_slice(&[
+            vop1(0x01, 5, 128 + 33),
+            vopc(0xC5, 1, 128),          // v_cmp_ne_u32 vcc_lo, 0, v1
+            sop1(0x3C, 20, 106),         // s_and_saveexec_b32 s20, vcc_lo
+            s_cbranch_execz(5),          // early-out jump to S_ENDPGM (stripped by without_early_outs!)
+            vop2(0x25, 5, 2, 128 + 7),   // guarded dead write inside gone region!
+            vop2(0x03, 6, 4, vgpr(3)),   // guarded dead float write inside gone region!
+            vop2(0x1D, 0, 6, vgpr(5)),   // v0 = v5 ^ v6
+        ]);
+        gone_words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        gone_words.push(S_ENDPGM);
+        let gone_native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: gone_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        ir::with_gone(true, || {
+            let gp_raw = ir::build(&gone_native.code, false, gone_native.vgprs).expect("ir::build gone");
+            let gp = ir::without_early_outs(&gp_raw).expect("without_early_outs must strip early-out");
+            assert!(!ir::left(&gp).is_empty(), "stripped early-out under with_gone(true) must record a gone site");
+            let gst = structure::structure(&gp).expect("structure gone");
+            let gres = resource::track(&gp, &gone_native.layout, HwStage::Cs, Some(&gst)).expect("res gone");
+            let gio = io::raise(&gp, &gone_native).expect("io gone");
+            let lower_gone = |forms: u32| -> Vec<u8> {
+                let _g = IntelFormsGuard::set(Some(forms));
+                lower::lower(&lower::Parts {
+                    native: &gone_native,
+                    p: &gp,
+                    st: &gst,
+                    io: &gio,
+                    res: &gres,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .expect("lower gone")
+                .dxil
+            };
+            let gone_off = lower_gone(0);
+            let gone_on = lower_gone(lower::INTEL_KEEP_OLD);
+            assert_eq!(
+                gone_off, gone_on,
+                "guarded writes inside a stripped `gone` region must always preserve keep=true"
+            );
+        });
+
+        // 4. Execute on WARP (and hardware when available) to prove bit-exact readback.
+        let warp = device(true).expect("WARP SM 6.6 device");
+        run_keep_old_gpu_checks(&warp, "warp");
+    }
+
+    /// Live hardware GPU readback check for `INTEL_KEEP_OLD` (bit 256) dead-old-lane-select
+    /// elision on Arc B580 hardware.
+    ///
+    /// Run with:
+    /// `cargo test -p larp-shader --lib --features host keep_old -- --ignored --nocapture`
+    #[test]
+    #[ignore = "B580 hardware check: INTEL_KEEP_OLD dead-select elision vs baseline"]
+    fn keep_old_elision_matches_baseline_on_host_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = device(false).expect("SM 6.6 hardware D3D12 device");
+        // SAFETY: plain DXGI adapter lookup by LUID.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+                && let Ok(desc) = adapter.GetDesc1()
+            {
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                eprintln!(
+                    "keep_old host adapter: {name} ({:#06x}:{:#06x})",
+                    desc.VendorId, desc.DeviceId
+                );
+            }
+        }
+        let (dead_body, _, _, _) = keep_old_test_bodies();
+        let dead_off = build_keep_old_cs(&dead_body, 0);
+        let dead_on = build_keep_old_cs(&dead_body, lower::INTEL_KEEP_OLD);
+        let sel_off = lower::dxil_selects(&dead_off.dxil);
+        let sel_on = lower::dxil_selects(&dead_on.dxil);
+        run_keep_old_gpu_checks(&host, "hardware");
+        eprintln!(
+            "keep_old hardware check: selects off={sel_off} -> on={sel_on} (dxil bytes {} -> {}), all 4 programs matched baseline bit-exact",
+            dead_off.dxil.len(),
+            dead_on.dxil.len(),
+        );
+    }
 }

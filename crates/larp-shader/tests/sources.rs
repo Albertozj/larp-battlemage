@@ -319,7 +319,7 @@ fn d1_test_harnesses_do_not_enter_sources_or_cache_keys() {
     let aux = larp_shader::aux_sources();
 
     // Exact source bucket cardinalities so accidental additions are caught immediately.
-    assert_eq!(core.len(), 27, "core sources() count changed unexpectedly");
+    assert_eq!(core.len(), 28, "core sources() count changed unexpectedly");
     assert_eq!(scoped.len(), 8, "scoped_sources() count changed unexpectedly");
     assert_eq!(aux.len(), 5, "aux_sources() count changed unexpectedly");
 

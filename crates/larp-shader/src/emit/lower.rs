@@ -33,6 +33,11 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Dead old-lane-select elision on guarded VGPR writes (`INTEL_KEEP_OLD`).
+#[path = "lower/keep_old.rs"]
+mod keep_old;
+#[cfg(test)]
+pub(super) use int_image_load_tests::dxil_selects;
 
 type Why = &'static str;
 
@@ -635,6 +640,9 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Guarded VGPR writes whose old value no lane can observe (`keep_old::free_writes`),
+    /// populated only when [`keep_old_elision`] (`INTEL_KEEP_OLD`) is on.
+    keep_free: HashSet<Value>,
     /// Unsplit compute shaders with unbarriered intra-wave LDS RW paths emit coalesced
     /// `GroupMemoryBarrier()` (`dx.op.barrier` mode 8) fences ([`INTEL_LDS_WAVE_FENCE_COALESCED`]).
     intra_wave_lds: bool,
@@ -2515,6 +2523,10 @@ pub const INTEL_PERM_UBFE: u32 = 64;
 /// Intel so duplicate ballots in the same unguarded block (or dominating `tail[b]`/`entry`)
 /// reuse `(lo_u32, hi_u32)` without re-emitting `waveActiveBallot` and `exchange_halves`.
 pub const INTEL_WAVE64_BALLOT_CACHE: u32 = 128;
+/// See [`keep_old_elision`]: elide guard `select(guard, new, old)` instructions on guarded
+/// VGPR writes when IR analysis (`keep_old::free_writes`) proves no inactive lane can observe
+/// the previous register value before it is overwritten.
+pub const INTEL_KEEP_OLD: u32 = 256;
 
 /// Effective unsplit-wave compute LDS TGSM fence mode derived from [`intel_forms`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2647,9 +2659,15 @@ pub fn intel_forms() -> u32 {
         LdsWaveFenceMode::Coalesced => forms |= INTEL_LDS_WAVE_FENCE | INTEL_LDS_WAVE_FENCE_COALESCED,
     }
     if intel_form_for(None, intel, wine) {
-        forms |= INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE;
+        forms |= INTEL_EXACT_F16 | INTEL_PERM_UBFE | INTEL_WAVE64_BALLOT_CACHE | INTEL_KEEP_OLD;
     }
     normalize_intel_forms(forms)
+}
+
+/// [`INTEL_KEEP_OLD`]: elide guard `select(guard, new, old)` on guarded VGPR writes whose
+/// previous value no inactive lane can observe (`keep_old::free_writes`).
+pub(super) fn keep_old_elision() -> bool {
+    intel_forms() & INTEL_KEEP_OLD != 0
 }
 
 /// [`INTEL_EXACT_F16`]: use conversion-free exact FP32/I32 `f16_bits` lowering
@@ -3664,6 +3682,11 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            keep_free: if keep_old_elision() {
+                keep_old::free_writes(p, x.st)
+            } else {
+                HashSet::new()
+            },
             intra_wave_lds,
             blind_lds_fence,
             lds_fence: LdsFenceState::Entry,
@@ -7120,8 +7143,10 @@ impl<'a> Lower<'a> {
         if free && matches!(reg, Reg::V(_)) {
             self.free.insert(new, x);
         }
+        let keep = !self.keep_free.contains(&new)
+            || self.inner.get(self.cur_ir).copied().flatten().is_some();
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
+            (Some(g), Reg::V(_)) if keep => {
                 let old = self.kept(inst, reg, false);
                 self.s.m.select(self.cur, g, x, old)
             }
@@ -7228,8 +7253,14 @@ impl<'a> Lower<'a> {
                     let x = self.as_int(f);
                     self.free.insert(new, x);
                 }
-                let old = self.kept(inst, reg, true);
-                let picked = self.s.m.select(self.cur, g, f, old);
+                let keep = !self.keep_free.contains(&new)
+                    || self.inner.get(self.cur_ir).copied().flatten().is_some();
+                let picked = if keep {
+                    let old = self.kept(inst, reg, true);
+                    self.s.m.select(self.cur, g, f, old)
+                } else {
+                    f
+                };
                 let x = self.as_int(picked);
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
@@ -17437,6 +17468,13 @@ mod int_image_load_tests {
         n
     }
 
+    /// `select` instructions in the emitted function (FUNCTION_BLOCK `INST_VSELECT`, code 29).
+    pub(in crate::emit) fn dxil_selects(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 29));
+        n
+    }
+
     #[test]
     fn a_reciprocal_is_corrected_only_where_a_rounding_reads_it_soon() {
         const V: u16 = 256;
@@ -17923,11 +17961,12 @@ mod walked_tests {
 #[cfg(test)]
 mod intel_form_tests {
     use super::{
-        INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_LDS_WAVE_FENCE, INTEL_LDS_WAVE_FENCE_COALESCED,
-        INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS, INTEL_WAVE64_BALLOT_CACHE,
-        LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard, exact_f16, intel_form_for,
-        intel_forms, lds_wave_fence_for, lds_wave_fence_mode, lds_wave_fence_on,
-        normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, ray_ordered, wave64_ballot_cache,
+        INTEL_COMMITTED_GUARD, INTEL_EXACT_F16, INTEL_KEEP_OLD, INTEL_LDS_WAVE_FENCE,
+        INTEL_LDS_WAVE_FENCE_COALESCED, INTEL_PERM_UBFE, INTEL_RAY_ORDERED, INTEL_TABLE_ATOMICS,
+        INTEL_WAVE64_BALLOT_CACHE, LdsWaveFenceMode, TEST_INTEL_FORMS, committed_guard, exact_f16,
+        intel_form_for, intel_forms, keep_old_elision, lds_wave_fence_for, lds_wave_fence_mode,
+        lds_wave_fence_on, normalize_intel_forms, parse_lds_wave_fence, perm_ubfe, ray_ordered,
+        wave64_ballot_cache,
     };
 
     /// An Intel form is on by default on an Intel card under Windows only, and its variable
@@ -18137,6 +18176,51 @@ mod intel_form_tests {
         TEST_INTEL_FORMS.set(Some(INTEL_WAVE64_BALLOT_CACHE));
         assert_eq!(intel_forms(), INTEL_WAVE64_BALLOT_CACHE);
         assert!(wave64_ballot_cache());
+        TEST_INTEL_FORMS.set(was);
+    }
+
+    #[test]
+    fn keep_old_host_matrix_and_canonical_bits() {
+        // Default host matrix (via `intel_form_for(None, intel, wine)`): Windows Intel -> ON;
+        // Intel under Wine, NVIDIA, and AMD -> OFF.
+        assert!(intel_form_for(None, true, false), "Windows Intel defaults bit 256 ON");
+        assert!(!intel_form_for(None, true, true), "Intel under Wine defaults bit 256 OFF");
+        assert!(!intel_form_for(None, false, false), "NVIDIA/AMD on Windows default bit 256 OFF");
+        assert!(!intel_form_for(None, false, true), "NVIDIA/AMD under Wine default bit 256 OFF");
+
+        // Normalization preserves bit 256 while still clearing orphaned bit 16.
+        assert_eq!(normalize_intel_forms(INTEL_KEEP_OLD), INTEL_KEEP_OLD);
+        assert_eq!(
+            normalize_intel_forms(INTEL_LDS_WAVE_FENCE_COALESCED | INTEL_KEEP_OLD),
+            INTEL_KEEP_OLD
+        );
+        let all_bits = INTEL_COMMITTED_GUARD
+            | INTEL_TABLE_ATOMICS
+            | INTEL_LDS_WAVE_FENCE
+            | INTEL_RAY_ORDERED
+            | INTEL_LDS_WAVE_FENCE_COALESCED
+            | INTEL_EXACT_F16
+            | INTEL_PERM_UBFE
+            | INTEL_WAVE64_BALLOT_CACHE
+            | INTEL_KEEP_OLD;
+        assert_eq!(normalize_intel_forms(all_bits), all_bits);
+
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!keep_old_elision());
+        TEST_INTEL_FORMS.set(Some(
+            INTEL_COMMITTED_GUARD
+                | INTEL_TABLE_ATOMICS
+                | INTEL_LDS_WAVE_FENCE
+                | INTEL_RAY_ORDERED
+                | INTEL_LDS_WAVE_FENCE_COALESCED
+                | INTEL_EXACT_F16
+                | INTEL_PERM_UBFE
+                | INTEL_WAVE64_BALLOT_CACHE,
+        ));
+        assert!(!keep_old_elision());
+        TEST_INTEL_FORMS.set(Some(INTEL_KEEP_OLD));
+        assert_eq!(intel_forms(), INTEL_KEEP_OLD);
+        assert!(keep_old_elision());
         TEST_INTEL_FORMS.set(was);
     }
 }
