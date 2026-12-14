@@ -987,14 +987,21 @@ pub fn compute_preset_patch(
     match id {
         PresetId::Recommended => {
             if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 10_000 {
-                // Intel Arc >= 10 GiB (B580 12 GB): shared Medium base + 3400 MiB stream budget
-                // (prevents shared PCIe RAM spill) + XeSS gated on actual DLL presence.
-                apply_shared_quality_tier(&mut patch, "medium");
+                // Intel Arc >= 10 GiB (B580 12 GB): shared Low base (keeps rt_dynamic_shadows=off
+                // and low grass/tessellation/trees/hair to avoid 10k-draw stalls) + 5 visual
+                // sweet-spot upgrades + quality upscaling + 3400 MiB stream budget + XeSS gated
+                // on actual DLL presence.
+                apply_shared_quality_tier(&mut patch, "low");
+                patch.settings.insert("lighting_quality".into(), "medium".into());
+                patch.settings.insert("reflection_quality".into(), "medium".into());
+                patch.settings.insert("subsurface_scatter_quality".into(), "medium".into());
+                patch.settings.insert("water_reflection_res_x".into(), "1024".into());
+                patch.settings.insert("water_reflection_res_y".into(), "512".into());
                 patch.menu.insert("console".into(), "series-s".into());
                 patch.menu.insert("stream_budget".into(), "3400".into());
                 patch.settings.insert("texture_detail".into(), tex_detail.into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
-                patch.settings.insert("upscaler_mode".into(), "balanced".into());
+                patch.settings.insert("upscaler_mode".into(), "quality".into());
                 patch.settings.insert(
                     "frame_generator".into(),
                     if xess_fg_installed { "xess" } else { "default" }.into(),
@@ -1035,6 +1042,7 @@ pub fn compute_preset_patch(
                 patch.settings.insert("upscaler_mode".into(), "quality".into());
                 patch.settings.insert("texture_detail".into(), tex_detail.into());
             }
+            patch.settings.insert("frame_rate".into(), "default".into());
         }
         PresetId::Low | PresetId::Medium | PresetId::High | PresetId::Ultra => {
             let tier_id = match id {
@@ -1245,11 +1253,18 @@ mod tests {
         let diff_fg = preset_preview(PresetId::Recommended, &cur, &b580, true, true);
         assert_eq!(get(&diff_fg, "console"), Some("series-s"));
         assert_eq!(get(&diff_fg, "stream_budget"), Some("3400"));
+        assert_eq!(get(&diff_fg, "rt_dynamic_shadows"), Some("off"));
+        assert_eq!(get(&diff_fg, "lighting_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "reflection_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "subsurface_scatter_quality"), Some("medium"));
+        assert_eq!(get(&diff_fg, "water_reflection_res_x"), Some("1024"));
+        assert_eq!(get(&diff_fg, "water_reflection_res_y"), Some("512"));
         assert_eq!(get(&diff_fg, "upscaler"), Some("xess"));
-        assert_eq!(get(&diff_fg, "upscaler_mode"), Some("balanced"));
+        assert_eq!(get(&diff_fg, "upscaler_mode"), Some("quality"));
         assert_eq!(get(&diff_fg, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_fg, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
+        assert_eq!(get(&diff_fg, "frame_rate"), Some("default"));
 
         // B580 12 GB without libxess.dll (SR absent) and without XeSS-FG DLLs -> falls back to fsr + fg off
         let diff_nosdk = preset_preview(PresetId::Recommended, &cur, &b580, false, false);
@@ -1336,6 +1351,7 @@ mod tests {
             mock_hw(GpuVendor::Intel, 12288),
             mock_hw(GpuVendor::Nvidia, 6144),
             mock_hw(GpuVendor::Nvidia, 8192),
+            mock_hw(GpuVendor::Nvidia, 12288),
             mock_hw(GpuVendor::Nvidia, 16384),
             mock_hw(GpuVendor::Amd, 16384),
             mock_hw(GpuVendor::Unknown, 0),
@@ -1355,12 +1371,19 @@ mod tests {
                             !patch.settings.is_empty(),
                             "{preset:?} must populate settings"
                         );
-                        // Zero frame_rate = "30"
+                        // Zero frame_rate = "30", and Recommended always resets frame_rate = "default"
                         assert_ne!(
                             patch.settings.get("frame_rate").map(String::as_str),
                             Some("30"),
                             "{preset:?} must never force frame_rate=30"
                         );
+                        if preset == PresetId::Recommended {
+                            assert_eq!(
+                                patch.settings.get("frame_rate").map(String::as_str),
+                                Some("default"),
+                                "Recommended must always set frame_rate=default for {hw:?}"
+                            );
+                        }
                         // Zero UNUSED_BY_TITLE_KEYS
                         for key in schema::raw::UNUSED_BY_TITLE_KEYS {
                             assert!(
