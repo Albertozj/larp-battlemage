@@ -433,6 +433,12 @@ export interface CacheInfo {
   totalBytes: number;
 }
 
+export interface TesterBundleResult {
+  archivePath: string;
+  includedFiles: string[];
+  sizeBytes: number;
+}
+
 export type OpenFolderKind =
   | "cache"
   | "data"
@@ -590,4 +596,6 @@ export const ipc = {
     invoke<PresentMonResult>("start_presentmon_capture"),
   runZipLogs: () => invoke<ZipLogsResult>("run_zip_logs"),
   runLarpRecommend: () => invoke<RecommendResult>("run_larp_recommend"),
+  buildTesterReport: () => invoke<string>("build_tester_report"),
+  exportTesterBundle: () => invoke<TesterBundleResult>("export_tester_bundle"),
 } as const;

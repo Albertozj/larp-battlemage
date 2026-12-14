@@ -4,9 +4,11 @@ import {
   AlertTriangle,
   Bug,
   CheckCircle2,
+  Copy,
   Cpu,
   HelpCircle,
   MonitorDown,
+  Package,
   RefreshCw,
   ShieldAlert,
   Wrench,
@@ -15,7 +17,7 @@ import {
 } from "lucide-react";
 import { useLauncher } from "../context";
 import { ipc, type DoctorReport } from "../ipc-contract";
-import { errText, fmtMib } from "../lib/format";
+import { errText, fmtBytes, fmtMib } from "../lib/format";
 import { Card } from "../components/ui";
 
 function severityBadge(sev: string) {
@@ -103,6 +105,46 @@ export default function DoctorPage() {
       ctx.notify(`${label} finished.`);
     } catch (e) {
       setDiagOut(`${label} failed: ${errText(e)}`);
+    }
+  };
+
+  const copyTesterReport = async () => {
+    setDiagOut("Generating tester report…");
+    try {
+      const md = await ipc.buildTesterReport();
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(md);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      setDiagOut(md);
+      ctx.notify(
+        copied
+          ? "Tester report copied to clipboard (Markdown)."
+          : "Tester report generated below (clipboard unavailable — copy manually)."
+      );
+    } catch (e) {
+      setDiagOut(`Tester Report failed: ${errText(e)}`);
+      ctx.notify(`Tester Report failed: ${errText(e)}`);
+    }
+  };
+
+  const exportTesterBundle = async () => {
+    setDiagOut("Building tester bundle (.zip)…");
+    try {
+      const r = await ipc.exportTesterBundle();
+      const summary = [
+        `Archive: ${r.archivePath}`,
+        `Size: ${fmtBytes(r.sizeBytes)} (${r.sizeBytes.toLocaleString()} bytes)`,
+        `Included files (${r.includedFiles.length}): ${r.includedFiles.join(", ")}`,
+      ].join("\n");
+      setDiagOut(summary);
+      ctx.notify(`Tester bundle exported (${fmtBytes(r.sizeBytes)}) and revealed in Explorer.`);
+    } catch (e) {
+      setDiagOut(`Export Tester Bundle failed: ${errText(e)}`);
+      ctx.notify(`Export Tester Bundle failed: ${errText(e)}`);
     }
   };
 
@@ -195,6 +237,20 @@ export default function DoctorPage() {
         <div className="flex gap-2 flex-wrap">
           <button
             type="button"
+            className="l-btn l-btn-primary"
+            onClick={() => void copyTesterReport()}
+          >
+            <Copy size={14} /> Copy Tester Report (Markdown)
+          </button>
+          <button
+            type="button"
+            className="l-btn l-btn-primary"
+            onClick={() => void exportTesterBundle()}
+          >
+            <Package size={14} /> Export Tester Bundle (.zip)
+          </button>
+          <button
+            type="button"
             className="l-btn"
             disabled={ctx.disabled}
             onClick={() =>
@@ -208,6 +264,20 @@ export default function DoctorPage() {
           </button>
           <button
             type="button"
+            className="l-btn l-btn-primary"
+            onClick={() => void copyTesterReport()}
+          >
+            <Copy size={14} /> Copy Tester Report (Markdown)
+          </button>
+          <button
+            type="button"
+            className="l-btn l-btn-primary"
+            onClick={() => void exportTesterBundle()}
+          >
+            <Package size={14} /> Export Tester Bundle (.zip)
+          </button>
+          <button
+            type="button"
             className="l-btn"
             disabled={ctx.disabled}
             onClick={() =>
@@ -218,6 +288,20 @@ export default function DoctorPage() {
             }
           >
             <Bug size={14} /> 30s D3D12 Debug + DRED
+          </button>
+          <button
+            type="button"
+            className="l-btn l-btn-primary"
+            onClick={() => void copyTesterReport()}
+          >
+            <Copy size={14} /> Copy Tester Report (Markdown)
+          </button>
+          <button
+            type="button"
+            className="l-btn l-btn-primary"
+            onClick={() => void exportTesterBundle()}
+          >
+            <Package size={14} /> Export Tester Bundle (.zip)
           </button>
           <button
             type="button"

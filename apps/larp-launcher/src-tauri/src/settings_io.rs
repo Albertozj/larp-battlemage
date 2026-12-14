@@ -530,8 +530,43 @@ fn vendor_upscaler(vendor: GpuVendor) -> &'static str {
     }
 }
 
-fn is_8gb_tier(hw: &HardwareInfo) -> bool {
-    hw.vram_mb > 0 && hw.vram_mb <= 9216
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VramTier {
+    /// 6 GB GPUs (`1..=6656` MiB): strictest texture reduction, FG off.
+    Vram6Gb,
+    /// 8 GB GPUs (`6657..=9216` MiB) or unknown VRAM (`0` MiB, fail-closed).
+    Vram8GbOrUnknown,
+    /// > 9216 MiB (10 GB / 12 GB / 16 GB+ GPUs).
+    High,
+}
+
+fn vram_tier(hw: &HardwareInfo) -> VramTier {
+    if hw.vram_mb == 0 {
+        VramTier::Vram8GbOrUnknown
+    } else if hw.vram_mb <= 6656 {
+        VramTier::Vram6Gb
+    } else if hw.vram_mb <= 9216 {
+        VramTier::Vram8GbOrUnknown
+    } else {
+        VramTier::High
+    }
+}
+
+fn is_low_ram(hw: &HardwareInfo) -> bool {
+    hw.total_ram_mb > 0 && hw.total_ram_mb <= 18_432
+}
+
+fn safe_texture_detail(hw: &HardwareInfo) -> &'static str {
+    let base = match vram_tier(hw) {
+        VramTier::Vram6Gb => "2 levels down",
+        VramTier::Vram8GbOrUnknown => "1 level down",
+        VramTier::High => "full",
+    };
+    if base == "full" && is_low_ram(hw) {
+        "1 level down"
+    } else {
+        base
+    }
 }
 
 fn when_label_for(file: &str, key: &str) -> String {
@@ -555,7 +590,9 @@ pub fn compute_preset_patch(
 ) -> SettingsPatch {
     let mut patch = SettingsPatch::default();
     let upscaler = vendor_upscaler(hw.vendor);
-    let vram_8gb = is_8gb_tier(hw);
+    let tier = vram_tier(hw);
+    let low_vram = !matches!(tier, VramTier::High);
+    let tex_detail = safe_texture_detail(hw);
 
     let fg_choice = || -> (&'static str, &'static str) {
         match hw.vendor {
@@ -577,7 +614,7 @@ pub fn compute_preset_patch(
             if hw.vendor == GpuVendor::Intel && hw.vram_mb >= 10_000 {
                 // Intel Arc B580 12 GB recommended profile
                 patch.menu.insert("console".into(), "series-s".into());
-                patch.menu.insert("stream_budget".into(), String::new()); // uncapped
+                patch.menu.insert("stream_budget".into(), String::new()); // auto
                 patch.settings.insert("upscaler".into(), "xess".into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
                 patch.settings.insert("frame_generator".into(), "xess".into());
@@ -585,12 +622,13 @@ pub fn compute_preset_patch(
                     "frame_generation".into(),
                     if xess_fg_installed { "2x" } else { "off" }.into(),
                 );
-                patch.settings.insert("texture_detail".into(), "full".into());
-            } else if vram_8gb {
-                // 8 GB GPUs (e.g. RTX 5060 8 GB)
+                patch.settings.insert("texture_detail".into(), tex_detail.into());
+            } else if low_vram {
+                // 6 GB (`<= 6656` -> 2 levels down), 8 GB (`6657..=9216`), or unknown VRAM (`0`, fail-closed -> 1 level down).
+                // Leave `stream_budget` empty (Auto) so `pager.rs`'s safe 1/3 formula applies without oversubscription.
                 patch.menu.insert("console".into(), "series-s".into());
-                patch.menu.insert("stream_budget".into(), "3000".into());
-                patch.settings.insert("texture_detail".into(), "1 level down".into());
+                patch.menu.insert("stream_budget".into(), String::new());
+                patch.settings.insert("texture_detail".into(), tex_detail.into());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "balanced".into());
                 patch.settings.insert("frame_generation".into(), "off".into());
@@ -607,59 +645,41 @@ pub fn compute_preset_patch(
                 patch.menu.insert("stream_budget".into(), String::new());
                 patch.settings.insert("upscaler".into(), upscaler.into());
                 patch.settings.insert("upscaler_mode".into(), "quality".into());
-                patch.settings.insert("texture_detail".into(), "full".into());
+                patch.settings.insert("texture_detail".into(), tex_detail.into());
             }
         }
         PresetId::Quality30 => {
             patch.menu.insert(
                 "console".into(),
-                if vram_8gb { "series-s" } else { "series-x" }.into(),
+                if low_vram { "series-s" } else { "series-x" }.into(),
             );
-            patch.menu.insert(
-                "stream_budget".into(),
-                if vram_8gb { "3000" } else { "" }.into(),
-            );
+            patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "quality".into());
             patch.settings.insert("frame_rate".into(), "30".into());
             patch.settings.insert("frame_generation".into(), "off".into());
-            patch.settings.insert(
-                "texture_detail".into(),
-                if vram_8gb { "1 level down" } else { "full" }.into(),
-            );
+            patch.settings.insert("texture_detail".into(), tex_detail.into());
         }
         PresetId::SmoothFg => {
             let (fg_gen, fg) = fg_choice();
             patch.menu.insert("console".into(), "series-s".into());
-            patch.menu.insert(
-                "stream_budget".into(),
-                if vram_8gb { "3000" } else { "" }.into(),
-            );
+            patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "balanced".into());
             patch.settings.insert("frame_generator".into(), fg_gen.into());
             patch.settings.insert("frame_generation".into(), fg.into());
-            patch.settings.insert(
-                "texture_detail".into(),
-                if vram_8gb { "1 level down" } else { "full" }.into(),
-            );
+            patch.settings.insert("texture_detail".into(), tex_detail.into());
         }
         PresetId::MaxFps => {
             let (fg_gen, fg) = fg_choice();
             patch.menu.insert("console".into(), "series-s".into());
-            patch.menu.insert(
-                "stream_budget".into(),
-                if vram_8gb { "3000" } else { "" }.into(),
-            );
+            patch.menu.insert("stream_budget".into(), String::new());
             patch.settings.insert("upscaler".into(), upscaler.into());
             patch.settings.insert("upscaler_mode".into(), "performance".into());
             patch.settings.insert("frame_rate".into(), "60".into());
             patch.settings.insert("frame_generator".into(), fg_gen.into());
             patch.settings.insert("frame_generation".into(), fg.into());
-            patch.settings.insert(
-                "texture_detail".into(),
-                if vram_8gb { "1 level down" } else { "full" }.into(),
-            );
+            patch.settings.insert("texture_detail".into(), tex_detail.into());
         }
     }
 
@@ -861,12 +881,13 @@ mod tests {
         let diff_nofg = preset_preview(PresetId::Recommended, &cur, &b580, false);
         assert_eq!(get(&diff_nofg, "frame_generation"), Some("off"));
 
-        // 8 GB NVIDIA GPU -> Series S, stream_budget 3000, texture_detail 1 level down, dlss
+        // 8 GB NVIDIA GPU -> Series S, auto stream_budget (""), texture_detail 1 level down, dlss, FG off
         let nv8 = mock_hw(GpuVendor::Nvidia, 8192);
         let diff_nv8 = preset_preview(PresetId::Recommended, &cur, &nv8, false);
         assert_eq!(get(&diff_nv8, "console"), Some("series-s"));
-        assert_eq!(get(&diff_nv8, "stream_budget"), Some("3000"));
+        assert_eq!(get(&diff_nv8, "stream_budget"), Some(""));
         assert_eq!(get(&diff_nv8, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&diff_nv8, "frame_generation"), Some("off"));
         assert_eq!(get(&diff_nv8, "upscaler"), Some("dlss"));
 
         // AMD GPU -> antilag2 = off (#113)
@@ -874,6 +895,62 @@ mod tests {
         let diff_amd = preset_preview(PresetId::Recommended, &cur, &amd, false);
         assert_eq!(get(&diff_amd, "antilag2"), Some("off"));
         assert_eq!(get(&diff_amd, "upscaler"), Some("fsr"));
+    }
+
+    #[test]
+    fn preset_hardening_6gb_8gb_unknown_vram_and_16gb_ram_guard() {
+        let cur = AllSettingsSnapshot::default();
+        fn get<'a>(rows: &'a [PresetDiffRow], k: &str) -> Option<&'a str> {
+            rows.iter()
+                .find(|r| r.key == k)
+                .map(|r| r.target.as_str())
+        }
+
+        // vram_mb == 0 fails closed to 8 GB conservative tier (never uncapped full textures)
+        let unknown_vram = mock_hw(GpuVendor::Nvidia, 0);
+        let diff_zero = preset_preview(PresetId::Recommended, &cur, &unknown_vram, true);
+        assert_eq!(get(&diff_zero, "console"), Some("series-s"));
+        assert_eq!(get(&diff_zero, "stream_budget"), Some(""));
+        assert_eq!(get(&diff_zero, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&diff_zero, "frame_generation"), Some("off"));
+
+        // 6 GB GPU (<= 6656 MiB) -> 2 levels down, auto stream_budget, FG off
+        let gpu6 = mock_hw(GpuVendor::Nvidia, 6144);
+        let diff_6gb = preset_preview(PresetId::Recommended, &cur, &gpu6, true);
+        assert_eq!(get(&diff_6gb, "console"), Some("series-s"));
+        assert_eq!(get(&diff_6gb, "stream_budget"), Some(""));
+        assert_eq!(get(&diff_6gb, "texture_detail"), Some("2 levels down"));
+        assert_eq!(get(&diff_6gb, "frame_generation"), Some("off"));
+
+        // 8 GB GPU (6657..=9216 MiB) -> 1 level down, auto stream_budget, FG off
+        let gpu8 = mock_hw(GpuVendor::Amd, 8192);
+        let diff_8gb = preset_preview(PresetId::Recommended, &cur, &gpu8, true);
+        assert_eq!(get(&diff_8gb, "stream_budget"), Some(""));
+        assert_eq!(get(&diff_8gb, "texture_detail"), Some("1 level down"));
+        assert_eq!(get(&diff_8gb, "frame_generation"), Some("off"));
+
+        // 16 GB system RAM (<= 18_432 MiB) caps even a 12 GB / 16 GB GPU to at most "1 level down"
+        let mut b580_16gb_ram = mock_hw(GpuVendor::Intel, 12288);
+        b580_16gb_ram.total_ram_mb = 16384;
+        let diff_b580_ram = preset_preview(PresetId::Recommended, &cur, &b580_16gb_ram, true);
+        assert_eq!(get(&diff_b580_ram, "texture_detail"), Some("1 level down"));
+
+        let mut high_vram_16gb_ram = mock_hw(GpuVendor::Nvidia, 16384);
+        high_vram_16gb_ram.total_ram_mb = 18432;
+        let diff_hi_ram = preset_preview(PresetId::Recommended, &cur, &high_vram_16gb_ram, true);
+        assert_eq!(get(&diff_hi_ram, "texture_detail"), Some("1 level down"));
+
+        // 6 GB GPU + 16 GB RAM keeps strictest "2 levels down"
+        let mut gpu6_16gb_ram = mock_hw(GpuVendor::Nvidia, 6144);
+        gpu6_16gb_ram.total_ram_mb = 16384;
+        let diff_6_ram = preset_preview(PresetId::Recommended, &cur, &gpu6_16gb_ram, false);
+        assert_eq!(get(&diff_6_ram, "texture_detail"), Some("2 levels down"));
+
+        // Quality30 / SmoothFg / MaxFps also never write "3000" for stream_budget
+        for preset in [PresetId::Quality30, PresetId::SmoothFg, PresetId::MaxFps] {
+            let rows = preset_preview(preset, &cur, &gpu8, true);
+            assert_eq!(get(&rows, "stream_budget"), Some(""));
+        }
     }
 
     #[test]

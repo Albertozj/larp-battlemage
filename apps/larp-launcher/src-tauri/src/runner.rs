@@ -567,7 +567,14 @@ impl GameRunner {
             return Err(format!("larp.exe not found at {}", larp_exe.display()));
         }
 
-        let args = build_larp_warm_args(shaders_only.unwrap_or(false), jobs);
+        let effective_jobs = jobs.filter(|&j| j > 0).or_else(|| {
+            let hw = crate::doctor::detect_hardware();
+            Some(recommended_warm_jobs(
+                hw.total_ram_mb,
+                hw.logical_cores.min(u32::MAX as usize) as u32,
+            ))
+        });
+        let args = build_larp_warm_args(shaders_only.unwrap_or(false), effective_jobs);
         let mut cmd = Command::new(&larp_exe);
         if let Some(root) = resolved.larp_root.as_deref() {
             cmd.current_dir(root);
@@ -705,6 +712,21 @@ impl GameRunner {
         }
         Ok(true)
     }
+}
+
+/// Computes a RAM-safe default `--jobs` worker count for `larp.exe warm`
+/// following `docs/environment-variables.md:134`, clamped to `1..=logical_cores.max(1)`.
+pub fn recommended_warm_jobs(total_ram_mb: u64, logical_cores: u32) -> u32 {
+    let ram_cap = if total_ram_mb <= 18_432 {
+        4
+    } else if total_ram_mb <= 26_624 {
+        6
+    } else if total_ram_mb <= 34_816 {
+        12
+    } else {
+        16
+    };
+    ram_cap.clamp(1, logical_cores.max(1))
 }
 
 /// Builds the `larp.exe warm` argument list.
@@ -1337,7 +1359,70 @@ fn post_syscommand_sc_close(target_pid: u32) {
     }
 }
 
+#[cfg(windows)]
+fn spawn_presentmon_elevated_windows(
+    presentmon_exe: &Path,
+    output_csv: &Path,
+) -> Result<u32, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows::Win32::System::Threading::GetProcessId;
+    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::PCWSTR;
+
+    let csv_escaped = output_csv.to_string_lossy().replace('"', "\\\"");
+    let params = format!(
+        "--process_name larp.exe --timed 30 --output_file \"{csv_escaped}\" --terminate_after_timed"
+    );
+
+    let verb_w: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+    let file_w: Vec<u16> = presentmon_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let params_w: Vec<u16> = OsStr::new(&params).encode_wide().chain(Some(0)).collect();
+    let dir_w: Option<Vec<u16>> = presentmon_exe
+        .parent()
+        .map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb_w.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        lpDirectory: dir_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
+        let last = unsafe { GetLastError() };
+        if last == ERROR_CANCELLED || (err.code().0 as u32 & 0xFFFF) == ERROR_CANCELLED.0 {
+            return Err("PresentMon elevation was cancelled by the user.".to_owned());
+        }
+        return Err(format!("Failed starting PresentMon elevated: {err}"));
+    }
+
+    let pid = if !sei.hProcess.is_invalid() {
+        let p = unsafe { GetProcessId(sei.hProcess) };
+        unsafe {
+            let _ = CloseHandle(sei.hProcess);
+        }
+        p
+    } else {
+        0
+    };
+    Ok(pid)
+}
+
 /// Starts a timed 30-second PresentMon capture targeting `larp.exe`.
+/// On Windows, launches elevated via `ShellExecuteExW` (`runas`) so ETW present capture succeeds.
 pub fn start_presentmon_capture(
     presentmon_exe: &Path,
     logs_dir: &Path,
@@ -1354,22 +1439,30 @@ pub fn start_presentmon_capture(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let output_csv = logs_dir.join(format!("presentmon-{epoch}.csv"));
-    let child = hidden_command(presentmon_exe)
-        .args([
-            "--process_name",
-            "larp.exe",
-            "--timed",
-            "30",
-            "--output_file",
-            &output_csv.to_string_lossy(),
-            "--terminate_after_timed",
-        ])
-        .spawn()
-        .map_err(|e| format!("Failed starting PresentMon: {e}"))?;
+
+    #[cfg(windows)]
+    let pid = spawn_presentmon_elevated_windows(presentmon_exe, &output_csv)?;
+
+    #[cfg(not(windows))]
+    let pid = {
+        let child = hidden_command(presentmon_exe)
+            .args([
+                "--process_name",
+                "larp.exe",
+                "--timed",
+                "30",
+                "--output_file",
+                &output_csv.to_string_lossy(),
+                "--terminate_after_timed",
+            ])
+            .spawn()
+            .map_err(|e| format!("Failed starting PresentMon: {e}"))?;
+        child.id()
+    };
 
     Ok(PresentMonResult {
         output_csv: output_csv.to_string_lossy().into_owned(),
-        pid: child.id(),
+        pid,
     })
 }
 
@@ -1580,5 +1673,27 @@ mod tests {
             build_larp_warm_args(true, Some(4)),
             vec!["warm", "--shaders-only", "--jobs", "4"]
         );
+    }
+
+    #[test]
+    fn recommended_warm_jobs_scales_with_ram_and_clamps_to_cores() {
+        // 16 GB (<= 18_432 MiB) -> 4
+        assert_eq!(recommended_warm_jobs(16_384, 16), 4);
+        assert_eq!(recommended_warm_jobs(18_432, 16), 4);
+        // Unknown RAM (0) fails closed -> 4
+        assert_eq!(recommended_warm_jobs(0, 16), 4);
+        // 24 GB (<= 26_624 MiB) -> 6
+        assert_eq!(recommended_warm_jobs(24_576, 16), 6);
+        assert_eq!(recommended_warm_jobs(26_624, 16), 6);
+        // 32 GB (<= 34_816 MiB) -> 12
+        assert_eq!(recommended_warm_jobs(32_768, 16), 12);
+        assert_eq!(recommended_warm_jobs(34_816, 16), 12);
+        // 64 GB (> 34_816 MiB) -> 16
+        assert_eq!(recommended_warm_jobs(65_536, 32), 16);
+        // Clamping to logical cores (including 0 -> 1)
+        assert_eq!(recommended_warm_jobs(65_536, 8), 8);
+        assert_eq!(recommended_warm_jobs(32_768, 4), 4);
+        assert_eq!(recommended_warm_jobs(16_384, 2), 2);
+        assert_eq!(recommended_warm_jobs(65_536, 0), 1);
     }
 }

@@ -528,7 +528,7 @@ export default function App() {
   const patch = useCallback(
     async (p: SettingsPatch) => {
       if (disabled) {
-        notify("Settings are locked while the game or shader pre-compilation is running (D4 lock).");
+        notify("Settings are locked while the game or shader pre-compilation is running.");
         throw new Error("locked");
       }
       const next = await ipc.saveSettingsPatch(p);
@@ -1184,7 +1184,7 @@ export default function App() {
               role="alert"
             >
               <Lock size={16} />
-              Game or shader pre-compilation running — settings locked (D4 lock)
+              Game or shader pre-compilation running — settings locked
               {running && gameStatus.pid != null && (
                 <span className="tnum font-normal">PID {gameStatus.pid}</span>
               )}

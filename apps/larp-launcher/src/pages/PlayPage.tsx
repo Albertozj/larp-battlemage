@@ -45,7 +45,7 @@ const PATH_FIELDS: PathField[] = [
   { key: "larpExe", label: "larp.exe", kind: "larpExe", pickDir: false, hint: "The LARP runtime executable" },
   { key: "dataDir", label: "Data Folder", kind: "dataDir", pickDir: true, hint: "Title data (settings & saves)" },
   { key: "cacheDir", label: "Cache Folder", kind: "cacheDir", pickDir: true, hint: "Shader & pipeline cache" },
-  { key: "presentmonExe", label: "PresentMon exe", kind: "presentmonExe", pickDir: false, hint: "Optional frame-time capture tool" },
+  { key: "presentmonExe", label: "PresentMon exe", kind: "presentmonExe", pickDir: false, hint: "Auto-detected or pick PresentMon*.exe" },
 ];
 
 export default function PlayPage() {
@@ -74,7 +74,7 @@ export default function PlayPage() {
       larpExe: p?.larpExe ?? r?.larpExe ?? "",
       dataDir: p?.dataDir ?? r?.dataDir ?? "",
       cacheDir: p?.cacheDir ?? r?.cacheDir ?? "",
-      presentmonExe: p?.presentmonExe ?? r?.presentmonExe ?? "",
+      presentmonExe: r?.presentmonExe ?? p?.presentmonExe ?? "",
     });
   }, [ctx.state, ctx.resolved]);
 
@@ -104,7 +104,7 @@ export default function PlayPage() {
     const configured = ctx.state?.paths[key];
     const resolvedVal = ctx.resolved?.[key];
     const cur = (paths[key] ?? "").trim();
-    return !configured && !!resolvedVal && cur === resolvedVal;
+    return (!configured || configured !== resolvedVal) && !!resolvedVal && cur === resolvedVal;
   };
 
   const validate = async (field: PathField, value: string) => {
@@ -143,8 +143,12 @@ export default function PlayPage() {
     const normalizeForSave = (key: keyof ConfiguredPaths): string | null => {
       const trimmed = (paths[key] ?? "").trim();
       if (!trimmed) return null;
-      // Keep auto-detection active if the field was never manually overridden and matches resolved.
-      if (!ctx.state?.paths[key] && ctx.resolved?.[key] && trimmed === ctx.resolved[key]) {
+      // Keep auto-detection active if the field was never manually overridden (or stale override was replaced) and matches resolved.
+      if (
+        (!ctx.state?.paths[key] || ctx.state.paths[key] !== ctx.resolved?.[key]) &&
+        ctx.resolved?.[key] &&
+        trimmed === ctx.resolved[key]
+      ) {
         return null;
       }
       return trimmed;
@@ -320,9 +324,9 @@ export default function PlayPage() {
           </div>
           <p className="text-xs text-slate-300">
             {running
-              ? "Game is running — settings & saves are read-only until it exits (D4 lock)."
+              ? "Game is running — settings & saves are read-only until it exits."
               : warming
-                ? "Shader pre-compilation is running — settings & saves are locked until it finishes (D4 lock)."
+                ? "Shader pre-compilation is running — settings & saves are locked until it finishes."
                 : "Settings apply on launch; changes marked Start or Re-init take effect on next restart or renderer re-init."}
           </p>
         </div>
@@ -437,7 +441,12 @@ export default function PlayPage() {
                 </select>
               </label>
               <div className="flex items-center justify-between gap-3 text-sm">
-                <span className="font-medium">Skip to IIS</span>
+                <div className="min-w-0">
+                  <span className="font-medium block">Skip Intro Videos (-skipToIIS)</span>
+                  <span className="text-xs block" style={{ color: "var(--text-faint)" }}>
+                    Skips startup logos and 4K intro videos straight to the title screen.
+                  </span>
+                </div>
                 <SegmentedControl
                   options={[
                     { value: "0", label: "Off" },
@@ -445,7 +454,7 @@ export default function PlayPage() {
                   ]}
                   value={ctx.state?.launch.skipToIis ? "1" : "0"}
                   disabled={ctx.disabled}
-                  ariaLabel="Skip to IIS"
+                  ariaLabel="Skip Intro Videos (-skipToIIS)"
                   onChange={(v) => void setLaunch({ skipToIis: v === "1" })}
                 />
               </div>
@@ -541,7 +550,7 @@ export default function PlayPage() {
                       id={`path-${f.key}`}
                       className="l-input flex-1 min-w-0 tnum"
                       value={paths[f.key] ?? ""}
-                      placeholder={ctx.resolved?.[f.key] ?? (f.key === "presentmonExe" ? "Optional…" : "Not detected")}
+                      placeholder={ctx.resolved?.[f.key] ?? (f.key === "presentmonExe" ? "Auto-detected or pick PresentMon*.exe…" : "Not detected")}
                       onChange={(e) =>
                         setPaths((p) => ({ ...p, [f.key]: e.target.value }))
                       }

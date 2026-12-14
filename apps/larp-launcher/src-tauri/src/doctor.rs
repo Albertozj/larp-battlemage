@@ -108,6 +108,14 @@ pub struct CacheInfo {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TesterBundleResult {
+    pub archive_path: String,
+    pub included_files: Vec<String>,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OpenFolderKind {
@@ -1148,6 +1156,594 @@ pub fn open_folder(
     Ok(target.to_string_lossy().into_owned())
 }
 
+const MAX_BUNDLE_LOG_BYTES: u64 = 10 * 1024 * 1024;
+const PRESENTMON_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+
+pub struct TesterReportInput<'a> {
+    pub app_version: &'a str,
+    pub larp_exe: Option<&'a Path>,
+    pub doctor: &'a DoctorReport,
+    pub settings: &'a crate::settings_io::AllSettingsSnapshot,
+    pub launch: &'a crate::state::LaunchPrefs,
+    pub telemetry: &'a crate::state::SessionTelemetry,
+    pub cache: &'a CacheInfo,
+    pub xess_fg_installed: bool,
+}
+
+/// Scrubs Windows user profile paths and `<Drive>:\Users\<username>` segments so
+/// no personal paths or Windows usernames leak into shared Markdown reports.
+pub fn sanitize_privacy(input: &str) -> String {
+    let mut out = input.to_owned();
+
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        out = replace_ascii_case_insensitive(&out, profile.trim(), "<USERPROFILE>");
+        let slash_profile = profile.trim().replace('\\', "/");
+        out = replace_ascii_case_insensitive(&out, &slash_profile, "<USERPROFILE>");
+    }
+
+    redact_users_paths(&out)
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_owned();
+    }
+    let h_lower = haystack.to_ascii_lowercase();
+    let n_lower = needle.to_ascii_lowercase();
+    let mut result = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = h_lower[cursor..].find(&n_lower) {
+        let start = cursor + rel;
+        result.push_str(&haystack[cursor..start]);
+        result.push_str(replacement);
+        cursor = start + needle.len();
+    }
+    result.push_str(&haystack[cursor..]);
+    result
+}
+
+fn redact_users_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let matched = if i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && &lbytes[i + 3..i + 8] == b"users"
+            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+        {
+            Some(i + 9)
+        } else {
+            None
+        };
+
+        if let Some(user_start) = matched {
+            let mut end = user_start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b'\\' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'`' | b')' | b']' | b',' | b';'
+                )
+            {
+                end += 1;
+            }
+            if end > user_start {
+                out.push_str("<USERPROFILE>");
+                i = end;
+                continue;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn format_utc_timestamp(epoch_secs: u64) -> String {
+    let secs_of_day = epoch_secs % 86_400;
+    let days = (epoch_secs / 86_400) as i64;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (UTC proleptic Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+fn fmt_mib_to_gib(mib: u64) -> String {
+    if mib == 0 {
+        "Unknown".to_owned()
+    } else {
+        format!("{:.1} GiB ({mib} MiB)", mib as f64 / 1024.0)
+    }
+}
+
+fn fmt_size_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn detect_active_preset_label(
+    settings: &crate::settings_io::AllSettingsSnapshot,
+    hw: &HardwareInfo,
+    xess_fg_installed: bool,
+) -> &'static str {
+    use crate::settings_io::{PresetId, preset_preview};
+    for (id, label) in [
+        (PresetId::Recommended, "Recommended"),
+        (PresetId::Quality30, "Quality (30 FPS)"),
+        (PresetId::SmoothFg, "Smooth (Frame Gen)"),
+        (PresetId::MaxFps, "Max FPS"),
+    ] {
+        let rows = preset_preview(id, settings, hw, xess_fg_installed);
+        if !rows.is_empty() && rows.iter().all(|r| r.current == r.target) {
+            return label;
+        }
+    }
+    "Custom"
+}
+
+/// Builds a clean, privacy-safe GitHub/Discord-ready Markdown tester report.
+/// Never emits personal paths or Windows usernames.
+pub fn build_tester_report(input: &TesterReportInput<'_>) -> String {
+    use std::fmt::Write as _;
+
+    let hw = &input.doctor.hardware;
+    let vendor_label = match hw.vendor {
+        GpuVendor::Intel => "Intel",
+        GpuVendor::Nvidia => "NVIDIA",
+        GpuVendor::Amd => "AMD",
+        GpuVendor::Unknown => "Unknown",
+    };
+
+    let larp_meta = match input.larp_exe.and_then(|p| fs::metadata(p).ok()) {
+        Some(m) => {
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| format_utc_timestamp(d.as_secs()))
+                .unwrap_or_else(|| "Unknown".to_owned());
+            format!("{} ({} bytes), modified {modified}", fmt_size_bytes(m.len()), m.len())
+        }
+        None => "Not configured / not found".to_owned(),
+    };
+
+    let preset_label = detect_active_preset_label(input.settings, hw, input.xess_fg_installed);
+
+    let console_val = input
+        .launch
+        .console_override
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("{s} (launch override)"))
+        .or_else(|| input.settings.menu.get("console").cloned())
+        .unwrap_or_else(|| "series-x (default)".to_owned());
+
+    let display_mode = input
+        .settings
+        .menu
+        .get("display_mode")
+        .cloned()
+        .unwrap_or_else(|| "windowed (default)".to_owned());
+
+    let resolution = input
+        .settings
+        .settings
+        .get("resolution")
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned());
+
+    let upscaler = input
+        .settings
+        .settings
+        .get("upscaler")
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned());
+
+    let upscaler_mode = input
+        .settings
+        .settings
+        .get("upscaler_mode")
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned());
+
+    let frame_generator = input
+        .settings
+        .settings
+        .get("frame_generator")
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned());
+
+    let frame_generation = input
+        .settings
+        .settings
+        .get("frame_generation")
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned());
+
+    let texture_detail = input
+        .settings
+        .settings
+        .get("texture_detail")
+        .cloned()
+        .unwrap_or_else(|| "full (default)".to_owned());
+
+    let stream_budget = if let Some(mb) = input.launch.stream_budget_override {
+        format!("{mb} MB (launch override)")
+    } else if let Some(v) = input
+        .settings
+        .menu
+        .get("stream_budget")
+        .filter(|s| !s.trim().is_empty())
+    {
+        format!("{v} MB")
+    } else {
+        "Auto (default)".to_owned()
+    };
+
+    let perf_overlay = input
+        .settings
+        .menu
+        .get("perf_overlay")
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned());
+
+    let skip_to_iis = if input.launch.skip_to_iis { "on" } else { "off" };
+
+    let mut md = String::with_capacity(2048);
+    let _ = writeln!(md, "## Battlemage Unified Tester Report\n");
+    let _ = writeln!(md, "### Build");
+    let _ = writeln!(
+        md,
+        "- **Launcher:** Battlemage Unified v0.3 (`v{}`)",
+        input.app_version
+    );
+    let _ = writeln!(md, "- **larp.exe:** {larp_meta}\n");
+
+    let _ = writeln!(md, "### Hardware");
+    let _ = writeln!(
+        md,
+        "- **GPU:** {} ({vendor_label} `0x{:04X}:0x{:04X}`)",
+        hw.gpu_name.as_deref().unwrap_or("Unknown"),
+        hw.vendor_id,
+        hw.device_id
+    );
+    let _ = writeln!(md, "- **VRAM:** {}", fmt_mib_to_gib(hw.vram_mb));
+    let _ = writeln!(
+        md,
+        "- **Driver:** {}",
+        if hw.driver_version.is_empty() {
+            "Unknown"
+        } else {
+            &hw.driver_version
+        }
+    );
+    let _ = writeln!(md, "- **Resizable BAR:** {}", hw.rebar_status);
+    let _ = writeln!(md, "- **CPU Logical Cores:** {}", hw.logical_cores);
+    let _ = writeln!(md, "- **System RAM:** {}", fmt_mib_to_gib(hw.total_ram_mb));
+    let _ = writeln!(
+        md,
+        "- **Commit Limit:** {}",
+        fmt_mib_to_gib(hw.commit_limit_mb)
+    );
+    let _ = writeln!(
+        md,
+        "- **OS:** {}",
+        if hw.os_version.is_empty() {
+            "Unknown"
+        } else {
+            &hw.os_version
+        }
+    );
+    let _ = writeln!(md, "- **Power Plan:** {}\n", input.doctor.power_plan_name);
+
+    let _ = writeln!(md, "### Active Preset & Key Config");
+    let _ = writeln!(md, "- **Preset:** {preset_label}");
+    let _ = writeln!(md, "- **console:** `{console_val}`");
+    let _ = writeln!(md, "- **display_mode:** `{display_mode}`");
+    let _ = writeln!(md, "- **resolution:** `{resolution}`");
+    let _ = writeln!(md, "- **upscaler:** `{upscaler}` (`{upscaler_mode}`)");
+    let _ = writeln!(
+        md,
+        "- **frame_generator / frame_generation:** `{frame_generator}` / `{frame_generation}`"
+    );
+    let _ = writeln!(md, "- **texture_detail:** `{texture_detail}`");
+    let _ = writeln!(md, "- **stream_budget:** `{stream_budget}`");
+    let _ = writeln!(md, "- **perf_overlay:** `{perf_overlay}`");
+    let _ = writeln!(md, "- **skip_to_iis:** `{skip_to_iis}`\n");
+
+    let _ = writeln!(md, "### Cache & Session Telemetry");
+    let cache_line = match &input.cache.cache {
+        Some(c) if c.exists => format!("{} ({} files)", fmt_size_bytes(c.total_bytes), c.file_count),
+        _ => "Not present".to_owned(),
+    };
+    let pipe_line = match &input.cache.pipeline_cache {
+        Some(p) if p.exists => format!("{} ({} files)", fmt_size_bytes(p.total_bytes), p.file_count),
+        _ => "Not present".to_owned(),
+    };
+    let _ = writeln!(
+        md,
+        "- **Cache Total:** {} (Shader/Cache: {cache_line} | Pipeline Cache: {pipe_line})",
+        fmt_size_bytes(input.cache.total_bytes)
+    );
+    if input.telemetry.launches > 0
+        || input.telemetry.last_session_fps.is_some()
+        || input.telemetry.total_play_secs > 0
+    {
+        let avg_fps = input
+            .telemetry
+            .last_session_fps
+            .map(|f| format!("{f:.1} FPS"))
+            .unwrap_or_else(|| "N/A".to_owned());
+        let mins = input.telemetry.total_play_secs / 60;
+        let secs = input.telemetry.total_play_secs % 60;
+        let exit_str = input
+            .telemetry
+            .last_exit_code
+            .map(|c| format!(" (last exit code `{c}`)"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            md,
+            "- **Last Session Telemetry:** Avg FPS: `{avg_fps}` | 1% Low: `N/A` | Total Duration: `{mins}m {secs}s` across `{}` launch(es){exit_str}\n",
+            input.telemetry.launches
+        );
+    } else {
+        let _ = writeln!(md, "- **Last Session Telemetry:** None recorded yet\n");
+    }
+
+    let _ = writeln!(md, "### System Doctor Checks");
+    if input.doctor.checks.is_empty() {
+        let _ = writeln!(md, "- None");
+    } else {
+        for c in &input.doctor.checks {
+            let status = match c.severity {
+                DoctorSeverity::Ok => "Pass",
+                DoctorSeverity::Warn => "Warn",
+                DoctorSeverity::Problem => "Fail",
+            };
+            let _ = writeln!(md, "- **[{status}] {}:** {}", c.title, c.detail);
+        }
+    }
+
+    sanitize_privacy(&md)
+}
+
+fn read_file_or_tail(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = fs::File::open(path)
+        .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    let len = f
+        .metadata()
+        .map_err(|e| format!("Failed reading metadata for {}: {e}", path.display()))?
+        .len();
+    if len <= max_bytes {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        return Ok(buf);
+    }
+
+    let mut bom = [0u8; 2];
+    let has_utf16le_bom = f.read_exact(&mut bom).is_ok() && bom == [0xFF, 0xFE];
+
+    let mut offset = len - max_bytes;
+    let mut out = Vec::with_capacity(max_bytes as usize);
+    if has_utf16le_bom {
+        // Keep UTF-16 LE code-unit alignment and preserve BOM.
+        if offset % 2 != 0 {
+            offset += 1;
+        }
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        let tail_offset = offset.saturating_add(2).min(len);
+        f.seek(SeekFrom::Start(tail_offset))
+            .map_err(|e| format!("Failed seeking {}: {e}", path.display()))?;
+    } else {
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("Failed seeking {}: {e}", path.display()))?;
+    }
+    f.read_to_end(&mut out)
+        .map_err(|e| format!("Failed reading tail of {}: {e}", path.display()))?;
+    Ok(out)
+}
+
+fn find_recent_presentmon_csv(logs_dir: &Path) -> Option<PathBuf> {
+    let now = std::time::SystemTime::now();
+    let entries = fs::read_dir(logs_dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("presentmon-") || !name.ends_with(".csv") {
+            continue;
+        }
+        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        let within_24h = match now.duration_since(mtime) {
+            Ok(age) => age.as_secs() <= PRESENTMON_MAX_AGE_SECS,
+            Err(_) => true, // slightly future mtime still counts as recent
+        };
+        if !within_24h {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b, _)| mtime > *b) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Builds `<logs_dir>\battlemage-tester-bundle-<epoch>.zip` containing `tester-report.md`,
+/// present INI configs, `play.log`/`crashes.log` (tailed to 10 MiB each), and the newest
+/// recent `presentmon-*.csv` (within 24 hours).
+pub fn create_tester_bundle_zip(
+    resolved: &ResolvedPaths,
+    logs_dir: &Path,
+    report_md: &str,
+) -> Result<TesterBundleResult, String> {
+    use std::io::Write;
+
+    fs::create_dir_all(logs_dir)
+        .map_err(|e| format!("Failed creating logs dir {}: {e}", logs_dir.display()))?;
+
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let zip_path = logs_dir.join(format!("battlemage-tester-bundle-{epoch}.zip"));
+    let tmp_path = logs_dir.join(format!(
+        ".battlemage-tester-bundle-{}-{epoch}.zip.tmp",
+        std::process::id()
+    ));
+
+    let mut included_files = Vec::new();
+    let res = (|| -> Result<(), String> {
+        let f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating {}: {e}", tmp_path.display()))?;
+        let mut writer = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        // 1. tester-report.md
+        writer
+            .start_file("tester-report.md", opts)
+            .map_err(|e| format!("ZIP write error for tester-report.md: {e}"))?;
+        writer
+            .write_all(report_md.as_bytes())
+            .map_err(|e| format!("ZIP write error for tester-report.md: {e}"))?;
+        included_files.push("tester-report.md".to_owned());
+
+        // 2. INI configs when present
+        for (entry_name, opt_path) in [
+            ("settings.ini", resolved.settings_ini.as_deref()),
+            ("menu_style.ini", resolved.menu_style_ini.as_deref()),
+            ("controls.ini", resolved.controls_ini.as_deref()),
+        ] {
+            if let Some(p) = opt_path.map(Path::new).filter(|p| p.is_file()) {
+                let data = fs::read(p)
+                    .map_err(|e| format!("Failed reading {}: {e}", p.display()))?;
+                writer
+                    .start_file(entry_name, opts)
+                    .map_err(|e| format!("ZIP write error for {entry_name}: {e}"))?;
+                writer
+                    .write_all(&data)
+                    .map_err(|e| format!("ZIP write error for {entry_name}: {e}"))?;
+                included_files.push(entry_name.to_owned());
+            }
+        }
+
+        // 3. play.log & crashes.log (from logs_dir, fallback larp_root), tailed to 10 MiB
+        let larp_root = resolved.larp_root.as_deref().map(Path::new);
+        for log_name in ["play.log", "crashes.log"] {
+            let candidate = [
+                Some(logs_dir.join(log_name)),
+                larp_root.map(|r| r.join(log_name)),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|p| p.is_file());
+            if let Some(p) = candidate {
+                let data = read_file_or_tail(&p, MAX_BUNDLE_LOG_BYTES)?;
+                writer
+                    .start_file(log_name, opts)
+                    .map_err(|e| format!("ZIP write error for {log_name}: {e}"))?;
+                writer
+                    .write_all(&data)
+                    .map_err(|e| format!("ZIP write error for {log_name}: {e}"))?;
+                included_files.push(log_name.to_owned());
+            }
+        }
+
+        // 4. Newest presentmon-*.csv modified within last 24 hours
+        if let Some(csv_path) = find_recent_presentmon_csv(logs_dir)
+            && let Some(csv_name) = csv_path.file_name().and_then(|n| n.to_str())
+        {
+            let data = read_file_or_tail(&csv_path, MAX_BUNDLE_LOG_BYTES)?;
+            writer
+                .start_file(csv_name, opts)
+                .map_err(|e| format!("ZIP write error for {csv_name}: {e}"))?;
+            writer
+                .write_all(&data)
+                .map_err(|e| format!("ZIP write error for {csv_name}: {e}"))?;
+            included_files.push(csv_name.to_owned());
+        }
+
+        let f = writer
+            .finish()
+            .map_err(|e| format!("Failed finalizing tester bundle ZIP: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing tester bundle ZIP: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if zip_path.exists() {
+        let _ = fs::remove_file(&zip_path);
+    }
+    fs::rename(&tmp_path, &zip_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed moving ZIP to {}: {e}", zip_path.display())
+    })?;
+
+    let size_bytes = fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+    Ok(TesterBundleResult {
+        archive_path: zip_path.to_string_lossy().into_owned(),
+        included_files,
+        size_bytes,
+    })
+}
+
+/// Creates the tester bundle ZIP and reveals it in Windows Explorer (`explorer.exe /select,"<zip>"`).
+pub fn export_tester_bundle(
+    resolved: &ResolvedPaths,
+    logs_dir: &Path,
+    report_md: &str,
+) -> Result<TesterBundleResult, String> {
+    let result = create_tester_bundle_zip(resolved, logs_dir, report_md)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let arg = format!("/select,\"{}\"", result.archive_path);
+        let _ = Command::new("explorer.exe").raw_arg(arg).spawn();
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,5 +1873,192 @@ mod tests {
                 hw.rebar_status
             );
         }
+    }
+
+    #[test]
+    fn build_tester_report_redacts_user_paths_and_includes_key_sections() {
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-report-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let fake_larp = base.join("larp.exe");
+        fs::write(&fake_larp, vec![0u8; 4096]).unwrap();
+
+        let doctor = DoctorReport {
+            hardware: HardwareInfo {
+                gpu_name: Some("Intel(R) Arc(TM) B580 Graphics".into()),
+                vendor: GpuVendor::Intel,
+                vendor_id: 0x8086,
+                device_id: 0xE20B,
+                vram_mb: 12288,
+                driver_version: "32.0.101.9175".into(),
+                rebar_status: "Enabled".into(),
+                logical_cores: 16,
+                total_ram_mb: 32768,
+                commit_limit_mb: 49152,
+                os_version: "Windows 11 24H2".into(),
+            },
+            dev_mode_enabled: Some(true),
+            power_plan_name: "Balanced".into(),
+            power_plan_guid: None,
+            proxy_dlls_found: vec![],
+            checks: vec![
+                DoctorCheck {
+                    id: "dev_mode".into(),
+                    title: "Windows Developer Mode".into(),
+                    severity: DoctorSeverity::Ok,
+                    detail: "Enabled (checked C:\\Users\\AliceSecret\\AppData\\Local\\larp)".into(),
+                    action: None,
+                },
+                DoctorCheck {
+                    id: "rebar".into(),
+                    title: "Resizable BAR".into(),
+                    severity: DoctorSeverity::Warn,
+                    detail: "Check D:/Users/BobPrivate/docs for details".into(),
+                    action: None,
+                },
+            ],
+        };
+
+        let mut settings = crate::settings_io::AllSettingsSnapshot::default();
+        settings.menu.insert("console".into(), "series-s".into());
+        settings.menu.insert("display_mode".into(), "borderless".into());
+        settings.menu.insert("perf_overlay".into(), "1".into());
+        settings.settings.insert("resolution".into(), "2560x1440".into());
+        settings.settings.insert("upscaler".into(), "xess".into());
+        settings.settings.insert("upscaler_mode".into(), "balanced".into());
+        settings.settings.insert("frame_generator".into(), "xess".into());
+        settings.settings.insert("frame_generation".into(), "2x".into());
+        settings.settings.insert("texture_detail".into(), "full".into());
+
+        let launch = crate::state::LaunchPrefs {
+            skip_to_iis: true,
+            ..Default::default()
+        };
+        let telemetry = crate::state::SessionTelemetry {
+            launches: 3,
+            total_play_secs: 615,
+            last_played_epoch: Some(1_700_000_000),
+            last_exit_code: Some(0),
+            last_error: None,
+            last_session_fps: Some(72.4),
+        };
+        let cache = CacheInfo {
+            cache: Some(CacheDirStats {
+                path: r"C:\Users\AliceSecret\AppData\Local\larp\cache".into(),
+                exists: true,
+                total_bytes: 5 * 1024 * 1024,
+                file_count: 12,
+            }),
+            pipeline_cache: Some(CacheDirStats {
+                path: r"C:\Users\AliceSecret\AppData\Local\larp\cache\pipelines".into(),
+                exists: true,
+                total_bytes: 2 * 1024 * 1024,
+                file_count: 4,
+            }),
+            total_bytes: 5 * 1024 * 1024,
+        };
+
+        let md = build_tester_report(&TesterReportInput {
+            app_version: "0.1.0",
+            larp_exe: Some(&fake_larp),
+            doctor: &doctor,
+            settings: &settings,
+            launch: &launch,
+            telemetry: &telemetry,
+            cache: &cache,
+            xess_fg_installed: true,
+        });
+
+        assert!(md.contains("Intel(R) Arc(TM) B580 Graphics"));
+        assert!(md.contains("32.0.101.9175"));
+        assert!(md.contains("`series-s`"));
+        assert!(md.contains("`borderless`"));
+        assert!(md.contains("`2560x1440`"));
+        assert!(md.contains("`xess` (`balanced`)"));
+        assert!(md.contains("`72.4 FPS`"));
+        assert!(md.contains("**[Pass] Windows Developer Mode:**"));
+        assert!(md.contains("**[Warn] Resizable BAR:**"));
+        // Strict privacy assertions: zero username / C:\Users\ leakage
+        assert!(!md.to_ascii_lowercase().contains("c:\\users\\"));
+        assert!(!md.contains("AliceSecret"));
+        assert!(!md.contains("BobPrivate"));
+        assert!(md.contains("<USERPROFILE>"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_tester_bundle_zip_writes_valid_archive_with_report_configs_logs_and_csv() {
+        use std::io::Read;
+
+        let base = std::env::temp_dir().join(format!(
+            "larp-launcher-bundle-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let logs_dir = base.join("logs");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let settings_ini = data_dir.join("settings.ini");
+        let menu_ini = data_dir.join("menu_style.ini");
+        let controls_ini = base.join("controls.ini");
+        fs::write(&settings_ini, "[picture]\nupscaler = xess\n").unwrap();
+        fs::write(&menu_ini, "console = series-s\n").unwrap();
+        fs::write(&controls_ini, "sensitivity = 1.0\n").unwrap();
+        fs::write(logs_dir.join("play.log"), "sample play log\n").unwrap();
+        fs::write(logs_dir.join("presentmon-999.csv"), "FrameTime\n16.6\n").unwrap();
+
+        let resolved = ResolvedPaths {
+            larp_root: Some(base.to_string_lossy().into_owned()),
+            settings_ini: Some(settings_ini.to_string_lossy().into_owned()),
+            menu_style_ini: Some(menu_ini.to_string_lossy().into_owned()),
+            controls_ini: Some(controls_ini.to_string_lossy().into_owned()),
+            logs_dir: Some(logs_dir.to_string_lossy().into_owned()),
+            ..ResolvedPaths::default()
+        };
+
+        let report_md = "## Battlemage Unified Tester Report\n- **GPU:** Mock\n";
+        let bundle = create_tester_bundle_zip(&resolved, &logs_dir, report_md)
+            .expect("bundle zip should be created");
+
+        assert!(Path::new(&bundle.archive_path).is_file());
+        assert!(bundle.size_bytes > 0);
+        for expected in [
+            "tester-report.md",
+            "settings.ini",
+            "menu_style.ini",
+            "controls.ini",
+            "play.log",
+            "presentmon-999.csv",
+        ] {
+            assert!(
+                bundle.included_files.iter().any(|f| f == expected),
+                "missing {expected} in {:?}",
+                bundle.included_files
+            );
+        }
+
+        // Open and verify ZIP archive contents are valid and readable.
+        let file = fs::File::open(&bundle.archive_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).expect("valid zip archive");
+        {
+            let mut report_entry = archive.by_name("tester-report.md").unwrap();
+            let mut extracted = String::new();
+            report_entry.read_to_string(&mut extracted).unwrap();
+            assert_eq!(extracted, report_md);
+        }
+        {
+            let mut settings_entry = archive.by_name("settings.ini").unwrap();
+            let mut settings_text = String::new();
+            settings_entry.read_to_string(&mut settings_text).unwrap();
+            assert!(settings_text.contains("upscaler = xess"));
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

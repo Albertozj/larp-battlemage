@@ -156,7 +156,13 @@ pub fn resolve_paths(saved: &ConfiguredPaths) -> ResolvedPaths {
         .or_else(|| larp_root.as_ref().map(|r| r.join("cache")).filter(|d| d.is_dir()))
         .or_else(|| Some(fallback_larp.join("cache")));
 
-    let presentmon_exe = non_empty_path(&saved.presentmon_exe);
+    let saved_presentmon = non_empty_path(&saved.presentmon_exe);
+    let presentmon_exe = saved_presentmon
+        .as_ref()
+        .filter(|p| p.is_file())
+        .cloned()
+        .or_else(|| discover_presentmon_exe(larp_root.as_deref()))
+        .or(saved_presentmon);
 
     let (manifest, game_exe) = match &game_dir {
         Some(dir) => {
@@ -204,6 +210,81 @@ pub fn resolve_paths(saved: &ConfiguredPaths) -> ResolvedPaths {
         logs_dir: logs_dir.map(path_to_string),
         manifest,
     }
+}
+
+fn is_presentmon_exe_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("presentmon") && lower.ends_with(".exe")
+}
+
+/// Scans `dirs` in priority order for `PresentMon*.exe` (checking direct files and
+/// immediate subdirectories containing "presentmon"), returning the newest matching file
+/// from the first directory that contains a match.
+pub fn find_presentmon_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    use std::time::UNIX_EPOCH;
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut matches: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_file() && is_presentmon_exe_name(&name) {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                matches.push((mtime, name.to_ascii_lowercase(), path));
+            } else if path.is_dir() && name.to_ascii_lowercase().contains("presentmon") {
+                if let Ok(sub_entries) = fs::read_dir(&path) {
+                    for sub in sub_entries.flatten() {
+                        let sub_path = sub.path();
+                        let sub_name = sub.file_name().to_string_lossy().into_owned();
+                        if sub_path.is_file() && is_presentmon_exe_name(&sub_name) {
+                            let mtime = sub
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(UNIX_EPOCH);
+                            matches.push((mtime, sub_name.to_ascii_lowercase(), sub_path));
+                        }
+                    }
+                }
+            }
+        }
+        if !matches.is_empty() {
+            matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            return Some(matches.remove(0).2);
+        }
+    }
+    None
+}
+
+fn discover_presentmon_exe(larp_root: Option<&Path>) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&path_env) {
+            if !p.as_os_str().is_empty() {
+                dirs.push(p);
+            }
+        }
+    }
+    if let Some(root) = larp_root {
+        dirs.push(root.to_path_buf());
+        dirs.push(root.join("bin"));
+    }
+    dirs.push(PathBuf::from(r"D:\Software"));
+    dirs.push(PathBuf::from(r"C:\Program Files\Intel\PresentMon"));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        dirs.push(PathBuf::from(local).join("Programs"));
+    }
+    find_presentmon_in_dirs(&dirs)
 }
 
 fn discover_larp_exe(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -722,6 +803,51 @@ mod tests {
             .expect("read splash")
             .expect("data uri present");
         assert!(uri.starts_with("data:image/png;base64,"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presentmon_auto_detect_picks_matching_exe_and_preserves_valid_override() {
+        let dir = temp_dir("presentmon");
+        let empty_dir = dir.join("empty");
+        let tools_dir = dir.join("tools");
+        let custom_dir = dir.join("custom");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(&tools_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
+
+        fs::write(tools_dir.join("other-tool.exe"), b"MZ").unwrap();
+        let pm_old = tools_dir.join("PresentMon-2.1.0-x64.exe");
+        let pm_new = tools_dir.join("PresentMon-2.4.1-x64.exe");
+        fs::write(&pm_old, b"MZ").unwrap();
+        fs::write(&pm_new, b"MZ").unwrap();
+
+        let found = find_presentmon_in_dirs(&[empty_dir.clone(), tools_dir.clone()])
+            .expect("should find PresentMon*.exe");
+        assert_eq!(found, pm_new);
+
+        // Nested PresentMon subfolder discovery works too.
+        let nested_root = dir.join("software");
+        let nested_pm = nested_root.join("PresentMon").join("PresentMon-2.3.0-x64.exe");
+        fs::create_dir_all(nested_pm.parent().unwrap()).unwrap();
+        fs::write(&nested_pm, b"MZ").unwrap();
+        let found_nested =
+            find_presentmon_in_dirs(&[nested_root]).expect("should find nested PresentMon");
+        assert_eq!(found_nested, nested_pm);
+
+        // Valid user-configured path in resolve_paths is preserved verbatim.
+        let custom_pm = custom_dir.join("MyCustomPresentMon.exe");
+        fs::write(&custom_pm, b"MZ").unwrap();
+        let saved = ConfiguredPaths {
+            presentmon_exe: Some(custom_pm.to_string_lossy().into_owned()),
+            ..ConfiguredPaths::default()
+        };
+        let resolved = resolve_paths(&saved);
+        assert_eq!(
+            resolved.presentmon_exe.as_deref(),
+            Some(custom_pm.to_string_lossy().as_ref())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

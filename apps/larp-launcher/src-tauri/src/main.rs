@@ -18,7 +18,10 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, async_runtime};
 
-use doctor::{CacheInfo, DevModeResult, DoctorReport, HardwareInfo, NvProfileResult, OpenFolderKind};
+use doctor::{
+    CacheInfo, DevModeResult, DoctorReport, HardwareInfo, NvProfileResult, OpenFolderKind,
+    TesterBundleResult, TesterReportInput,
+};
 use paths::{ResolvedPaths, SplashKind, resolve_paths, validate_data_dir, validate_larp_exe};
 use runner::{
     EVENT_CLOSE_REQUESTED, GameRunner, GameStatusPayload, LaunchMode, PresentMonResult,
@@ -889,7 +892,15 @@ async fn start_warm(
     let st = app.inner().clone();
     blocking(move || {
         let resolved = st.resolved_paths();
-        st.runner.start_warm(app_handle, resolved, shaders_only, jobs)
+        let effective_jobs = jobs.filter(|&j| j > 0).or_else(|| {
+            let hw = doctor::detect_hardware();
+            Some(runner::recommended_warm_jobs(
+                hw.total_ram_mb,
+                hw.logical_cores.min(u32::MAX as usize) as u32,
+            ))
+        });
+        st.runner
+            .start_warm(app_handle, resolved, shaders_only, effective_jobs)
     })
     .await
 }
@@ -957,6 +968,67 @@ async fn run_larp_recommend(app: State<'_, AppState>) -> Reply<RecommendResult> 
     blocking(move || {
         let resolved = st.resolved_paths();
         runner::run_larp_recommend(&resolved)
+    })
+    .await
+}
+
+fn assemble_tester_report(st: &AppState) -> (ResolvedPaths, String) {
+    let state_val = st.snapshot_state();
+    let resolved = resolve_paths(&state_val.paths);
+    let doctor_report = doctor::run_doctor(&resolved);
+    let settings = {
+        let _io = st.settings_io.lock().unwrap();
+        settings_io::load_all_settings(
+            resolved.settings_ini.as_deref().map(Path::new),
+            resolved.menu_style_ini.as_deref().map(Path::new),
+            resolved.controls_ini.as_deref().map(Path::new),
+        )
+        .unwrap_or_default()
+    };
+    let pipe_dir = settings
+        .layer
+        .get("pipeline_cache_dir")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let cache = doctor::collect_cache_info(
+        resolved.cache_dir.as_deref().map(Path::new),
+        pipe_dir.as_deref().map(Path::new),
+    );
+    let scan = sdk::sdk_scan(resolved.larp_exe.as_deref().map(Path::new), &st.hash_cache);
+    let report_md = doctor::build_tester_report(&TesterReportInput {
+        app_version: env!("CARGO_PKG_VERSION"),
+        larp_exe: resolved.larp_exe.as_deref().map(Path::new),
+        doctor: &doctor_report,
+        settings: &settings,
+        launch: &state_val.launch,
+        telemetry: &state_val.telemetry,
+        cache: &cache,
+        xess_fg_installed: scan.xess_fg_ready,
+    });
+    (resolved, report_md)
+}
+
+#[tauri::command]
+async fn build_tester_report(app: State<'_, AppState>) -> Reply<String> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let (_, report_md) = assemble_tester_report(&st);
+        Ok(report_md)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_tester_bundle(app: State<'_, AppState>) -> Reply<TesterBundleResult> {
+    let st = app.inner().clone();
+    blocking(move || {
+        let (resolved, report_md) = assemble_tester_report(&st);
+        let logs = resolved
+            .logs_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| st.data_dir.join("logs"));
+        doctor::export_tester_bundle(&resolved, &logs, &report_md)
     })
     .await
 }
@@ -1066,6 +1138,8 @@ fn main() {
             start_presentmon_capture,
             run_zip_logs,
             run_larp_recommend,
+            build_tester_report,
+            export_tester_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");
