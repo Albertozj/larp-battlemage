@@ -335,6 +335,14 @@ export default function App() {
     document.documentElement.setAttribute("data-font", font);
   }, [font]);
 
+  useEffect(() => {
+    const lang = snap?.settings?.language;
+    if (!lang || lang === "default") return;
+    const matched =
+      schema?.locales.find((l) => l.tag === lang || l.aliases.includes(lang))?.tag ?? lang;
+    setLocaleState(matched);
+  }, [snap?.settings?.language, schema]);
+
   const refreshBootstrap = useCallback(async () => {
     const b = await ipc.bootstrap();
     applyBootstrap(b);
@@ -508,14 +516,6 @@ export default function App() {
     [persistUi]
   );
 
-  const setLocale = useCallback(
-    (loc: string) => {
-      setLocaleState(loc);
-      void persistUi({ locale: loc });
-    },
-    [persistUi]
-  );
-
   const currentValue = useCallback(
     (key: string): string | undefined => {
       if (!snap) return undefined;
@@ -554,6 +554,20 @@ export default function App() {
       void refreshRecommended();
     },
     [disabled, notify, refreshRecommended]
+  );
+
+  const setLocale = useCallback(
+    (loc: string) => {
+      setLocaleState(loc);
+      void persistUi({ locale: loc });
+      if (!disabled && resolved?.settingsIni) {
+        const wire = loc === "auto" ? "default" : loc;
+        void patch({ settings: { language: wire } }).catch((e) => {
+          if (errText(e) !== "locked") notify(`Save language failed: ${errText(e)}`);
+        });
+      }
+    },
+    [disabled, notify, patch, persistUi, resolved?.settingsIni]
   );
 
   const setSettingValue = useCallback(
@@ -1206,8 +1220,8 @@ export default function App() {
               <select
                 className="l-select !py-1 !min-h-[30px] text-xs w-[116px]"
                 value={locale}
-                aria-label="Language"
-                title="Language"
+                aria-label="In-game F10/F9 & settings language"
+                title="In-game F10/F9 & settings language"
                 onChange={(e) => setLocale(e.target.value)}
               >
                 <option value="auto">Auto</option>

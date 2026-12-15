@@ -1055,7 +1055,7 @@ pub fn compute_preset_patch(
                 patch.settings.insert("upscaler_mode".into(), "quality".into());
                 patch.settings.insert("texture_detail".into(), tex_detail.into());
             }
-            patch.settings.insert("frame_rate".into(), "default".into());
+            patch.settings.insert("frame_rate".into(), "60".into());
         }
         PresetId::Low | PresetId::Medium | PresetId::High | PresetId::Ultra => {
             let tier_id = match id {
@@ -1289,7 +1289,7 @@ mod tests {
         assert_eq!(get(&diff_fg, "frame_generator"), Some("xess"));
         assert_eq!(get(&diff_fg, "frame_generation"), Some("2x"));
         assert_eq!(get(&diff_fg, "texture_detail"), Some("full"));
-        assert_eq!(get(&diff_fg, "frame_rate"), Some("default"));
+        assert_eq!(get(&diff_fg, "frame_rate"), Some("60"));
 
         // B570 10 GB (~9,800 MiB reported VRAM) also receives the Intel B-series preset cleanly
         let b570 = mock_hw(GpuVendor::Intel, 9_800);
@@ -1411,7 +1411,7 @@ mod tests {
                             !patch.settings.is_empty(),
                             "{preset:?} must populate settings"
                         );
-                        // Zero frame_rate = "30", and Recommended always resets frame_rate = "default"
+                        // Zero frame_rate = "30", and Recommended always unlocks frame_rate = "60"
                         assert_ne!(
                             patch.settings.get("frame_rate").map(String::as_str),
                             Some("30"),
@@ -1420,8 +1420,8 @@ mod tests {
                         if preset == PresetId::Recommended {
                             assert_eq!(
                                 patch.settings.get("frame_rate").map(String::as_str),
-                                Some("default"),
-                                "Recommended must always set frame_rate=default for {hw:?}"
+                                Some("60"),
+                                "Recommended must always set frame_rate=60 for {hw:?}"
                             );
                         }
                         // Zero UNUSED_BY_TITLE_KEYS
