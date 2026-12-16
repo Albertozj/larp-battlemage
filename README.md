@@ -7,7 +7,7 @@ files the user supplies.
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
-
+**This repository is a copy of https://git.gtahub.st/BuxtonBolte/larp-battlemage. All rights to their respective owners.**
 ---
 
 ## Documentation Hub
